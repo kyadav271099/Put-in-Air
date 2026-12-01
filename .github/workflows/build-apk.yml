@@ -29,33 +29,14 @@ jobs:
           yes | "$SDKMANAGER" --licenses || true
           "$SDKMANAGER" "ndk;27.2.12479018" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Setup Rust & cargo-ndk
         run: |
           rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cargo-ndk
 
-      - name: Build Rust native library
-        run: |
-          CARGO_TOML=$(find . -maxdepth 4 -name "Cargo.toml" | head -n 1)
-          if [ -n "$CARGO_TOML" ]; then
-            RUST_DIR=$(dirname "$CARGO_TOML")
-            echo "Found Cargo.toml in $RUST_DIR — compiling libputair_rust.so..."
-            mkdir -p app/src/main/jniLibs
-            (cd "$RUST_DIR" && cargo ndk -t arm64-v8a -t armeabi-v7a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release)
-            for abi in arm64-v8a armeabi-v7a; do
-              if [ -d "app/src/main/jniLibs/$abi" ] && [ ! -f "app/src/main/jniLibs/$abi/libputair_rust.so" ]; then
-                FIRST_SO=$(find "app/src/main/jniLibs/$abi" -name "lib*.so" | head -n 1)
-                if [ -n "$FIRST_SO" ]; then
-                  cp "$FIRST_SO" "app/src/main/jniLibs/$abi/libputair_rust.so"
-                fi
-              fi
-            done
-          else
-            echo "WARNING: No Cargo.toml found in repository."
-          fi
-
-      - name: Auto-patch config, resources & Kotlin wiring
+      - name: Auto-patch config, Cargo.toml, resources & Kotlin wiring
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
@@ -66,6 +47,33 @@ jobs:
 
           LT = chr(60)
           GT = chr(62)
+
+          # 0. Fix invalid tokio-util "sync" feature in Cargo.toml
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "target")]
+              if "Cargo.toml" in files:
+                  cargo_path = os.path.join(root, "Cargo.toml")
+                  with open(cargo_path, "r") as f:
+                      c_txt = f.read()
+
+                  def clean_tokio_util(match):
+                      block = match.group(0)
+                      block = re.sub(r'["\']sync["\']\s*,?\s*', '', block)
+                      block = re.sub(r',\s*\]', ']', block)
+                      return block
+
+                  c_txt = re.sub(r'tokio-util\s*=\s*\{[^}]*\}', clean_tokio_util, c_txt)
+                  c_txt = re.sub(
+                      r'(\[dependencies\.tokio-util\][^\[]*?)features\s*=\s*\[([^\]]*)\]',
+                      lambda m: m.group(1) + 'features = [' + re.sub(
+                          r',\s*$', '',
+                          re.sub(r'["\']sync["\']\s*,?\s*', '', m.group(2)).strip()
+                      ) + ']',
+                      c_txt,
+                      flags=re.DOTALL
+                  )
+                  with open(cargo_path, "w") as f:
+                      f.write(c_txt)
 
           # 1. Find CMakeLists.txt if present
           cmake_rel_to_app = None
@@ -305,6 +313,26 @@ jobs:
               with open(vm_path, "w") as f:
                   f.write(vm_code)
           EOF
+
+      - name: Build Rust native library
+        run: |
+          CARGO_TOML=$(find . -maxdepth 4 -name "Cargo.toml" | head -n 1)
+          if [ -n "$CARGO_TOML" ]; then
+            RUST_DIR=$(dirname "$CARGO_TOML")
+            echo "Found Cargo.toml in $RUST_DIR — compiling libputair_rust.so..."
+            mkdir -p app/src/main/jniLibs
+            (cd "$RUST_DIR" && cargo ndk -t arm64-v8a -t armeabi-v7a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release)
+            for abi in arm64-v8a armeabi-v7a; do
+              if [ -d "app/src/main/jniLibs/$abi" ] && [ ! -f "app/src/main/jniLibs/$abi/libputair_rust.so" ]; then
+                FIRST_SO=$(find "app/src/main/jniLibs/$abi" -name "lib*.so" | head -n 1)
+                if [ -n "$FIRST_SO" ]; then
+                  cp "$FIRST_SO" "app/src/main/jniLibs/$abi/libputair_rust.so"
+                fi
+              fi
+            done
+          else
+            echo "WARNING: No Cargo.toml found in repository."
+          fi
 
       - name: Build Debug APK
         run: gradle assembleDebug
