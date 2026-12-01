@@ -4,18 +4,13 @@
   window.__putAirUniversalHookInstalled = true;
 
   var BRIDGE_NAME = 'PutAirBridge';
-  var BINARY_THRESHOLD_BYTES = 256 * 1024; // 256 KiB
-  var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices
-  var CHUNK_BURST_WINDOW_MS = 10000;
+  var BINARY_THRESHOLD_BYTES = 64 * 1024; // 64 KiB threshold for raw binary blobs/buffers
+  var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (fallback only)
+  var CHUNK_BURST_WINDOW_MS = 12000;
 
-  // Map requestId -> { type: 'fetch'|'xhr', resolve, reject, xhr, totalBytes }
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
-
-  // WeakMap tracking File.prototype.slice() lineage for Tier 2/3 chunk correlation
   var sliceMetaMap = typeof WeakMap === 'function' ? new WeakMap() : null;
-
-  // Track recent uploads per host to detect rapid multi-chunk / WASM-encrypted bursts
   var hostBurstHistory = Object.create(null);
 
   function getBridge() {
@@ -51,17 +46,23 @@
     return typeof absUrl === 'string' && /^https?:\/\//i.test(absUrl);
   }
 
-  function recordHostBurst(host, sizeBytes, hasRangeHeader) {
+  function isUploadMethod(method) {
+    var m = (method || '').toUpperCase();
+    // Explicitly skip OPTIONS preflight, GET, HEAD, DELETE
+    return m === 'POST' || m === 'PUT' || m === 'PATCH';
+  }
+
+  function recordHostBurst(host, sizeBytes, hasRangeOrSlice) {
     var now = Date.now();
     var arr = hostBurstHistory[host] || [];
     arr = arr.filter(function (entry) { return now - entry.ts <= CHUNK_BURST_WINDOW_MS; });
-    arr.push({ ts: now, size: sizeBytes, range: !!hasRangeHeader });
+    arr.push({ ts: now, size: sizeBytes, range: !!hasRangeOrSlice });
     hostBurstHistory[host] = arr;
-    return arr.length >= 2 || hasRangeHeader;
+    return arr.length >= 2 || !!hasRangeOrSlice;
   }
 
   // ---------------------------------------------------------------------------
-  // 0. Track File.prototype.slice() / Blob.prototype.slice() for chunk lineage
+  // 0. Track File.prototype.slice() / Blob.prototype.slice() for zero-copy FD slicing
   // ---------------------------------------------------------------------------
   try {
     if (sliceMetaMap && typeof Blob !== 'undefined' && Blob.prototype && Blob.prototype.slice) {
@@ -74,15 +75,21 @@
           if (isFile || parentMeta) {
             var baseStart = parentMeta ? parentMeta.sliceStart : 0;
             var totalParentSize = parentMeta ? parentMeta.parentSize : (this.size || 0);
-            var s = typeof start === 'number' ? (start < 0 ? Math.max(0, this.size + start) : start) : 0;
-            var e = typeof end === 'number' ? (end < 0 ? Math.max(0, this.size + end) : Math.min(this.size, end)) : this.size;
+            var s = typeof start === 'number'
+              ? (start < 0 ? Math.max(0, this.size + start) : Math.min(this.size, start))
+              : 0;
+            var e = typeof end === 'number'
+              ? (end < 0 ? Math.max(0, this.size + end) : Math.min(this.size, end))
+              : this.size;
+            var len = Math.max(0, e - s);
             sliceMetaMap.set(sliced, {
-              parentName: parentMeta ? parentMeta.parentName : (this.name || 'blob.bin'),
+              parentName: parentMeta ? parentMeta.parentName : (this.name || 'upload.bin'),
               parentSize: totalParentSize,
               parentType: parentMeta ? parentMeta.parentType : (this.type || 'application/octet-stream'),
               parentLastModified: parentMeta ? parentMeta.parentLastModified : (this.lastModified || 0),
               sliceStart: baseStart + s,
-              sliceEnd: Math.max(baseStart + s, baseStart + e - 1)
+              sliceLength: len,
+              sliceEnd: Math.max(baseStart + s, baseStart + s + len - 1)
             });
           }
         } catch (err) {}
@@ -92,7 +99,7 @@
   } catch (e) {}
 
   // ---------------------------------------------------------------------------
-  // 1. Blob -> Native Temp Cache Streamer & SelectedFileRegistry Matcher
+  // 1. SelectedFileRegistry Zero-Copy Matcher + Dynamic Blob Fallback Streamer
   // ---------------------------------------------------------------------------
   function arrayBufferToBase64(buffer) {
     var bytes = new Uint8Array(buffer);
@@ -170,7 +177,7 @@
     var type = fileOrBlob.type || (sliceMeta ? sliceMeta.parentType : 'application/octet-stream');
     var lastMod = isFile ? (fileOrBlob.lastModified || 0) : (sliceMeta ? sliceMeta.parentLastModified : 0);
 
-    // 1. Try O(1) zero-copy match against SelectedFileRegistry
+    // 1. Full File -> O(1) zero-copy native FD match
     if (isFile && !sliceMeta) {
       try {
         var matchedToken = bridge.matchSelectedFile(name, size, type, lastMod);
@@ -180,14 +187,44 @@
             fileName: name,
             sizeBytes: size,
             mimeType: type,
-            isDynamicBlob: false,
+            sliceStart: 0,
+            sliceLength: size,
+            parentTotalBytes: size,
+            isSliceOfParentFd: false,
             sliceMeta: null
           });
         }
       } catch (e) {}
     }
 
-    // 2. If this is a slice of a registered file and not mutated, still stream slice safely as blob
+    // 2. File.prototype.slice() chunk (e.g. spacebyte.in / Resumable.js / Uppy / TUS):
+    //    Match the parent File in SelectedFileRegistry and stream [sliceStart..sliceStart+sliceLength)
+    //    directly from the native ParcelFileDescriptor with ZERO JS base64 copying!
+    if (sliceMeta) {
+      try {
+        var parentToken = bridge.matchSelectedFile(
+          sliceMeta.parentName,
+          sliceMeta.parentSize,
+          sliceMeta.parentType,
+          sliceMeta.parentLastModified
+        );
+        if (parentToken) {
+          return Promise.resolve({
+            token: parentToken,
+            fileName: sliceMeta.parentName,
+            sizeBytes: size,
+            mimeType: sliceMeta.parentType || type,
+            sliceStart: sliceMeta.sliceStart,
+            sliceLength: size,
+            parentTotalBytes: sliceMeta.parentSize,
+            isSliceOfParentFd: true,
+            sliceMeta: sliceMeta
+          });
+        }
+      } catch (e) {}
+    }
+
+    // 3. Dynamically generated / WASM-encrypted Blob -> stream cleanly to native cache FD
     var parentKey = sliceMeta
       ? (host + '::' + sliceMeta.parentName + '::' + sliceMeta.parentSize)
       : (host + '::' + name + '::' + size);
@@ -197,8 +234,8 @@
       name,
       type,
       parentKey,
-      sliceMeta ? sliceMeta.sliceStart : 0,
-      sliceMeta ? sliceMeta.sliceEnd : Math.max(0, size - 1)
+      0,
+      Math.max(0, size - 1)
     ).then(function (blobToken) {
       if (!blobToken) return null;
       return {
@@ -206,7 +243,10 @@
         fileName: name,
         sizeBytes: size,
         mimeType: type,
-        isDynamicBlob: true,
+        sliceStart: 0,
+        sliceLength: size,
+        parentTotalBytes: sliceMeta ? sliceMeta.parentSize : size,
+        isSliceOfParentFd: false,
         sliceMeta: sliceMeta
       };
     });
@@ -267,9 +307,14 @@
   // ---------------------------------------------------------------------------
   function analyzeBody(body, headersMap, absUrl) {
     if (!body) return Promise.resolve(null);
+    // Never intercept plain JSON/text/URLSearchParams API calls
+    if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
+      return Promise.resolve(null);
+    }
+
     var host = extractHost(absUrl);
 
-    // Case A: FormData
+    // Case A: FormData (captures ALL metadata text fields + File/Blob entries in exact order)
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       var entries = [];
       var fileCount = 0;
@@ -327,7 +372,10 @@
       var isFileObj = typeof File !== 'undefined' && body instanceof File;
       var sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
       var isRange = hasChunkedHeaders(headersMap);
-      if (!isFileObj && !sliceMeta && !isRange && (body.size || 0) < BINARY_THRESHOLD_BYTES) {
+      // Skip tiny JSON/API blobs (< 64 KB) unless it's an explicit File or chunk slice
+      var ct = (body.type || headersMap['Content-Type'] || headersMap['content-type'] || '').toLowerCase();
+      if (!isFileObj && !sliceMeta && !isRange &&
+          ((body.size || 0) < BINARY_THRESHOLD_BYTES || ct.indexOf('application/json') >= 0)) {
         return Promise.resolve(null);
       }
       return resolveFileOrBlobToNativeToken(body, 'upload.bin', host).then(function (resolved) {
@@ -340,7 +388,7 @@
       });
     }
 
-    // Case C: ArrayBuffer or TypedArray > 256 KB (or chunked range)
+    // Case C: ArrayBuffer or TypedArray >= 64 KB (or chunked range)
     var isArrayBuffer = typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer;
     var isArrayView = typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body);
     if (isArrayBuffer || isArrayView) {
@@ -365,13 +413,18 @@
   function buildDispatchPayload(requestId, absUrl, method, headersMap, analyzed) {
     var host = extractHost(absUrl);
     var rangeInfo = detectContentRangeTotal(headersMap);
-    var sliceMeta = analyzed.primaryFile.sliceMeta;
-    var isChunked = recordHostBurst(host, analyzed.primaryFile.sizeBytes, hasChunkedHeaders(headersMap) || !!sliceMeta);
+    var primary = analyzed.primaryFile;
+    var sliceMeta = primary.sliceMeta;
+    var isChunked = recordHostBurst(
+      host,
+      primary.sizeBytes,
+      hasChunkedHeaders(headersMap) || !!sliceMeta || primary.isSliceOfParentFd
+    );
 
-    var parentFileName = sliceMeta ? sliceMeta.parentName : analyzed.primaryFile.fileName;
+    var parentFileName = sliceMeta ? sliceMeta.parentName : primary.fileName;
     var parentTotalBytes = (rangeInfo && rangeInfo.total > 0)
       ? rangeInfo.total
-      : (sliceMeta && sliceMeta.parentSize > 0 ? sliceMeta.parentSize : analyzed.primaryFile.sizeBytes);
+      : (primary.parentTotalBytes > 0 ? primary.parentTotalBytes : primary.sizeBytes);
 
     var aggregationKey = isChunked
       ? (host + '::' + parentFileName + '::' + parentTotalBytes)
@@ -384,13 +437,13 @@
       bodyKind: analyzed.bodyKind,
       headers: headersMap,
       orderedParts: analyzed.orderedParts,
-      fileToken: analyzed.primaryFile.token,
+      fileToken: primary.token,
       fileName: parentFileName,
-      mimeType: analyzed.primaryFile.mimeType,
-      chunkSizeBytes: analyzed.primaryFile.sizeBytes,
+      mimeType: primary.mimeType,
+      chunkSizeBytes: primary.sizeBytes,
       parentTotalBytes: parentTotalBytes,
-      sliceStart: rangeInfo ? rangeInfo.start : (sliceMeta ? sliceMeta.sliceStart : 0),
-      sliceEnd: rangeInfo ? rangeInfo.end : (sliceMeta ? sliceMeta.sliceEnd : Math.max(0, analyzed.primaryFile.sizeBytes - 1)),
+      sliceStart: primary.isSliceOfParentFd ? primary.sliceStart : 0,
+      sliceLength: primary.sliceLength || primary.sizeBytes,
       isChunkedSession: isChunked,
       aggregationKey: aggregationKey,
       origin: window.location.origin || '',
@@ -446,13 +499,6 @@
         return k.toLowerCase() + ': ' + headersMap[k];
       }).join('\r\n');
 
-      Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 4; } });
-      Object.defineProperty(xhr, 'status', { configurable: true, get: function () { return status; } });
-      Object.defineProperty(xhr, 'statusText', { configurable: true, get: function () { return statusText; } });
-      Object.defineProperty(xhr, 'responseText', { configurable: true, get: function () { return bodyText; } });
-      Object.defineProperty(xhr, 'response', { configurable: true, get: function () { return responseVal; } });
-      Object.defineProperty(xhr, 'responseURL', { configurable: true, get: function () { return responseUrl; } });
-
       xhr.getAllResponseHeaders = function () { return rawHeadersStr; };
       xhr.getResponseHeader = function (name) {
         if (!name) return null;
@@ -463,6 +509,19 @@
         }
         return null;
       };
+
+      Object.defineProperty(xhr, 'status', { configurable: true, get: function () { return status; } });
+      Object.defineProperty(xhr, 'statusText', { configurable: true, get: function () { return statusText; } });
+      Object.defineProperty(xhr, 'responseText', { configurable: true, get: function () { return bodyText; } });
+      Object.defineProperty(xhr, 'response', { configurable: true, get: function () { return responseVal; } });
+      Object.defineProperty(xhr, 'responseURL', { configurable: true, get: function () { return responseUrl; } });
+
+      // Step through HEADERS_RECEIVED (2) -> LOADING (3) -> DONE (4) for strict SPA libraries (Axios/Uppy/jQuery)
+      Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 2; } });
+      try { xhr.dispatchEvent(new Event('readystatechange')); } catch (e) {}
+      Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 3; } });
+      try { xhr.dispatchEvent(new Event('readystatechange')); } catch (e) {}
+      Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 4; } });
 
       if (xhr.upload) {
         try { xhr.upload.dispatchEvent(new Event('load')); } catch (e) {}
@@ -481,7 +540,9 @@
 
     if (msg.event === 'progress') {
       if (entry.type === 'xhr' && entry.xhr) {
-        dispatchSyntheticProgress(entry.xhr, msg.loaded || 0, msg.total || entry.totalBytes || 0);
+        var loaded = typeof msg.chunkLoaded === 'number' ? msg.chunkLoaded : (msg.loaded || 0);
+        var total = typeof msg.chunkTotal === 'number' && msg.chunkTotal > 0 ? msg.chunkTotal : (msg.total || entry.totalBytes || 0);
+        dispatchSyntheticProgress(entry.xhr, loaded, total);
       }
       return;
     }
@@ -533,7 +594,7 @@
   };
 
   // ---------------------------------------------------------------------------
-  // 4. Tier 2A: HTML <form> Interception (submit event + prototype.submit)
+  // 4. HTML <form> Interception (submit event + prototype.submit)
   // ---------------------------------------------------------------------------
   function interceptHtmlForm(form) {
     if (!form || !form.querySelectorAll) return false;
@@ -553,6 +614,7 @@
     var absUrl = resolveAbsoluteUrl(form.getAttribute('action'));
     if (!isHttpUrl(absUrl)) return false;
     var method = (form.getAttribute('method') || 'POST').toUpperCase();
+    if (!isUploadMethod(method)) return false;
     var fd = new FormData(form);
 
     analyzeBody(fd, {}, absUrl).then(function (analyzed) {
@@ -594,7 +656,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Tier 2B: XMLHttpRequest Interception with Synthetic Progress & Replay
+  // 5. XMLHttpRequest Interception
   // ---------------------------------------------------------------------------
   var origXhrOpen = XMLHttpRequest.prototype.open;
   var origXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
@@ -611,7 +673,13 @@
 
   XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
     if (!this.__putAirHeaders) this.__putAirHeaders = {};
-    this.__putAirHeaders[String(k)] = String(v);
+    var key = String(k);
+    var val = String(v);
+    if (this.__putAirHeaders[key]) {
+      this.__putAirHeaders[key] = this.__putAirHeaders[key] + ', ' + val;
+    } else {
+      this.__putAirHeaders[key] = val;
+    }
     return origXhrSetHeader.apply(this, arguments);
   };
 
@@ -633,7 +701,7 @@
     var method = xhr.__putAirMethod || 'POST';
     var headersMap = xhr.__putAirHeaders || {};
 
-    if (!bridge || !body || !isHttpUrl(absUrl) || (method !== 'POST' && method !== 'PUT' && method !== 'PATCH')) {
+    if (!bridge || !body || !isHttpUrl(absUrl) || !isUploadMethod(method)) {
       return origXhrSend.apply(xhr, arguments);
     }
 
@@ -645,22 +713,6 @@
 
     if (!shouldInspect) {
       return origXhrSend.apply(xhr, arguments);
-    }
-
-    // Notify Tier 3 Keep-Alive if rapid sliced/encrypted chunk stream detected
-    var sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
-    if (sliceMeta && typeof bridge.notifyKeepAliveActivity === 'function') {
-      try {
-        var sessionKey = extractHost(absUrl) + '::' + sliceMeta.parentName + '::' + sliceMeta.parentSize;
-        bridge.notifyKeepAliveActivity(
-          sessionKey,
-          sliceMeta.parentName,
-          sliceMeta.parentSize,
-          sliceMeta.sliceEnd + 1,
-          absUrl,
-          true
-        );
-      } catch (e) {}
     }
 
     var args = arguments;
@@ -690,7 +742,7 @@
   };
 
   // ---------------------------------------------------------------------------
-  // 6. Tier 2C: window.fetch Interception (Request object + (url, init))
+  // 6. window.fetch Interception (Request object + (url, init))
   // ---------------------------------------------------------------------------
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
@@ -704,7 +756,7 @@
       var absUrl = resolveAbsoluteUrl(rawUrl);
       var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
-      if (!isHttpUrl(absUrl) || (method !== 'POST' && method !== 'PUT' && method !== 'PATCH')) {
+      if (!isHttpUrl(absUrl) || !isUploadMethod(method)) {
         return origFetch.apply(this, arguments);
       }
 
@@ -714,7 +766,6 @@
 
       var body = init && init.body !== undefined ? init.body : null;
       if (!body && typeof Request !== 'undefined' && input instanceof Request) {
-        // Clone request body only when Content-Length/Content-Type hints binary or multipart
         var ct = (mergedHeaders['Content-Type'] || mergedHeaders['content-type'] || '').toLowerCase();
         var cl = parseInt(mergedHeaders['Content-Length'] || mergedHeaders['content-length'] || '0', 10) || 0;
         if (cl >= BINARY_THRESHOLD_BYTES || ct.indexOf('octet-stream') >= 0 || ct.indexOf('multipart/') >= 0 || hasChunkedHeaders(mergedHeaders)) {
@@ -735,21 +786,6 @@
 
   function handleFetchUpload(input, init, absUrl, method, headersMap, body) {
     var bridge = getBridge();
-    var sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
-    if (sliceMeta && typeof bridge.notifyKeepAliveActivity === 'function') {
-      try {
-        var sessionKey = extractHost(absUrl) + '::' + sliceMeta.parentName + '::' + sliceMeta.parentSize;
-        bridge.notifyKeepAliveActivity(
-          sessionKey,
-          sliceMeta.parentName,
-          sliceMeta.parentSize,
-          sliceMeta.sliceEnd + 1,
-          absUrl,
-          true
-        );
-      } catch (e) {}
-    }
-
     return analyzeBody(body, headersMap, absUrl).then(function (analyzed) {
       if (!analyzed) {
         return origFetch.call(window, input, init);

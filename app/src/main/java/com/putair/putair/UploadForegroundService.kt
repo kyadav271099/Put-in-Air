@@ -62,12 +62,15 @@ class UploadForegroundService : Service() {
     private fun observeNativeTelemetry() {
         serviceScope.launch {
             NativeBridge.uploads.collectLatest { list ->
+                val app = application as? PutInAirApp
                 val active = list.filter { it.status == "ACTIVE" }
                 if (active.isNotEmpty()) {
                     acquireTransferLocks()
+                    app?.keepWebViewAliveForUpload(true)
                     promoteToForeground(buildProgressNotification(active))
                 } else {
                     releaseTransferLocks()
+                    app?.keepWebViewAliveForUpload(false)
                     val pausedCaptcha = list.any { it.status == "CAPTCHA_REQUIRED" }
                     if (!pausedCaptcha) {
                         stopForeground(STOP_FOREGROUND_REMOVE)

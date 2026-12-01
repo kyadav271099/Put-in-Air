@@ -1,6 +1,7 @@
 package com.putair.putair
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -18,6 +19,8 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class UploadSection(val nativeKey: String) {
@@ -55,6 +58,15 @@ data class UploadRecord(
 }
 
 @Immutable
+data class FavoriteSite(
+    val id: String,
+    val title: String,
+    val url: String,
+    val iconPath: String = "",
+    val position: Int = 0
+)
+
+@Immutable
 data class CaptchaChallenge(
     val uploadId: String,
     val provider: String,
@@ -83,12 +95,15 @@ data class JsReplayEvent(
 )
 
 /**
- * Ultra-thin JNI binding layer connecting the Android OS shell directly to
+ * Thin JNI binding layer connecting the Android OS shell directly to
  * `libputair_cpp.so` (C++20 FdStreamer + 120ms TelemetryEngine) and `libputair_rust.so`
  * (Tokio/Reqwest streaming uploads, Tor SOCKS5h, Brave Adblock 0.13.6, WAL SQLite).
  */
 object NativeBridge {
     private const val TAG = "PutAirNativeBridge"
+    private const val PREFS_PREVIEW_FALLBACK = "putair_preview_store"
+    private const val KEY_SITE_ADBLOCK_JSON = "site_adblock_json"
+    private const val KEY_FAVORITES_JSON = "favorites_json"
 
     const val ACTION_PAUSE = 0
     const val ACTION_RESUME = 1
@@ -98,11 +113,26 @@ object NativeBridge {
     private val initialized = AtomicBoolean(false)
 
     @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var previewPrefs: SharedPreferences? = null
+
+    @Volatile
     var isNativeLoaded: Boolean = false
         private set
 
+    // Instant lock-free read cache for per-site AdBlock toggles (strictly persisted in SQLite)
+    private val siteAdblockCache = ConcurrentHashMap<String, Boolean>()
+
+    private val _siteAdblockVersion = MutableStateFlow(0)
+    val siteAdblockVersion: StateFlow<Int> = _siteAdblockVersion.asStateFlow()
+
     private val _uploads = MutableStateFlow<List<UploadRecord>>(emptyList())
     val uploads: StateFlow<List<UploadRecord>> = _uploads.asStateFlow()
+
+    private val _favorites = MutableStateFlow<List<FavoriteSite>>(emptyList())
+    val favorites: StateFlow<List<FavoriteSite>> = _favorites.asStateFlow()
 
     private val _torEnabled = MutableStateFlow(false)
     val torEnabled: StateFlow<Boolean> = _torEnabled.asStateFlow()
@@ -116,7 +146,6 @@ object NativeBridge {
     private val _blockedRequestCount = MutableStateFlow(0)
     val blockedRequestCount: StateFlow<Int> = _blockedRequestCount.asStateFlow()
 
-    // Fallback starter patterns ONLY used if .so binaries haven't been compiled via cargo-ndk yet
     private val fallbackAdHosts = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google.com", "pagead2.googlesyndication.com", "taboola.com",
@@ -138,15 +167,46 @@ object NativeBridge {
     private external fun putair_adblock_check(url: String, sourceUrl: String, requestType: String): String
     private external fun putair_adblock_cosmetic(url: String): String
     private external fun putair_update_adblock_lists(force: Boolean): Int
+    private external fun putair_set_site_adblock(host: String, enabled: Boolean): Int
+    private external fun putair_is_site_adblock_enabled(host: String): Boolean
+    private external fun putair_get_all_site_adblock_json(): String
+    private external fun putair_get_favorites_json(): String
+    private external fun putair_upsert_favorite(id: String, title: String, url: String, iconPath: String, position: Int): String
+    private external fun putair_delete_favorite(id: String): Int
+    private external fun putair_fetch_favicon_async(favoriteId: String, pageUrl: String, destPath: String): Int
     private external fun putair_get_history_json(sectionFilter: String): String
     private external fun putair_delete_history(uploadId: String): Int
     private external fun putair_shutdown()
 
     /**
-     * Deferred off-main-thread native initialization (called after first Compose frame).
+     * Normalizes hostnames consistently with Rust `history_db::normalize_host`
+     * (lowercase, strip leading `www.`).
      */
+    fun normalizeHost(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val withoutScheme = if (trimmed.contains("://")) {
+            trimmed.substringAfter("://")
+        } else {
+            trimmed
+        }
+        val authority = withoutScheme
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfter('@')
+        val hostOnly = if (authority.startsWith("[")) {
+            authority.substringAfter('[').substringBefore(']')
+        } else {
+            authority.substringBefore(':')
+        }
+        return hostOnly.lowercase().removePrefix("www.")
+    }
+
     fun initOnIo(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
+        appContext = context.applicationContext
+        previewPrefs = context.applicationContext.getSharedPreferences(PREFS_PREVIEW_FALLBACK, Context.MODE_PRIVATE)
 
         val adblockDir = File(context.filesDir, "adblock").apply { mkdirs() }
         extractBundledAdblockAssets(context, adblockDir)
@@ -158,11 +218,14 @@ object NativeBridge {
             val rc = putair_init(dbPath, adblockDir.absolutePath)
             isNativeLoaded = (rc == 0)
             if (isNativeLoaded) {
+                hydrateSiteAdblockFromNative()
+                refreshFavoritesFromNative()
                 refreshHistoryFromNative()
                 putair_update_adblock_lists(false)
             }
         } catch (err: UnsatisfiedLinkError) {
             isNativeLoaded = false
+            hydratePreviewFallbacks()
             Log.w(TAG, "Native .so not bundled yet (run build_native.ps1 with cargo-ndk): ${err.message}")
         }
     }
@@ -184,13 +247,144 @@ object NativeBridge {
         }
     }
 
-    /**
-     * Hands a detached Android `ParcelFileDescriptor` directly to C++20 `FdStreamer` -> Rust `UploadEngine`.
-     * Ownership of `pfd` transfers immediately to native code (`detachFd()`).
-     */
+    // -------------------------------------------------------------------------
+    // Persistent Per-Site AdBlock Toggle (NEVER resets on reload/restart)
+    // -------------------------------------------------------------------------
+    fun setSiteAdblock(rawHostOrUrl: String, enabled: Boolean) {
+        val host = normalizeHost(rawHostOrUrl)
+        if (host.isEmpty()) return
+        siteAdblockCache[host] = enabled
+        _siteAdblockVersion.update { it + 1 }
+
+        if (isNativeLoaded) {
+            scope.launch { putair_set_site_adblock(host, enabled) }
+        } else {
+            persistPreviewSiteAdblock()
+        }
+    }
+
+    fun isSiteAdblockEnabled(rawHostOrUrl: String): Boolean {
+        val host = normalizeHost(rawHostOrUrl)
+        if (host.isEmpty()) return true
+        siteAdblockCache[host]?.let { return it }
+        if (isNativeLoaded) {
+            val persisted = putair_is_site_adblock_enabled(host)
+            siteAdblockCache[host] = persisted
+            return persisted
+        }
+        return true
+    }
+
+    private fun hydrateSiteAdblockFromNative() {
+        val raw = runCatching { putair_get_all_site_adblock_json() }.getOrDefault("{}")
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val host = keys.next()
+            siteAdblockCache[host] = obj.optBoolean(host, true)
+        }
+        _siteAdblockVersion.update { it + 1 }
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Browser Home Screen Favorites + Tor-Aware Favicon Fetch
+    // -------------------------------------------------------------------------
+    fun upsertFavorite(
+        title: String,
+        url: String,
+        id: String = "",
+        iconPath: String = "",
+        position: Int = -1
+    ): FavoriteSite {
+        val cleanTitle = title.trim().ifEmpty { normalizeHost(url).ifEmpty { "Site" } }
+        val cleanUrl = sanitizeBrowserUrl(url)
+
+        if (isNativeLoaded) {
+            val raw = putair_upsert_favorite(id, cleanTitle, cleanUrl, iconPath, position)
+            val parsed = parseSingleFavorite(raw) ?: FavoriteSite(
+                id = id.ifEmpty { UUID.randomUUID().toString() },
+                title = cleanTitle,
+                url = cleanUrl,
+                iconPath = iconPath,
+                position = if (position < 0) _favorites.value.size else position
+            )
+            refreshFavoritesFromNative()
+            return parsed
+        } else {
+            val finalId = id.ifEmpty { UUID.randomUUID().toString() }
+            val existing = _favorites.value
+            val resolvedPos = if (position >= 0) position else (existing.maxOfOrNull { it.position } ?: -1) + 1
+            val item = FavoriteSite(
+                id = finalId,
+                title = cleanTitle,
+                url = cleanUrl,
+                iconPath = iconPath.ifEmpty { existing.firstOrNull { it.id == finalId }?.iconPath.orEmpty() },
+                position = resolvedPos
+            )
+            _favorites.update { list ->
+                val idx = list.indexOfFirst { it.id == finalId }
+                if (idx >= 0) list.toMutableList().apply { set(idx, item) }
+                else list + item
+            }
+            persistPreviewFavorites()
+            return item
+        }
+    }
+
+    fun deleteFavorite(id: String) {
+        if (isNativeLoaded) {
+            scope.launch {
+                putair_delete_favorite(id)
+                refreshFavoritesFromNative()
+            }
+        } else {
+            _favorites.update { list -> list.filterNot { it.id == id } }
+            persistPreviewFavorites()
+        }
+    }
+
+    fun updateFavoriteIconLocal(favoriteId: String, iconPath: String) {
+        val current = _favorites.value.firstOrNull { it.id == favoriteId } ?: return
+        upsertFavorite(
+            title = current.title,
+            url = current.url,
+            id = current.id,
+            iconPath = iconPath,
+            position = current.position
+        )
+    }
+
+    fun fetchFaviconAsync(context: Context, favoriteId: String, pageUrl: String) {
+        val destFile = FaviconCache.fileForUrl(context, pageUrl)
+        if (destFile.exists() && destFile.length() >= 32L) {
+            updateFavoriteIconLocal(favoriteId, destFile.absolutePath)
+            return
+        }
+        if (isNativeLoaded) {
+            scope.launch {
+                putair_fetch_favicon_async(favoriteId, pageUrl, destFile.absolutePath)
+            }
+        } else {
+            scope.launch {
+                val saved = FaviconCache.fetchPreviewFavicon(context, pageUrl, destFile)
+                if (saved != null) {
+                    updateFavoriteIconLocal(favoriteId, saved)
+                }
+            }
+        }
+    }
+
+    fun refreshFavoritesFromNative() {
+        if (!isNativeLoaded) return
+        val raw = putair_get_favorites_json()
+        _favorites.value = parseFavoritesArray(raw)
+    }
+
+    // -------------------------------------------------------------------------
+    // Uploads & AdBlock
+    // -------------------------------------------------------------------------
     fun startUpload(requestJson: String, pfd: ParcelFileDescriptor): String? {
         if (!isNativeLoaded) {
-            // Safe preview handling when native .so hasn't been built yet
             runCatching { pfd.close() }
             val parsed = runCatching { JSONObject(requestJson) }.getOrNull() ?: return null
             val previewId = "preview_${System.currentTimeMillis()}"
@@ -209,9 +403,9 @@ object NativeBridge {
                 httpMethod = parsed.optString("method", "POST"),
                 status = "PAUSED",
                 routeBadge = route,
-                totalBytes = parsed.optLong("file_size_bytes", 0L),
+                totalBytes = parsed.optLong("parent_total_bytes", parsed.optLong("file_size_bytes", 0L)),
                 autofixLog = listOf(
-                    "Native libputair_rust.so not compiled yet — run build_native.ps1 (cargo-ndk + NDK CMake) to execute native Rust streaming."
+                    "Native libputair_rust.so not compiled yet — run build_native.ps1 (cargo-ndk + NDK CMake) for live Rust streaming."
                 ),
                 updatedAtMs = System.currentTimeMillis()
             )
@@ -273,9 +467,7 @@ object NativeBridge {
     fun setTorMode(enabled: Boolean, socksHost: String = "127.0.0.1", socksPort: Int = 9050) {
         _torEnabled.value = enabled
         if (isNativeLoaded) {
-            scope.launch {
-                putair_set_tor_mode(enabled, socksHost, socksPort)
-            }
+            scope.launch { putair_set_tor_mode(enabled, socksHost, socksPort) }
         }
     }
 
@@ -293,11 +485,15 @@ object NativeBridge {
     fun refreshHistoryFromNative(section: UploadSection = UploadSection.ALL) {
         if (!isNativeLoaded) return
         val raw = putair_get_history_json(section.nativeKey)
-        val parsed = parseHistoryArray(raw)
-        _uploads.value = parsed
+        _uploads.value = parseHistoryArray(raw)
     }
 
     fun adblockCheck(url: String, sourceUrl: String, requestType: String): AdblockDecision {
+        // Check persistent per-site OFF override FIRST on both source page and target URL
+        if ((sourceUrl.isNotEmpty() && !isSiteAdblockEnabled(sourceUrl)) || !isSiteAdblockEnabled(url)) {
+            return AdblockDecision(matched = false, allowlistedReason = "site_adblock_disabled_by_user")
+        }
+
         val decision = if (isNativeLoaded) {
             val raw = putair_adblock_check(url, sourceUrl, requestType)
             val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -323,6 +519,9 @@ object NativeBridge {
     }
 
     fun adblockCosmetic(url: String): CosmeticPayload {
+        if (!isSiteAdblockEnabled(url)) {
+            return CosmeticPayload()
+        }
         if (!isNativeLoaded) {
             return CosmeticPayload(
                 hideSelectors = listOf(".adsbygoogle", "[id^='google_ads_']", ".ad-banner", ".sponsored-ad"),
@@ -361,9 +560,6 @@ object NativeBridge {
         }
     }
 
-    /**
-     * Static callback invoked by C++20 `TelemetryEngine` (already throttled to >= 120ms for progress).
-     */
     @JvmStatic
     fun onNativeEvent(eventJson: String) {
         val obj = runCatching { JSONObject(eventJson) }.getOrNull() ?: return
@@ -397,20 +593,21 @@ object NativeBridge {
                         .put("event", "progress")
                         .put("loaded", uploaded)
                         .put("total", total)
+                        .put("chunkLoaded", obj.optLong("chunk_loaded", uploaded))
+                        .put("chunkTotal", obj.optLong("chunk_total", total))
                         .toString()
                     _jsReplayEvents.tryEmit(JsReplayEvent(reqId, jsMsg))
                 }
             }
 
             "captcha_required" -> {
-                val challenge = CaptchaChallenge(
+                _activeCaptcha.value = CaptchaChallenge(
                     uploadId = obj.optString("upload_id"),
                     provider = obj.optString("provider", "Anti-Bot Challenge"),
                     hostUrl = obj.optString("host_url"),
                     reason = obj.optString("reason", "Verification required"),
                     offsetBytes = obj.optLong("offset_bytes", 0L)
                 )
-                _activeCaptcha.value = challenge
                 scope.launch { refreshHistoryFromNative() }
             }
 
@@ -421,6 +618,8 @@ object NativeBridge {
                         .put("requestId", reqId)
                         .put("event", "complete")
                         .put("status", obj.optInt("status", 200))
+                        .put("statusText", obj.optString("statusText", "OK"))
+                        .put("responseUrl", obj.optString("responseUrl", ""))
                         .put("headers", obj.optJSONObject("headers") ?: JSONObject())
                         .put("body", obj.optString("body", ""))
                         .toString()
@@ -442,6 +641,14 @@ object NativeBridge {
                 scope.launch { refreshHistoryFromNative() }
             }
 
+            "favicon_ready" -> {
+                val iconPath = obj.optString("icon_path")
+                if (iconPath.isNotEmpty()) {
+                    FaviconCache.invalidate(iconPath)
+                }
+                scope.launch { refreshFavoritesFromNative() }
+            }
+
             "status" -> {
                 scope.launch { refreshHistoryFromNative() }
             }
@@ -452,6 +659,80 @@ object NativeBridge {
         _uploads.update { list ->
             list.map { if (it.id == uploadId) it.copy(status = newStatus, speedBps = 0L) else it }
         }
+    }
+
+    private fun hydratePreviewFallbacks() {
+        val prefs = previewPrefs ?: return
+        runCatching {
+            val adJson = JSONObject(prefs.getString(KEY_SITE_ADBLOCK_JSON, "{}") ?: "{}")
+            val keys = adJson.keys()
+            while (keys.hasNext()) {
+                val host = keys.next()
+                siteAdblockCache[host] = adJson.optBoolean(host, true)
+            }
+            _siteAdblockVersion.update { it + 1 }
+        }
+        runCatching {
+            val favRaw = prefs.getString(KEY_FAVORITES_JSON, "[]") ?: "[]"
+            _favorites.value = parseFavoritesArray(favRaw)
+        }
+    }
+
+    private fun persistPreviewSiteAdblock() {
+        val prefs = previewPrefs ?: return
+        val obj = JSONObject()
+        siteAdblockCache.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString(KEY_SITE_ADBLOCK_JSON, obj.toString()).apply()
+    }
+
+    private fun persistPreviewFavorites() {
+        val prefs = previewPrefs ?: return
+        val arr = JSONArray()
+        _favorites.value.forEach { fav ->
+            arr.put(
+                JSONObject()
+                    .put("id", fav.id)
+                    .put("title", fav.title)
+                    .put("url", fav.url)
+                    .put("icon_path", fav.iconPath)
+                    .put("position", fav.position)
+            )
+        }
+        prefs.edit().putString(KEY_FAVORITES_JSON, arr.toString()).apply()
+    }
+
+    private fun parseSingleFavorite(rawJson: String): FavoriteSite? {
+        val o = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val id = o.optString("id")
+        if (id.isEmpty()) return null
+        return FavoriteSite(
+            id = id,
+            title = o.optString("title"),
+            url = o.optString("url"),
+            iconPath = o.optString("icon_path"),
+            position = o.optInt("position", 0)
+        )
+    }
+
+    private fun parseFavoritesArray(rawJson: String): List<FavoriteSite> {
+        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<FavoriteSite>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isNotEmpty()) {
+                out.add(
+                    FavoriteSite(
+                        id = id,
+                        title = o.optString("title"),
+                        url = o.optString("url"),
+                        iconPath = o.optString("icon_path"),
+                        position = o.optInt("position", i)
+                    )
+                )
+            }
+        }
+        return out.sortedBy { it.position }
     }
 
     private fun parseHistoryArray(rawJson: String): List<UploadRecord> {

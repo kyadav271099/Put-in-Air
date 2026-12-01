@@ -239,6 +239,121 @@ Java_com_putair_putair_NativeBridge_putair_1update_1adblock_1lists(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1set_1site_1adblock(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring host,
+    jboolean enabled
+) {
+    try {
+        const std::string h = jstringToStdString(env, host);
+        return static_cast<jint>(rust_putair_set_site_adblock(h.c_str(), enabled == JNI_TRUE ? 1 : 0));
+    } catch (...) {
+        return -99;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1is_1site_1adblock_1enabled(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring host
+) {
+    try {
+        const std::string h = jstringToStdString(env, host);
+        return rust_putair_is_site_adblock_enabled(h.c_str()) != 0 ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_TRUE;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1get_1all_1site_1adblock_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = rust_putair_get_all_site_adblock_json();
+        return rustStringToJstringAndFree(env, res);
+    } catch (...) {
+        return env->NewStringUTF("{}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1get_1favorites_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = rust_putair_get_favorites_json();
+        return rustStringToJstringAndFree(env, res);
+    } catch (...) {
+        return env->NewStringUTF("[]");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1upsert_1favorite(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring id,
+    jstring title,
+    jstring url,
+    jstring iconPath,
+    jint position
+) {
+    try {
+        const std::string idS = jstringToStdString(env, id);
+        const std::string titleS = jstringToStdString(env, title);
+        const std::string urlS = jstringToStdString(env, url);
+        const std::string iconS = jstringToStdString(env, iconPath);
+        char* res = rust_putair_upsert_favorite(
+            idS.c_str(),
+            titleS.c_str(),
+            urlS.c_str(),
+            iconS.c_str(),
+            static_cast<int32_t>(position)
+        );
+        return rustStringToJstringAndFree(env, res);
+    } catch (...) {
+        return env->NewStringUTF("{\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1delete_1favorite(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring id
+) {
+    try {
+        const std::string idS = jstringToStdString(env, id);
+        return static_cast<jint>(rust_putair_delete_favorite(idS.c_str()));
+    } catch (...) {
+        return -99;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fetch_1favicon_1async(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring favoriteId,
+    jstring pageUrl,
+    jstring destPath
+) {
+    try {
+        const std::string fid = jstringToStdString(env, favoriteId);
+        const std::string u = jstringToStdString(env, pageUrl);
+        const std::string dst = jstringToStdString(env, destPath);
+        return static_cast<jint>(rust_putair_fetch_favicon_async(fid.c_str(), u.c_str(), dst.c_str()));
+    } catch (...) {
+        return -99;
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_putair_putair_NativeBridge_putair_1get_1history_1json(
     JNIEnv* env,

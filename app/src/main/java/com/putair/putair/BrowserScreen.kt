@@ -1,22 +1,10 @@
 package com.putair.putair
 
-import android.annotation.SuppressLint
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import android.os.ParcelFileDescriptor
-import android.provider.OpenableColumns
-import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -42,11 +30,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -65,58 +57,37 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.webkit.ProxyConfig
-import androidx.webkit.ProxyController
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayInputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-
-private data class PickedFileMeta(
-    val token: String,
-    val uri: Uri,
-    val displayName: String,
-    val sizeBytes: Long,
-    val mimeType: String
-)
-
-private data class BlobStreamSession(
-    val file: File,
-    val output: FileOutputStream,
-    val fileName: String,
-    val mimeType: String
-)
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
- * Thin AndroidX WebKit / Chromium shell wired directly to C++20/Rust via NativeBridge:
- * - ProxyController routes WebView through Orbot SOCKS5/HTTP when Tor is ON, clears when OFF.
- * - shouldInterceptRequest invokes Rust Brave Adblock 0.13.6 via C++20 JNI.
- * - DOCUMENT_START injects Brave Shields fingerprint/cosmetic shim + Universal Upload Hook.
- * - onShowFileChooser hands raw ParcelFileDescriptor (`detachFd()`) straight to C++20/Rust.
+ * Minimal Chromium Browser UI shell backed by [WebViewHolder]:
+ * - Real-time focus-safe address bar synced across onPageStarted/onPageFinished/doUpdateVisitedHistory
+ * - Working Back/Forward toolbar buttons + system BackHandler + clean Home Screen return
+ * - Persistent per-site Brave AdBlock toggle (stored in Rust SQLite — stays OFF until turned ON)
+ * - Speed Dial BrowserHomeScreen with Favorites + cached auto-fetched icons
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -127,55 +98,44 @@ fun BrowserScreen(
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as PutInAirApp
+    val holder = app.webViewHolder
     val focusManager = LocalFocusManager.current
     val semanticColors = LocalPutAirColors.current
+    val scope = rememberCoroutineScope()
 
+    val browserState by holder.uiState.collectAsStateWithLifecycle()
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
     val blockedCount by NativeBridge.blockedRequestCount.collectAsStateWithLifecycle()
     val activeCaptcha by NativeBridge.activeCaptcha.collectAsStateWithLifecycle()
+    val favorites by NativeBridge.favorites.collectAsStateWithLifecycle()
 
-    var urlInput by remember { mutableStateOf("https://duckduckgo.com") }
-    var currentUrl by remember { mutableStateOf("https://duckduckgo.com") }
-    var loadProgress by remember { mutableIntStateOf(100) }
-    var isLoading by remember { mutableStateOf(false) }
-    var canGoBack by remember { mutableStateOf(false) }
-    var canGoForward by remember { mutableStateOf(false) }
-    var shieldsEnabled by remember { mutableStateOf(true) }
+    var addressField by remember { mutableStateOf(TextFieldValue("")) }
+    var isAddressBarFocused by remember { mutableStateOf(false) }
     var showShieldsSheet by remember { mutableStateOf(false) }
-
-    // File chooser callback & selected file registry for O(1) zero-copy FD lookup
     var filePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
-    val selectedFiles = remember { ConcurrentHashMap<String, PickedFileMeta>() }
-    val blobTempFiles = remember { ConcurrentHashMap<String, File>() }
-    val blobSessions = remember { ConcurrentHashMap<String, BlobStreamSession>() }
-    var captchaBaselineCookieHash by remember { mutableStateOf<Int?>(null) }
 
-    // Capture baseline cookie fingerprint when CAPTCHA becomes active
-    LaunchedEffect(activeCaptcha?.uploadId) {
-        val ch = activeCaptcha
-        captchaBaselineCookieHash = if (ch != null) {
-            CookieManager.getInstance().getCookie(ch.hostUrl)?.hashCode() ?: 0
-        } else null
-    }
-
-    // Apply WebView ProxyController dynamically whenever Tor toggle flips
-    LaunchedEffect(torEnabled) {
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            val controller = ProxyController.getInstance()
-            if (torEnabled) {
-                val cfg = ProxyConfig.Builder()
-                    .addProxyRule("socks5://127.0.0.1:9050")
-                    .addProxyRule("http://127.0.0.1:8118")
-                    .addBypassRule("127.0.0.1")
-                    .addBypassRule("localhost")
-                    .build()
-                controller.setProxyOverride(cfg, { it.run() }, {})
-            } else {
-                controller.clearProxyOverride({ it.run() }, {})
+    // Focus-safe address bar sync: NEVER overwrite while user is typing
+    LaunchedEffect(browserState.currentUrl, browserState.isOnHomeScreen, isAddressBarFocused) {
+        if (!isAddressBarFocused) {
+            val targetText = if (browserState.isOnHomeScreen) "" else browserState.currentUrl
+            if (addressField.text != targetText) {
+                addressField = TextFieldValue(
+                    text = targetText,
+                    selection = TextRange(targetText.length)
+                )
             }
         }
     }
 
+    // Open incoming CAPTCHA URL or external URL immediately
+    LaunchedEffect(pendingUrlToOpen) {
+        if (!pendingUrlToOpen.isNullOrBlank()) {
+            holder.openUrl(pendingUrlToOpen)
+            onPendingUrlConsumed()
+        }
+    }
+
+    // Wire native system file chooser to WebViewHolder's SelectedFileRegistry
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -185,79 +145,36 @@ fun BrowserScreen(
             cb?.onReceiveValue(null)
             return@rememberLauncherForActivityResult
         }
-        uris.forEach { uri ->
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            val meta = queryUriMeta(context, uri)
-            selectedFiles[meta.token] = meta
-        }
+        holder.registerPickedUris(uris)
         cb?.onReceiveValue(uris.toTypedArray())
     }
 
-    // Build or re-attach retained WebView (zero flicker, zero reload across tab switches)
-    val webView = remember(app) {
-        app.retainedWebView ?: createConfiguredWebView(
-            context = context,
-            selectedFiles = selectedFiles,
-            blobTempFiles = blobTempFiles,
-            blobSessions = blobSessions,
-            isShieldsEnabled = { shieldsEnabled },
-            onShowFileChooser = { cb ->
-                filePathCallback?.onReceiveValue(null)
-                filePathCallback = cb
-                filePickerLauncher.launch(arrayOf("*/*"))
-                true
-            },
-            onPageStateChanged = { url, loading, progress, back, fwd ->
-                currentUrl = url
-                urlInput = url
-                isLoading = loading
-                loadProgress = progress
-                canGoBack = back
-                canGoForward = fwd
-            },
-            onCheckCaptchaCookies = { pageUrl ->
-                val ch = activeCaptcha
-                if (ch != null && pageUrl.startsWith("http")) {
-                    val fresh = CookieManager.getInstance().getCookie(ch.hostUrl).orEmpty()
-                    val baseline = captchaBaselineCookieHash
-                    if (fresh.isNotEmpty() && (fresh.contains("cf_clearance") || (baseline != null && fresh.hashCode() != baseline))) {
-                        NativeBridge.resumeAfterCaptcha(ch.uploadId, fresh)
-                    }
-                }
-            }
-        ).also { created ->
-            app.retainedWebView = created
-            created.loadUrl("https://duckduckgo.com")
+    DisposableEffect(holder) {
+        holder.setFileChooserDelegate { cb ->
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = cb
+            filePickerLauncher.launch(arrayOf("*/*"))
+            true
         }
-    }
-
-    // Replay Rust/C++20 upload progress & HTTP responses back to webpage JS (fetch/XHR)
-    LaunchedEffect(webView) {
-        NativeBridge.jsReplayEvents.collect { ev ->
-            val script = "window.__putAirNativeCallback && window.__putAirNativeCallback(${ev.rawJson});"
-            webView.post { webView.evaluateJavascript(script, null) }
-        }
-    }
-
-    // Open incoming CAPTCHA URL or external URL when requested
-    LaunchedEffect(pendingUrlToOpen) {
-        if (!pendingUrlToOpen.isNullOrBlank()) {
-            val clean = sanitizeBrowserUrl(pendingUrlToOpen)
-            urlInput = clean
-            webView.loadUrl(clean)
-            onPendingUrlConsumed()
-        }
-    }
-
-    // Detach cleanly from parent ViewGroup on dispose WITHOUT destroying the WebView
-    DisposableEffect(webView) {
         onDispose {
-            (webView.parent as? ViewGroup)?.removeView(webView)
+            holder.setFileChooserDelegate(null)
+        }
+    }
+
+    // System Back button / predictive back gesture navigates inside WebView or returns to Home Screen
+    BackHandler(enabled = !browserState.isOnHomeScreen && browserState.canGoBack) {
+        holder.goBack()
+    }
+
+    // Check whether the currently open website is already starred in Favorites
+    val currentFavoriteMatch = remember(favorites, browserState.currentUrl, browserState.isOnHomeScreen) {
+        if (browserState.isOnHomeScreen || browserState.currentUrl.isBlank()) null
+        else {
+            val currentHost = NativeBridge.normalizeHost(browserState.currentUrl)
+            favorites.firstOrNull {
+                it.url.equals(browserState.currentUrl, ignoreCase = true) ||
+                    (currentHost.isNotEmpty() && NativeBridge.normalizeHost(it.url) == currentHost)
+            }
         }
     }
 
@@ -277,51 +194,79 @@ fun BrowserScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = { if (webView.canGoBack()) webView.goBack() },
-                        enabled = canGoBack,
-                        modifier = Modifier.testTag("browser_back_button")
+                        onClick = { holder.goBack() },
+                        enabled = browserState.canGoBack,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("browser_back_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.browser_back_cd)
-                        )
-                    }
-                    IconButton(
-                        onClick = { if (webView.canGoForward()) webView.goForward() },
-                        enabled = canGoForward,
-                        modifier = Modifier.testTag("browser_forward_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = stringResource(R.string.browser_forward_cd)
+                            contentDescription = stringResource(R.string.browser_back_cd),
+                            modifier = Modifier.size(20.dp)
                         )
                     }
 
-                    // Address Bar
+                    IconButton(
+                        onClick = { holder.goForward() },
+                        enabled = browserState.canGoForward,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("browser_forward_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = stringResource(R.string.browser_forward_cd),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            focusManager.clearFocus()
+                            holder.openHome()
+                        },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("browser_home_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Home,
+                            contentDescription = "Browser Home",
+                            tint = if (browserState.isOnHomeScreen) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // Focus-safe Address Bar
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(42.dp)
+                            .height(40.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val isOnion = currentUrl.contains(".onion", ignoreCase = true)
+                        val isOnion = browserState.currentUrl.contains(".onion", ignoreCase = true)
                         Icon(
                             imageVector = if (torEnabled || isOnion) Icons.Default.Security else Icons.Default.Lock,
                             contentDescription = null,
                             tint = if (torEnabled || isOnion) semanticColors.torAccent else semanticColors.directAccent,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         BasicTextField(
-                            value = urlInput,
-                            onValueChange = { urlInput = it },
+                            value = addressField,
+                            onValueChange = { addressField = it },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurface
@@ -330,17 +275,28 @@ fun BrowserScreen(
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                             keyboardActions = KeyboardActions(
                                 onGo = {
+                                    val typed = addressField.text.trim()
                                     focusManager.clearFocus()
-                                    val target = sanitizeBrowserUrl(urlInput)
-                                    urlInput = target
-                                    webView.loadUrl(target)
+                                    if (typed.isNotEmpty()) {
+                                        holder.openUrl(typed)
+                                    }
                                 }
                             ),
                             modifier = Modifier
                                 .weight(1f)
+                                .onFocusChanged { focusState ->
+                                    val focused = focusState.isFocused
+                                    if (focused && !isAddressBarFocused) {
+                                        // Select all on tap for effortless URL replacement
+                                        addressField = addressField.copy(
+                                            selection = TextRange(0, addressField.text.length)
+                                        )
+                                    }
+                                    isAddressBarFocused = focused
+                                }
                                 .testTag("browser_url_input"),
                             decorationBox = { inner ->
-                                if (urlInput.isEmpty()) {
+                                if (addressField.text.isEmpty()) {
                                     Text(
                                         text = stringResource(R.string.browser_url_placeholder),
                                         style = MaterialTheme.typography.bodyMedium,
@@ -354,42 +310,96 @@ fun BrowserScreen(
                         )
                     }
 
-                    // Brave Shields Toolbar Icon with Live Blocked Badge
+                    // Star / Add to Favorites button
+                    if (!browserState.isOnHomeScreen && browserState.currentUrl.startsWith("http")) {
+                        IconButton(
+                            onClick = {
+                                val existing = currentFavoriteMatch
+                                if (existing != null) {
+                                    NativeBridge.deleteFavorite(existing.id)
+                                } else {
+                                    val url = browserState.currentUrl
+                                    val title = browserState.pageTitle.ifBlank { browserState.currentHost }
+                                    val liveBitmap = holder.currentFaviconBitmap
+                                    val created = NativeBridge.upsertFavorite(title = title, url = url)
+                                    if (liveBitmap != null) {
+                                        scope.launch(Dispatchers.IO) {
+                                            val path = FaviconCache.saveBitmapForUrl(context, url, liveBitmap)
+                                            if (path != null) {
+                                                NativeBridge.updateFavoriteIconLocal(created.id, path)
+                                            }
+                                        }
+                                    } else {
+                                        NativeBridge.fetchFaviconAsync(context, created.id, url)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("browser_star_button")
+                        ) {
+                            Icon(
+                                imageVector = if (currentFavoriteMatch != null) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                contentDescription = if (currentFavoriteMatch != null) "Remove favorite" else "Add to favorites",
+                                tint = if (currentFavoriteMatch != null) {
+                                    semanticColors.warningAccent
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    // Brave Shields Icon reflecting persistent per-site AdBlock state
                     IconButton(
                         onClick = { showShieldsSheet = true },
-                        modifier = Modifier.testTag("browser_shields_button")
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("browser_shields_button")
                     ) {
+                        val shieldsActiveHere = browserState.isOnHomeScreen || browserState.siteAdblockEnabled
                         BadgedBox(
                             badge = {
-                                if (blockedCount > 0 && shieldsEnabled) {
+                                if (blockedCount > 0 && shieldsActiveHere) {
                                     Badge { Text(if (blockedCount > 99) "99+" else "$blockedCount") }
                                 }
                             }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Shield,
+                                imageVector = if (shieldsActiveHere) Icons.Filled.Shield else Icons.Outlined.Shield,
                                 contentDescription = stringResource(R.string.browser_shields_cd),
-                                tint = if (shieldsEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = if (shieldsActiveHere) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
 
-                    IconButton(
-                        onClick = { if (isLoading) webView.stopLoading() else webView.reload() },
-                        modifier = Modifier.testTag("browser_reload_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                            contentDescription = stringResource(
-                                if (isLoading) R.string.browser_stop_cd else R.string.browser_reload_cd
+                    if (!browserState.isOnHomeScreen) {
+                        IconButton(
+                            onClick = { holder.reloadOrStop() },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("browser_reload_button")
+                        ) {
+                            Icon(
+                                imageVector = if (browserState.isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                contentDescription = stringResource(
+                                    if (browserState.isLoading) R.string.browser_stop_cd else R.string.browser_reload_cd
+                                ),
+                                modifier = Modifier.size(20.dp)
                             )
-                        )
+                        }
                     }
                 }
 
-                if (isLoading && loadProgress in 1..99) {
+                if (!browserState.isOnHomeScreen && browserState.isLoading && browserState.progress in 1..99) {
                     LinearProgressIndicator(
-                        progress = { loadProgress / 100f },
+                        progress = { browserState.progress / 100f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp)
@@ -424,7 +434,7 @@ fun BrowserScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Complete the challenge below. Upload resumes automatically from ${formatBytes(ch.offsetBytes)}.",
+                                text = "Complete the challenge below. Upload resumes from ${formatBytes(ch.offsetBytes)}.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -443,21 +453,39 @@ fun BrowserScreen(
             }
         }
 
-        // Retained Chromium WebView Canvas
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                factory = {
-                    (webView.parent as? ViewGroup)?.removeView(webView)
-                    webView.layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    webView
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("chromium_webview")
-            )
+        // Main Content Canvas: Speed Dial Home Screen OR Retained Chromium WebView
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            if (browserState.isOnHomeScreen) {
+                BrowserHomeScreen(
+                    onOpenFavorite = { url -> holder.openUrl(url) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                val webView = remember(holder) { holder.getOrCreateWebView() }
+                DisposableEffect(webView) {
+                    onDispose {
+                        // Detach without destroying so active JS upload loops & scroll state survive
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                    }
+                }
+                AndroidView(
+                    factory = {
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        webView.layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        webView
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("chromium_webview")
+                )
+            }
         }
     }
 
@@ -469,36 +497,53 @@ fun BrowserScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val currentHost = browserState.currentHost
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.shields_title),
+                            text = if (currentHost.isNotEmpty() && !browserState.isOnHomeScreen) {
+                                "AdBlock for $currentHost"
+                            } else {
+                                stringResource(R.string.shields_title)
+                            },
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "$blockedCount trackers & ads blocked • Upload/CAPTCHA safe",
+                            text = if (currentHost.isNotEmpty() && !browserState.isOnHomeScreen) {
+                                if (browserState.siteAdblockEnabled) {
+                                    "Blocking ads & trackers on $currentHost"
+                                } else {
+                                    "Disabled for $currentHost (persists until turned ON)"
+                                }
+                            } else {
+                                "$blockedCount trackers & ads blocked • Upload/CAPTCHA safe"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
-                        checked = shieldsEnabled,
-                        onCheckedChange = { shieldsEnabled = it },
-                        modifier = Modifier.testTag("shields_master_switch")
-                    )
+                    if (currentHost.isNotEmpty() && !browserState.isOnHomeScreen) {
+                        Switch(
+                            checked = browserState.siteAdblockEnabled,
+                            onCheckedChange = { enabled ->
+                                holder.toggleCurrentSiteAdblock(enabled)
+                            },
+                            modifier = Modifier.testTag("shields_site_switch")
+                        )
+                    }
                 }
 
                 HorizontalDivider()
 
                 Text(
                     text = if (NativeBridge.isNativeLoaded) {
-                        "Engine: Brave adblock-rust 0.13.6 (C++20 JNI active)"
+                        "Engine: Brave adblock-rust 0.13.6 (WAL SQLite site overrides)"
                     } else {
-                        "Engine: Preview fallback (run build_native.ps1 for libputair_rust.so)"
+                        "Engine: Preview fallback (persisted per-site overrides active)"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
@@ -517,9 +562,10 @@ fun BrowserScreen(
                     Button(
                         onClick = {
                             NativeBridge.resetBlockedCounter()
-                            webView.reload()
+                            holder.reloadOrStop()
                             showShieldsSheet = false
                         },
+                        enabled = !browserState.isOnHomeScreen,
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Reload Clean")
@@ -528,288 +574,6 @@ fun BrowserScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-private fun createConfiguredWebView(
-    context: Context,
-    selectedFiles: ConcurrentHashMap<String, PickedFileMeta>,
-    blobTempFiles: ConcurrentHashMap<String, File>,
-    blobSessions: ConcurrentHashMap<String, BlobStreamSession>,
-    isShieldsEnabled: () -> Boolean,
-    onShowFileChooser: (ValueCallback<Array<Uri>>) -> Boolean,
-    onPageStateChanged: (url: String, loading: Boolean, progress: Int, canGoBack: Boolean, canGoForward: Boolean) -> Unit,
-    onCheckCaptchaCookies: (String) -> Unit
-): WebView {
-    val webView = WebView(context)
-    val settings = webView.settings
-    settings.javaScriptEnabled = true
-    settings.domStorageEnabled = true
-    settings.databaseEnabled = true
-    settings.allowFileAccess = false
-    settings.allowContentAccess = true
-    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-    settings.builtInZoomControls = true
-    settings.displayZoomControls = false
-    settings.useWideViewPort = true
-    settings.loadWithOverviewMode = true
-
-    val cm = CookieManager.getInstance()
-    cm.setAcceptCookie(true)
-    cm.setAcceptThirdPartyCookies(webView, false)
-
-    // Inject Brave Shields + Universal Form/XHR/Fetch Upload Hook at DOCUMENT_START
-    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-        val shieldsJs = readAssetText(context, "brave_shields_shim.js")
-        val uploadHookJs = readAssetText(context, "universal_upload_hook.js")
-        if (shieldsJs.isNotEmpty()) {
-            WebViewCompat.addDocumentStartJavaScript(webView, shieldsJs, setOf("*"))
-        }
-        if (uploadHookJs.isNotEmpty()) {
-            WebViewCompat.addDocumentStartJavaScript(webView, uploadHookJs, setOf("*"))
-        }
-    }
-
-    // Thin JS Bridge forwarding chosen file URIs / blob streams as raw ParcelFileDescriptors to C++20/Rust
-    webView.addJavascriptInterface(
-        object {
-            @JavascriptInterface
-            fun matchSelectedFile(name: String, size: Long, mime: String, lastModified: Long): String {
-                val match = selectedFiles.values.firstOrNull {
-                    it.displayName == name && (size <= 0L || it.sizeBytes == size)
-                } ?: selectedFiles.values.firstOrNull { it.displayName == name }
-                return match?.token ?: ""
-            }
-
-            @JavascriptInterface
-            fun beginBlobTransfer(
-                fileName: String,
-                mimeType: String,
-                totalSize: Long,
-                parentKey: String,
-                sliceStart: Long,
-                sliceEnd: Long
-            ): String {
-                return runCatching {
-                    val token = "blob_${UUID.randomUUID()}"
-                    val dir = File(context.cacheDir, "putair_blobs").apply { mkdirs() }
-                    val file = File(dir, "$token.bin")
-                    blobSessions[token] = BlobStreamSession(file, FileOutputStream(file), fileName, mimeType)
-                    token
-                }.getOrDefault("")
-            }
-
-            @JavascriptInterface
-            fun appendBlobChunk(token: String, base64Data: String): Boolean {
-                val session = blobSessions[token] ?: return false
-                return runCatching {
-                    val decoded = Base64.decode(base64Data, Base64.DEFAULT)
-                    session.output.write(decoded)
-                    true
-                }.getOrDefault(false)
-            }
-
-            @JavascriptInterface
-            fun finishBlobTransfer(token: String): String {
-                val session = blobSessions.remove(token) ?: return ""
-                runCatching { session.output.flush(); session.output.close() }
-                blobTempFiles[token] = session.file
-                return token
-            }
-
-            @JavascriptInterface
-            fun abortBlobTransfer(token: String) {
-                val session = blobSessions.remove(token) ?: return
-                runCatching { session.output.close(); session.file.delete() }
-            }
-
-            @JavascriptInterface
-            fun startUniversalUpload(payloadJson: String): Boolean {
-                val payload = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
-                val targetUrl = payload.optString("targetUrl")
-                if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return false
-                val token = payload.optString("fileToken")
-
-                val (pfd, sizeBytes) = openTokenPfd(context, token, selectedFiles, blobTempFiles)
-                    ?: return false
-
-                val textParts = JSONArray()
-                var fileFieldName = "file"
-                val ordered = payload.optJSONArray("orderedParts")
-                if (ordered != null) {
-                    for (i in 0 until ordered.length()) {
-                        val part = ordered.optJSONObject(i) ?: continue
-                        if (part.optString("kind") == "file") {
-                            fileFieldName = part.optString("name", "file")
-                        } else if (part.optString("kind") == "text") {
-                            textParts.put(
-                                JSONObject()
-                                    .put("name", part.optString("name"))
-                                    .put("value", part.optString("value"))
-                            )
-                        }
-                    }
-                }
-
-                val cookies = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
-                val nativeReq = JSONObject()
-                    .put("request_id", payload.optString("requestId"))
-                    .put("aggregation_key", payload.optString("aggregationKey"))
-                    .put("target_url", targetUrl)
-                    .put("method", payload.optString("method", "POST"))
-                    .put("body_kind", payload.optString("bodyKind", "multipart"))
-                    .put("file_field_name", fileFieldName)
-                    .put("file_name", payload.optString("fileName", "upload.bin"))
-                    .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
-                    .put("file_size_bytes", sizeBytes)
-                    .put("parent_total_bytes", payload.optLong("parentTotalBytes", sizeBytes))
-                    .put("slice_start", payload.optLong("sliceStart", 0L))
-                    .put("headers", payload.optJSONObject("headers") ?: JSONObject())
-                    .put("text_parts", textParts)
-                    .put("cookies", cookies)
-                    .toString()
-
-                val uploadId = NativeBridge.startUpload(nativeReq, pfd)
-                if (uploadId != null) {
-                    UploadForegroundService.ensureRunning(context)
-                    return true
-                }
-                return false
-            }
-
-            @JavascriptInterface
-            fun cancelInterceptedUpload(requestId: String) {
-                NativeBridge.uploads.value
-                    .firstOrNull { it.requestId == requestId }
-                    ?.let { NativeBridge.cancelUpload(it.id) }
-            }
-        },
-        "PutAirBridge"
-    )
-
-    webView.webChromeClient = object : WebChromeClient() {
-        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-            val u = view?.url ?: ""
-            onPageStateChanged(u, newProgress < 100, newProgress, view?.canGoBack() == true, view?.canGoForward() == true)
-        }
-
-        override fun onShowFileChooser(
-            webView: WebView?,
-            filePathCallback: ValueCallback<Array<Uri>>?,
-            fileChooserParams: FileChooserParams?
-        ): Boolean {
-            return if (filePathCallback != null) onShowFileChooser(filePathCallback) else false
-        }
-    }
-
-    webView.webViewClient = object : WebViewClient() {
-        override fun shouldInterceptRequest(
-            view: WebView?,
-            request: WebResourceRequest?
-        ): WebResourceResponse? {
-            if (request == null || !isShieldsEnabled() || request.isForMainFrame) {
-                return super.shouldInterceptRequest(view, request)
-            }
-            val url = request.url?.toString() ?: return null
-            val sourceUrl = request.requestHeaders["Referer"] ?: ""
-            val reqType = inferAdblockResourceType(url, request.requestHeaders["Accept"])
-            val decision = NativeBridge.adblockCheck(url, sourceUrl, reqType)
-            if (decision.matched) {
-                return WebResourceResponse(
-                    "text/plain",
-                    "UTF-8",
-                    204,
-                    "No Content",
-                    mapOf("X-PutAir-Blocked" to "BraveAdblockRust"),
-                    ByteArrayInputStream(ByteArray(0))
-                )
-            }
-            return super.shouldInterceptRequest(view, request)
-        }
-
-        override fun onPageFinished(view: WebView?, url: String?) {
-            super.onPageFinished(view, url)
-            val safeUrl = url ?: return
-            onPageStateChanged(safeUrl, false, 100, view?.canGoBack() == true, view?.canGoForward() == true)
-            onCheckCaptchaCookies(safeUrl)
-
-            if (isShieldsEnabled() && safeUrl.startsWith("http")) {
-                val cosmetic = NativeBridge.adblockCosmetic(safeUrl)
-                if (cosmetic.hideSelectors.isNotEmpty() || cosmetic.injectedScript.isNotEmpty()) {
-                    val selectorsJson = JSONArray(cosmetic.hideSelectors).toString()
-                    val scriptJson = JSONObject.quote(cosmetic.injectedScript)
-                    view?.evaluateJavascript(
-                        "window.__putAirApplyCosmetics && window.__putAirApplyCosmetics($selectorsJson, $scriptJson);",
-                        null
-                    )
-                }
-            }
-        }
-    }
-
-    return webView
-}
-
-private fun openTokenPfd(
-    context: Context,
-    token: String,
-    selectedFiles: ConcurrentHashMap<String, PickedFileMeta>,
-    blobTempFiles: ConcurrentHashMap<String, File>
-): Pair<ParcelFileDescriptor, Long>? {
-    selectedFiles[token]?.let { meta ->
-        val pfd = runCatching { context.contentResolver.openFileDescriptor(meta.uri, "r") }.getOrNull()
-        if (pfd != null) {
-            val size = if (meta.sizeBytes > 0L) meta.sizeBytes else pfd.statSize.coerceAtLeast(0L)
-            return pfd to size
-        }
-    }
-    blobTempFiles.remove(token)?.let { file ->
-        val pfd = runCatching { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull()
-        if (pfd != null) {
-            val len = file.length()
-            // Unlink temp file safely on Linux while fd remains open
-            runCatching { file.delete() }
-            return pfd to len
-        }
-    }
-    return null
-}
-
-private fun queryUriMeta(context: Context, uri: Uri): PickedFileMeta {
-    var name = "upload.bin"
-    var size = 0L
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-        ?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
-            }
-        }
-    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-    return PickedFileMeta(
-        token = "file_${UUID.randomUUID()}",
-        uri = uri,
-        displayName = name,
-        sizeBytes = size,
-        mimeType = mime
-    )
-}
-
-private fun readAssetText(context: Context, fileName: String): String =
-    runCatching { context.assets.open(fileName).bufferedReader().use { it.readText() } }.getOrDefault("")
-
-private fun inferAdblockResourceType(url: String, accept: String?): String {
-    val lower = url.lowercase()
-    return when {
-        lower.endsWith(".js") || lower.contains(".js?") -> "script"
-        lower.endsWith(".css") || lower.contains(".css?") -> "stylesheet"
-        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".webp") || lower.endsWith(".gif") -> "image"
-        accept?.contains("text/css") == true -> "stylesheet"
-        accept?.contains("image/") == true -> "image"
-        else -> "xmlhttprequest"
     }
 }
 

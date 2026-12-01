@@ -270,7 +270,7 @@ private suspend fun executeDiagnostics(context: Context): List<DiagnosticItem> =
 
         // 5. Retained WebView & Zero-Flicker State
         val app = context.applicationContext as PutInAirApp
-        val webViewRetained = app.retainedWebView != null
+        val webViewRetained = app.isWebViewRetained()
         results.add(
             DiagnosticItem(
                 id = "webview_retention",
