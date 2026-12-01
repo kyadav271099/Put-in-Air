@@ -81,11 +81,11 @@ jobs:
               with open(adblock_rs, "r") as f:
                   rs = f.read()
 
-              rs = rs.replace(".add_filters(", ".add_filter_list(")
+              rs = re.sub(r'\.add_filters\(\s*&?([a-zA-Z0-9_]+)\s*,', r'.add_filter_list(\1.join("\\n"),', rs)
               rs = re.sub(r'Engine::from_filter_set\(\s*([^,]+?)\s*,\s*(?:true|false)\s*\)', r'Engine::new_with_filter_set(\1)', rs)
               rs = rs.replace(
                   "ResourceStorage::from_json(&res_json)",
-                  "adblock::resources::InMemoryResourceStorage::from_json(&res_json).map(ResourceStorage::from_backend)"
+                  f"serde_json::from_str::{LT}Vec{LT}adblock::resources::Resource{GT}{GT}(&res_json).map(|r| ResourceStorage::from_backend(adblock::resources::InMemoryResourceStorage::from_resources(r)))"
               )
               rs = re.sub(
                   r'Request::new\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,)]+?)\s*\)',
