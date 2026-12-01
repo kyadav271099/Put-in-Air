@@ -8,15 +8,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Language
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -25,25 +21,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.theme.PutInAirTheme
 import com.putair.putair.BrowserScreen
+import com.putair.putair.CompactBottomBar
+import com.putair.putair.DiagnosticsScreen
 import com.putair.putair.MotionSpecs
+import com.putair.putair.NativeBridge
+import com.putair.putair.PutAirNavRoutes
 import com.putair.putair.PutInAirApp
 import com.putair.putair.UploadForegroundService
 import com.putair.putair.UploadScreen
-
-private const val ROUTE_UPLOADS = "uploads"
-private const val ROUTE_BROWSER = "browser"
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
 
@@ -100,24 +102,33 @@ private fun PutInAirRoot(
 ) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
-    val currentRoute = backStack?.destination?.route ?: ROUTE_UPLOADS
+    val currentRoute = backStack?.destination?.route ?: PutAirNavRoutes.UPLOADS
     val isExpandedScreen = LocalConfiguration.current.screenWidthDp >= 700
+    val tabs = PutAirNavRoutes.defaultTabs
+
+    val activeUploadCountFlow = remember {
+        NativeBridge.uploads
+            .map { list -> list.count { it.status == "ACTIVE" } }
+            .distinctUntilChanged()
+    }
 
     LaunchedEffect(pendingUrl) {
-        if (!pendingUrl.isNullOrBlank() && currentRoute != ROUTE_BROWSER) {
-            navController.navigate(ROUTE_BROWSER) {
+        if (!pendingUrl.isNullOrBlank() && currentRoute != PutAirNavRoutes.BROWSER) {
+            navController.navigate(PutAirNavRoutes.BROWSER) {
                 launchSingleTop = true
                 restoreState = true
             }
         }
     }
 
-    val navigateTo: (String) -> Unit = { route ->
-        if (currentRoute != route) {
-            navController.navigate(route) {
-                popUpTo(ROUTE_UPLOADS) { saveState = true }
-                launchSingleTop = true
-                restoreState = true
+    val navigateTo: (String) -> Unit = remember(navController, currentRoute) {
+        { route ->
+            if (currentRoute != route) {
+                navController.navigate(route) {
+                    popUpTo(PutAirNavRoutes.UPLOADS) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
             }
         }
     }
@@ -125,20 +136,23 @@ private fun PutInAirRoot(
     if (isExpandedScreen) {
         Row(modifier = Modifier.fillMaxSize()) {
             NavigationRail {
-                NavigationRailItem(
-                    selected = currentRoute == ROUTE_UPLOADS,
-                    onClick = { navigateTo(ROUTE_UPLOADS) },
-                    icon = { Icon(Icons.Default.CloudUpload, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_uploads)) },
-                    modifier = Modifier.testTag("nav_uploads_tab")
-                )
-                NavigationRailItem(
-                    selected = currentRoute == ROUTE_BROWSER,
-                    onClick = { navigateTo(ROUTE_BROWSER) },
-                    icon = { Icon(Icons.Default.Language, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_browser)) },
-                    modifier = Modifier.testTag("nav_browser_tab")
-                )
+                tabs.forEach { tab ->
+                    val isSelected = currentRoute == tab.route
+                    val label = stringResource(tab.labelRes)
+                    NavigationRailItem(
+                        selected = isSelected,
+                        onClick = { navigateTo(tab.route) },
+                        icon = {
+                            Icon(
+                                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                                contentDescription = label,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag(tab.testTag)
+                    )
+                }
             }
             Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                 PutInAirNavHost(
@@ -151,23 +165,15 @@ private fun PutInAirRoot(
         }
     } else {
         Scaffold(
+            // Bottom bar handles navigationBarsPadding() directly for crisp flush edge-to-edge fit
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                NavigationBar(modifier = Modifier.navigationBarsPadding()) {
-                    NavigationBarItem(
-                        selected = currentRoute == ROUTE_UPLOADS,
-                        onClick = { navigateTo(ROUTE_UPLOADS) },
-                        icon = { Icon(Icons.Default.CloudUpload, contentDescription = null) },
-                        label = { Text(stringResource(R.string.nav_uploads)) },
-                        modifier = Modifier.testTag("nav_uploads_tab")
-                    )
-                    NavigationBarItem(
-                        selected = currentRoute == ROUTE_BROWSER,
-                        onClick = { navigateTo(ROUTE_BROWSER) },
-                        icon = { Icon(Icons.Default.Language, contentDescription = null) },
-                        label = { Text(stringResource(R.string.nav_browser)) },
-                        modifier = Modifier.testTag("nav_browser_tab")
-                    )
-                }
+                CompactBottomBar(
+                    tabs = tabs,
+                    currentRoute = currentRoute,
+                    onSelectRoute = navigateTo,
+                    activeUploadCountFlow = activeUploadCountFlow
+                )
             }
         ) { innerPadding ->
             Box(
@@ -188,27 +194,30 @@ private fun PutInAirRoot(
 
 @Composable
 private fun PutInAirNavHost(
-    navController: androidx.navigation.NavHostController,
+    navController: NavHostController,
     pendingUrl: String?,
     onPendingUrlConsumed: () -> Unit,
     onOpenUrlInBrowser: (String) -> Unit
 ) {
     NavHost(
         navController = navController,
-        startDestination = ROUTE_UPLOADS,
+        startDestination = PutAirNavRoutes.UPLOADS,
         enterTransition = { MotionSpecs.navEnterTransition },
         exitTransition = { MotionSpecs.navExitTransition },
         popEnterTransition = { MotionSpecs.navEnterTransition },
         popExitTransition = { MotionSpecs.navExitTransition }
     ) {
-        composable(ROUTE_UPLOADS) {
-            UploadScreen(onOpenUrlInBrowser = onOpenUrlInBrowser)
-        }
-        composable(ROUTE_BROWSER) {
+        composable(PutAirNavRoutes.BROWSER) {
             BrowserScreen(
                 pendingUrlToOpen = pendingUrl,
                 onPendingUrlConsumed = onPendingUrlConsumed
             )
+        }
+        composable(PutAirNavRoutes.UPLOADS) {
+            UploadScreen(onOpenUrlInBrowser = onOpenUrlInBrowser)
+        }
+        composable(PutAirNavRoutes.DIAGNOSTICS) {
+            DiagnosticsScreen()
         }
     }
 }

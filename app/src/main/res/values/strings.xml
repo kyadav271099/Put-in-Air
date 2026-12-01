@@ -4,6 +4,7 @@
     <!-- Navigation -->
     <string name="nav_uploads">Uploads</string>
     <string name="nav_browser">Browser</string>
+    <string name="nav_diagnostics">Diagnostics</string>
 
     <!-- Network / Tor States -->
     <string name="tor_status_connected">Tor Active</string>
