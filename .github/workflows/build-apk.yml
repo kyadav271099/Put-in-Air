@@ -36,7 +36,7 @@ jobs:
           rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cargo-ndk
 
-      - name: Auto-patch config, Cargo.toml, resources & Kotlin wiring
+      - name: Auto-patch config, Rust crate, resources & Kotlin wiring
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
@@ -48,7 +48,7 @@ jobs:
           LT = chr(60)
           GT = chr(62)
 
-          # 0. Fix invalid tokio-util "sync" feature in Cargo.toml
+          # 0a. Fix invalid tokio-util "sync" feature in Cargo.toml
           for root, dirs, files in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "target")]
               if "Cargo.toml" in files:
@@ -74,6 +74,32 @@ jobs:
                   )
                   with open(cargo_path, "w") as f:
                       f.write(c_txt)
+
+          # 0b. Patch rust_core/src/adblock_engine.rs for adblock 0.13.6 API
+          adblock_rs = "rust_core/src/adblock_engine.rs"
+          if os.path.exists(adblock_rs):
+              with open(adblock_rs, "r") as f:
+                  rs = f.read()
+
+              rs = rs.replace(".add_filters(", ".add_filter_list(")
+              rs = re.sub(r'Engine::from_filter_set\(\s*([^,]+?)\s*,\s*(?:true|false)\s*\)', r'Engine::new_with_filter_set(\1)', rs)
+              rs = rs.replace(
+                  "ResourceStorage::from_json(&res_json)",
+                  "adblock::resources::InMemoryResourceStorage::from_json(&res_json).map(ResourceStorage::from_backend)"
+              )
+              rs = re.sub(
+                  r'Request::new\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,)]+?)\s*\)',
+                  r'Request::new(\1, \2, \3, "")',
+                  rs
+              )
+              rs = rs.replace("res.matched", "res.filter.is_some()")
+              rs = re.sub(
+                  r'exception:\s*res\.exception\s*,',
+                  'exception: res.exception.as_ref().map(|e| format!("{:?}", e)),',
+                  rs
+              )
+              with open(adblock_rs, "w") as f:
+                  f.write(rs)
 
           # 1. Find CMakeLists.txt if present
           cmake_rel_to_app = None
