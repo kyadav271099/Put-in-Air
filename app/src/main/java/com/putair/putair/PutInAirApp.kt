@@ -2,27 +2,40 @@ package com.putair.putair
 
 import android.app.Application
 import android.webkit.WebView
+import com.putair.putair.data.AppDatabase
+import com.putair.putair.data.UploadRepository
+import com.putair.putair.engine.UploadEngine
+import com.putair.putair.tor.OrbotProxyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-/**
- * Minimal Application shell engineered for <16ms cold start.
- * Performs zero I/O or library loading in onCreate(); defers native Rust/C++20
- * initialization to Dispatchers.IO right after the first Compose frame renders.
- */
 class PutInAirApp : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Single retained Chromium WebView across tab switches (zero flicker, zero reload)
     @Volatile
     var retainedWebView: WebView? = null
 
+    val database: AppDatabase by lazy {
+        AppDatabase.getInstance(applicationContext)
+    }
+
+    val orbotProxyManager: OrbotProxyManager by lazy {
+        OrbotProxyManager(applicationContext)
+    }
+
+    val uploadRepository: UploadRepository by lazy {
+        UploadRepository(database.uploadDao())
+    }
+
+    val uploadEngine: UploadEngine by lazy {
+        UploadEngine(applicationContext, uploadRepository, orbotProxyManager)
+    }
+
     override fun onCreate() {
         super.onCreate()
-        // Intentionally empty on main thread for ultra-fast cold start
     }
 
     fun warmUpNativeAsync() {
