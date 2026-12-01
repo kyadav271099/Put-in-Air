@@ -23,6 +23,38 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Install Android NDK & CMake
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust & cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          cargo install cargo-ndk
+
+      - name: Build Rust native library
+        run: |
+          CARGO_TOML=$(find . -maxdepth 4 -name "Cargo.toml" | head -n 1)
+          if [ -n "$CARGO_TOML" ]; then
+            RUST_DIR=$(dirname "$CARGO_TOML")
+            echo "Found Cargo.toml in $RUST_DIR — compiling libputair_rust.so..."
+            mkdir -p app/src/main/jniLibs
+            (cd "$RUST_DIR" && cargo ndk -t arm64-v8a -t armeabi-v7a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release)
+            for abi in arm64-v8a armeabi-v7a; do
+              if [ -d "app/src/main/jniLibs/$abi" ] && [ ! -f "app/src/main/jniLibs/$abi/libputair_rust.so" ]; then
+                FIRST_SO=$(find "app/src/main/jniLibs/$abi" -name "lib*.so" | head -n 1)
+                if [ -n "$FIRST_SO" ]; then
+                  cp "$FIRST_SO" "app/src/main/jniLibs/$abi/libputair_rust.so"
+                fi
+              fi
+            done
+          else
+            echo "WARNING: No Cargo.toml found in repository."
+          fi
+
       - name: Auto-patch config, resources & Kotlin wiring
         run: |
           if [ ! -f debug.keystore ]; then
@@ -35,7 +67,16 @@ jobs:
           LT = chr(60)
           GT = chr(62)
 
-          # 1. Patch app/build.gradle.kts
+          # 1. Find CMakeLists.txt if present
+          cmake_rel_to_app = None
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "target")]
+              if "CMakeLists.txt" in files:
+                  full_cmake = os.path.join(root, "CMakeLists.txt")
+                  cmake_rel_to_app = os.path.relpath(full_cmake, "app").replace("\\", "/")
+                  break
+
+          # 2. Patch app/build.gradle.kts
           gradle_path = "app/build.gradle.kts"
           if os.path.exists(gradle_path):
               with open(gradle_path, "r") as f:
@@ -46,6 +87,18 @@ jobs:
 
               content = content.replace('signingConfigs.getByName("debugConfig")', 'signingConfigs.getByName("debug")')
               content = content.replace('signingConfigs["debugConfig"]', 'signingConfigs.getByName("debug")')
+
+              if cmake_rel_to_app and "externalNativeBuild" not in content and "android {" in content:
+                  cmake_block = (
+                      'android {\n'
+                      '    externalNativeBuild {\n'
+                      '        cmake {\n'
+                      f'            path = file("{cmake_rel_to_app}")\n'
+                      '            version = "3.22.1"\n'
+                      '        }\n'
+                      '    }\n'
+                  )
+                  content = content.replace("android {", cmake_block, 1)
 
               extra_deps = []
               if "com.squareup.okhttp3:okhttp:" not in content:
@@ -62,7 +115,7 @@ jobs:
               with open(gradle_path, "w") as f:
                   f.write(content)
 
-          # 2. Patch missing strings in app/src/main/res/values/strings.xml
+          # 3. Patch missing strings in app/src/main/res/values/strings.xml
           strings_path = "app/src/main/res/values/strings.xml"
           if os.path.exists(strings_path):
               with open(strings_path, "r") as f:
@@ -103,7 +156,7 @@ jobs:
                   with open(strings_path, "w") as f:
                       f.write(s_content)
 
-          # 3. Inspect constructor signatures and wire PutInAirApp.kt
+          # 4. Inspect constructor signatures and wire PutInAirApp.kt
           def extract_constructor_params(filepath, class_name):
               if not os.path.exists(filepath):
                   return []
@@ -230,7 +283,7 @@ jobs:
               }}
               """))
 
-          # 4. Repair stripped lines 67 & 73 in MainViewModel.kt
+          # 5. Repair stripped lines 67 & 73 in MainViewModel.kt
           vm_path = "app/src/main/java/com/putair/putair/ui/MainViewModel.kt"
           if os.path.exists(vm_path):
               with open(vm_path, "r") as f:
