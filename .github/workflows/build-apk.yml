@@ -23,8 +23,12 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Auto-patch config & resources
+      - name: Auto-patch config, resources & imports
         run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
           python3 - << 'EOF'
           import os, re
 
@@ -34,17 +38,18 @@ jobs:
               with open(gradle_path, "r") as f:
                   content = f.read()
 
-              # Remove google-services plugin if google-services.json is absent
               if not os.path.exists("app/google-services.json"):
                   content = re.sub(r'.*google-services.*\n', '', content)
 
-              # Add missing OkHttp, DataStore, and Room dependencies
+              content = content.replace('signingConfigs.getByName("debugConfig")', 'signingConfigs.getByName("debug")')
+              content = content.replace('signingConfigs["debugConfig"]', 'signingConfigs.getByName("debug")')
+
               extra_deps = []
-              if "okhttp" not in content:
+              if "com.squareup.okhttp3:okhttp:" not in content:
                   extra_deps.append('    implementation("com.squareup.okhttp3:okhttp:4.12.0")')
-              if "datastore-preferences" not in content:
+              if "androidx.datastore:datastore-preferences:" not in content:
                   extra_deps.append('    implementation("androidx.datastore:datastore-preferences:1.1.4")')
-              if "room-runtime" not in content:
+              if "androidx.room:room-runtime:" not in content:
                   extra_deps.append('    implementation("androidx.room:room-runtime:2.7.0")')
                   extra_deps.append('    implementation("androidx.room:room-ktx:2.7.0")')
 
@@ -54,7 +59,16 @@ jobs:
               with open(gradle_path, "w") as f:
                   f.write(content)
 
-          # 2. Patch app/src/main/res/values/strings.xml
+          # 2. Fix UploadEngine package import in PutInAirApp.kt
+          app_path = "app/src/main/java/com/putair/putair/PutInAirApp.kt"
+          if os.path.exists(app_path):
+              with open(app_path, "r") as f:
+                  app_code = f.read()
+              app_code = app_code.replace("com.putair.putair.engine.UploadEngine", "com.putair.putair.upload.UploadEngine")
+              with open(app_path, "w") as f:
+                  f.write(app_code)
+
+          # 3. Patch all missing strings in app/src/main/res/values/strings.xml
           strings_path = "app/src/main/res/values/strings.xml"
           if os.path.exists(strings_path):
               with open(strings_path, "r") as f:
@@ -67,6 +81,23 @@ jobs:
                   "browser_intercept_active": "Intercept Active",
                   "browser_direct_upload_action": "Direct Upload",
                   "label_chunks_format": "%1$d / %2$d chunks",
+                  "action_retry_failed_chunks": "Retry Failed Chunks",
+                  "action_retry": "Retry",
+                  "label_route_tor_onion": "Tor (.onion)",
+                  "label_route_tor": "Tor",
+                  "label_route_direct": "Direct",
+                  "label_sha256_verified": "SHA-256 Verified",
+                  "label_sha256_pending": "SHA-256 Pending",
+                  "label_sha256_mismatch": "SHA-256 Mismatch",
+                  "quick_upload_chunk_size_label": "Chunk Size",
+                  "quick_upload_method_label": "HTTP Method",
+                  "tor_status_connecting": "Connecting to Tor...",
+                  "tor_status_orbot_off": "Orbot is Off",
+                  "tor_orbot_install_action": "Install Orbot",
+                  "notif_verifying_title": "Verifying upload...",
+                  "notif_uploading_title": "Uploading file...",
+                  "notif_completed_title": "Upload completed",
+                  "notif_failed_title": "Upload failed",
               }
               additions = ""
               for key, val in missing_strings.items():
