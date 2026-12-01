@@ -85,7 +85,7 @@ jobs:
               rs = re.sub(r'Engine::from_filter_set\(\s*([^,]+?)\s*,\s*(?:true|false)\s*\)', r'Engine::new_with_filter_set(\1)', rs)
               rs = rs.replace(
                   "ResourceStorage::from_json(&res_json)",
-                  f"serde_json::from_str::{LT}Vec{LT}adblock::resources::Resource{GT}{GT}(&res_json).map(|r| ResourceStorage::from_backend(adblock::resources::InMemoryResourceStorage::from_resources(r)))"
+                  f"serde_json::from_str::{LT}Vec{LT}adblock::resources::Resource{GT}{GT}(&res_json)"
               )
               rs = re.sub(
                   r'Request::new\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,)]+?)\s*\)',
