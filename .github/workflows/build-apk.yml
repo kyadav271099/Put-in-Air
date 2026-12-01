@@ -23,6 +23,62 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Auto-patch config & resources
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          # 1. Patch app/build.gradle.kts
+          gradle_path = "app/build.gradle.kts"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r") as f:
+                  content = f.read()
+
+              # Remove google-services plugin if google-services.json is absent
+              if not os.path.exists("app/google-services.json"):
+                  content = re.sub(r'.*google-services.*\n', '', content)
+
+              # Add missing OkHttp, DataStore, and Room dependencies
+              extra_deps = []
+              if "okhttp" not in content:
+                  extra_deps.append('    implementation("com.squareup.okhttp3:okhttp:4.12.0")')
+              if "datastore-preferences" not in content:
+                  extra_deps.append('    implementation("androidx.datastore:datastore-preferences:1.1.4")')
+              if "room-runtime" not in content:
+                  extra_deps.append('    implementation("androidx.room:room-runtime:2.7.0")')
+                  extra_deps.append('    implementation("androidx.room:room-ktx:2.7.0")')
+
+              if extra_deps and "dependencies {" in content:
+                  content = content.replace("dependencies {", "dependencies {\n" + "\n".join(extra_deps) + "\n", 1)
+
+              with open(gradle_path, "w") as f:
+                  f.write(content)
+
+          # 2. Patch app/src/main/res/values/strings.xml
+          strings_path = "app/src/main/res/values/strings.xml"
+          if os.path.exists(strings_path):
+              with open(strings_path, "r") as f:
+                  s_content = f.read()
+
+              missing_strings = {
+                  "tor_badge_active": "Tor Active",
+                  "tor_badge_direct": "Direct",
+                  "browser_home_cd": "Home",
+                  "browser_intercept_active": "Intercept Active",
+                  "browser_direct_upload_action": "Direct Upload",
+                  "label_chunks_format": "%1$d / %2$d chunks",
+              }
+              additions = ""
+              for key, val in missing_strings.items():
+                  if f'name="{key}"' not in s_content:
+                      additions += f'    <string name="{key}">{val}</string>\n'
+
+              if additions and "</resources>" in s_content:
+                  s_content = s_content.replace("</resources>", additions + "</resources>")
+                  with open(strings_path, "w") as f:
+                      f.write(s_content)
+          EOF
+
       - name: Build Debug APK
         run: gradle assembleDebug
 
