@@ -64,13 +64,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
-    val chunksByUploadId: StateFlow<Map<String, List<ChunkEntity>>> = repository.chunksByUploadId.stateIn(
+    val chunksByUploadId: StateFlow>> = repository.chunksByUploadId.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyMap()
     )
 
-    val liveTelemetry: StateFlow<Map<String, UploadTelemetry>> = uploadEngine.telemetry
+    val liveTelemetry: StateFlow> = uploadEngine.telemetry
     val isTorEnabled: StateFlow<Boolean> = orbotProxyManager.isTorEnabled
     val torConnectionState: StateFlow<TorConnectionState> = orbotProxyManager.connectionState
     val activeProxyEndpoint: StateFlow<String?> = orbotProxyManager.activeProxyEndpoint
@@ -118,6 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun launchOrbotApp() {
         val intent = orbotProxyManager.buildLaunchOrbotIntent()
         if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             runCatching { app.startActivity(intent) }
         } else {
             openOrbotInstallPage()
@@ -125,11 +126,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openOrbotInstallPage() {
-        runCatching { app.startActivity(orbotProxyManager.buildInstallOrbotIntent()) }
+        val intent = orbotProxyManager.buildInstallOrbotIntent().apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { app.startActivity(intent) }
     }
 
     fun dispatchBackgroundUpload(request: UploadDispatchRequest) {
-        // Persist read permission safely if granted by Android SAF
         runCatching {
             app.contentResolver.takePersistableUriPermission(
                 request.fileUri,
