@@ -32,6 +32,9 @@ jobs:
           python3 - << 'EOF'
           import os, re
 
+          LT = chr(60)
+          GT = chr(62)
+
           # 1. Patch app/build.gradle.kts
           gradle_path = "app/build.gradle.kts"
           if os.path.exists(gradle_path):
@@ -100,147 +103,24 @@ jobs:
                   with open(strings_path, "w") as f:
                       f.write(s_content)
 
-          # 3. Inspect constructor signatures and wire PutInAirApp.kt
-          def extract_constructor_params(filepath, class_name):
-              if not os.path.exists(filepath):
-                  return []
-              with open(filepath, "r") as f:
-                  src = f.read()
-              m = re.search(rf'class\s+{class_name}\b[^{{]*?\(', src, re.DOTALL)
-              if not m:
-                  return []
-              start = m.end()
-              depth = 1
-              i = start
-              while i < len(src) and depth > 0:
-                  if src[i] == '(':
-                      depth += 1
-                  elif src[i] == ')':
-                      depth -= 1
-                  i += 1
-              params_str = src[start:i-1]
-              params, cur, d_angle, d_paren = [], [], 0, 0
-              for ch in params_str:
-                  if ch == '<': d_angle += 1
-                  elif ch == '>': d_angle -= 1
-                  elif ch == '(': d_paren += 1
-                  elif ch == ')': d_paren -= 1
-                  if ch == ',' and d_angle == 0 and d_paren == 0:
-                      params.append(''.join(cur).strip())
-                      cur = []
-                  else:
-                      cur.append(ch)
-              if ''.join(cur).strip():
-                  params.append(''.join(cur).strip())
-              parsed = []
-              for p in params:
-                  if '=' in p:
-                      continue
-                  p = re.sub(r'@\w+(\([^)]*\))?\s*', '', p).strip()
-                  m_p = re.search(r'(\w+)\s*:\s*([\w.<>?]+)', p)
-                  if m_p:
-                      parsed.append((m_p.group(1), m_p.group(2)))
-              return parsed
-
-          def map_arg(ptype):
-              base = ptype.replace('?', '').split('.')[-1]
-              return {
-                  "Context": "applicationContext",
-                  "Application": "this",
-                  "OrbotProxyManager": "orbotProxyManager",
-                  "UploadRepository": "uploadRepository",
-                  "UploadInspectorAndFixer": "uploadInspector",
-                  "UploadDao": "database.uploadDao()",
-                  "AppDatabase": "database",
-              }.get(base, "applicationContext")
-
-          insp_params = extract_constructor_params(
-              "app/src/main/java/com/putair/putair/inspector/UploadInspectorAndFixer.kt",
-              "UploadInspectorAndFixer"
-          )
-          eng_params = extract_constructor_params(
-              "app/src/main/java/com/putair/putair/upload/UploadEngine.kt",
-              "UploadEngine"
-          )
-
-          inspector_args = ", ".join(f"{name} = {map_arg(ptype)}" for name, ptype in insp_params)
-          engine_args = ", ".join(f"{name} = {map_arg(ptype)}" for name, ptype in eng_params)
-
-          app_path = "app/src/main/java/com/putair/putair/PutInAirApp.kt"
-          with open(app_path, "w") as f:
-              f.write(f"""package com.putair.putair
-
-          import android.app.Application
-          import android.webkit.WebView
-          import com.putair.putair.data.AppDatabase
-          import com.putair.putair.data.UploadRepository
-          import com.putair.putair.inspector.UploadInspectorAndFixer
-          import com.putair.putair.tor.OrbotProxyManager
-          import com.putair.putair.upload.UploadEngine
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.launch
-
-          class PutInAirApp : Application() {{
-
-              private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-              @Volatile
-              var retainedWebView: WebView? = null
-
-              val database: AppDatabase by lazy {{
-                  AppDatabase.getInstance(applicationContext)
-              }}
-
-              val orbotProxyManager: OrbotProxyManager by lazy {{
-                  OrbotProxyManager(applicationContext)
-              }}
-
-              val uploadRepository: UploadRepository by lazy {{
-                  UploadRepository(database.uploadDao())
-              }}
-
-              val uploadInspector: UploadInspectorAndFixer by lazy {{
-                  UploadInspectorAndFixer({inspector_args})
-              }}
-
-              val uploadEngine: UploadEngine by lazy {{
-                  UploadEngine({engine_args})
-              }}
-
-              override fun onCreate() {{
-                  super.onCreate()
-              }}
-
-              fun warmUpNativeAsync() {{
-                  appScope.launch {{
-                      NativeBridge.initOnIo(applicationContext)
-                  }}
-              }}
-
-              override fun onTerminate() {{
-                  super.onTerminate()
-                  NativeBridge.shutdown()
-              }}
-          }}
-          """)
-
-          # 4. Repair stripped StateFlow generic types in MainViewModel.kt
+          # 3. Repair stripped lines 67 & 73 in MainViewModel.kt
           vm_path = "app/src/main/java/com/putair/putair/ui/MainViewModel.kt"
           if os.path.exists(vm_path):
               with open(vm_path, "r") as f:
                   vm_code = f.read()
+
               vm_code = re.sub(r'^Package\s+', 'package ', vm_code)
               vm_code = re.sub(
-                  r'val\s+chunksByUploadId\s*:[^=\n]*=',
-                  'val chunksByUploadId: StateFlow>> =',
-                  vm_code
+                  r'^[ \t]*val\s+chunksByUploadId\b.*$',
+                  f'    val chunksByUploadId: StateFlow{LT}Map{LT}String, List{LT}ChunkEntity{GT}{GT}{GT} = repository.chunksByUploadId.stateIn(',
+                  vm_code,
+                  flags=re.MULTILINE
               )
               vm_code = re.sub(
-                  r'val\s+liveTelemetry\s*:[^=\n]*=',
-                  'val liveTelemetry: StateFlow> =',
-                  vm_code
+                  r'^[ \t]*val\s+liveTelemetry\b.*$',
+                  f'    val liveTelemetry: StateFlow{LT}Map{LT}String, UploadTelemetry{GT}{GT} = uploadEngine.telemetry',
+                  vm_code,
+                  flags=re.MULTILINE
               )
               with open(vm_path, "w") as f:
                   f.write(vm_code)
