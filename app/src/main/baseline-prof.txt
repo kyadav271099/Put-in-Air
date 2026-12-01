@@ -1,0 +1,18 @@
+# Baseline Profile for put in air — Cold Start, Navigation, Upload LazyColumn & Adblock Engine
+HSPLcom/putair/putair/PutInAirApp;->onCreate()V
+HSPLcom/putair/putair/startup/AppStartupOptimizer;->scheduleDeferredWarmup(Landroid/content/Context;Lkotlin/jvm/functions/Function0;)V
+HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/example/MainActivityKt;->PutInAirRoot(Lcom/putair/putair/ui/MainViewModel;Ljava/lang/String;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+HSPLcom/putair/putair/ui/UploadScreenKt;->UploadScreen(Lcom/putair/putair/ui/MainViewModel;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;II)V
+HSPLcom/putair/putair/ui/UploadCardComponentsKt;->UploadHistoryCard(**)V
+HSPLcom/putair/putair/ui/MainViewModel;-><init>(Landroid/app/Application;)V
+HSPLcom/putair/putair/browser/WebViewHolder;->getOrCreateWebView(Landroid/content/Context;Lcom/putair/putair/browser/PutAirJsBridge;Lcom/putair/putair/adblock/BraveAdblockEngine;Lcom/putair/putair/adblock/BraveShieldsManager;)Landroid/webkit/WebView;
+HSPLcom/putair/putair/adblock/BraveAdblockEngine;->checkNetworkUrls(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/putair/putair/adblock/AdblockResult;
+HSPLcom/putair/putair/tor/OrbotProxyManager;->buildUploadHttpClient(ZZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLcom/putair/putair/upload/CountingRequestBody;->writeTo(Lokio/BufferedSink;)V
+HSPLcom/putair/putair/upload/UniversalUploadExecutor;->executeInterceptedUpload(Lcom/putair/putair/upload/UniversalUploadPayload;)V
+HSPLcom/putair/putair/inspector/CaptchaChallengeDetector;->detect(ILjava/util/Map;Ljava/lang/String;Ljava/lang/String;)Lcom/putair/putair/inspector/CaptchaChallengeInfo;
+Landroidx/compose/foundation/lazy/LazyListState;
+Landroidx/navigation/compose/NavHostKt;
+Landroidx/webkit/WebViewCompat;
+Lokhttp3/OkHttpClient;

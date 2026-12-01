@@ -1,0 +1,13 @@
+! Title: Brave Specific Filters & Unbreak (brave-unbreak.txt)
+! Never break CAPTCHA verifications, cloud upload presigned URLs, or core site auth
+@@||challenges.cloudflare.com^$important
+@@||www.google.com/recaptcha/^$important
+@@||www.gstatic.com/recaptcha/^$important
+@@||hcaptcha.com^$important
+@@||js.hcaptcha.com^$important
+@@||newassets.hcaptcha.com^$important
+@@||httpbin.org^$important
+@@||check.torproject.org^$important
+||brave-test-tracker.invalid^
+||ad-metrics.example^
+##.brave-demo-ad-slot

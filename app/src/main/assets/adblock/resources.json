@@ -1,0 +1,20 @@
+[
+  {
+    "name": "nobab",
+    "aliases": ["bab-defuser"],
+    "kind": { "mime": "application/javascript" },
+    "content": "KGZ1bmN0aW9uKCkgeyB3aW5kb3cuYmxvY2tBZEJsb2NrID0gZmFsc2U7IHdpbmRvdy5mdWNrQWRibG9jayA9IGZhbHNlOyB9KSgpOw=="
+  },
+  {
+    "name": "noopjs",
+    "aliases": ["blank.js"],
+    "kind": { "mime": "application/javascript" },
+    "content": "KGZ1bmN0aW9uKCkge30pKCk7"
+  },
+  {
+    "name": "1x1.gif",
+    "aliases": ["1x1-transparent.gif"],
+    "kind": { "mime": "image/gif" },
+    "content": "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+  }
+]

@@ -1,0 +1,18 @@
+! Title: Fanboy Annoyances & Cookie Notices Starter Bundle
+||cookiebot.com^
+||consent.cookiebot.com^
+||cdn.cookielaw.org^
+||geolocation.onetrust.com^
+||consent.trustarc.com^
+||quantcast.mgr.consensu.org^
+||cmp.osano.com^
+||cdn.privacy-mgmt.com^
+##.cookie-banner
+##.cookie-consent-banner
+##.cookie-notice
+###onetrust-banner-sdk
+###CybotCookiebotDialog
+##.cc-window
+##.gdpr-banner
+##.newsletter-popup
+##.subscribe-modal-overlay

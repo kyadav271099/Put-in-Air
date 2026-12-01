@@ -1,43 +1,38 @@
 package com.putair.putair
 
 import android.app.Application
-import com.putair.putair.data.AppDatabase
-import com.putair.putair.data.UploadRepository
-import com.putair.putair.inspector.UploadInspectorAndFixer
-import com.putair.putair.tor.OrbotProxyManager
-import com.putair.putair.upload.UploadEngine
+import android.webkit.WebView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
+/**
+ * Minimal Application shell engineered for <16ms cold start.
+ * Performs zero I/O or library loading in onCreate(); defers native Rust/C++20
+ * initialization to Dispatchers.IO right after the first Compose frame renders.
+ */
 class PutInAirApp : Application() {
 
-    lateinit var database: AppDatabase
-        private set
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    lateinit var uploadRepository: UploadRepository
-        private set
-
-    lateinit var orbotProxyManager: OrbotProxyManager
-        private set
-
-    lateinit var uploadInspectorAndFixer: UploadInspectorAndFixer
-        private set
-
-    lateinit var uploadEngine: UploadEngine
-        private set
+    // Single retained Chromium WebView across tab switches (zero flicker, zero reload)
+    @Volatile
+    var retainedWebView: WebView? = null
 
     override fun onCreate() {
         super.onCreate()
-        database = AppDatabase.getInstance(this)
-        uploadRepository = UploadRepository(database.uploadDao())
-        orbotProxyManager = OrbotProxyManager(this)
-        uploadInspectorAndFixer = UploadInspectorAndFixer(
-            repository = uploadRepository,
-            orbotProxyManager = orbotProxyManager
-        )
-        uploadEngine = UploadEngine(
-            context = this,
-            repository = uploadRepository,
-            orbotProxyManager = orbotProxyManager,
-            inspector = uploadInspectorAndFixer
-        )
+        // Intentionally empty on main thread for ultra-fast cold start
+    }
+
+    fun warmUpNativeAsync() {
+        appScope.launch {
+            NativeBridge.initOnIo(applicationContext)
+        }
+    }
+
+    override fun onTerminate() {
+        super.onTerminate()
+        NativeBridge.shutdown()
     }
 }

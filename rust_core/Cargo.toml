@@ -1,0 +1,54 @@
+[package]
+name = "putair_rust"
+version = "2.0.0"
+edition = "2021"
+description = "put in air — High-performance Rust core (Tokio/Reqwest streaming uploads, Tor SOCKS5h, Brave Adblock 0.13.6, Auto-Fix/CAPTCHA recovery, WAL SQLite)"
+
+[lib]
+name = "putair_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Async runtime & streaming I/O
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net"] }
+tokio-util = { version = "0.7", features = ["io", "sync"] }
+bytes = "1.10"
+futures-core = "0.3"
+futures-util = "0.3"
+
+# HTTP/HTTPS/HTTP2 + Tor socks5h (remote DNS, zero DNS leaks) via rustls
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "stream", "multipart", "http2", "charset"] }
+
+# Brave's open-source Adblock engine (github.com/brave/adblock-rust)
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "resource-assembler"] }
+
+# Native SQLite (WAL mode) bundled for zero Android version variance
+rusqlite = { version = "0.33", features = ["bundled"] }
+
+# Integrity, serialization, concurrency, OS interop
+sha2 = "0.10"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+parking_lot = "0.12"
+once_cell = "1.21"
+url = "2.5"
+rand = "0.8"
+libc = "0.2"
+uuid = { version = "1.12", features = ["v4"] }
+log = "0.4"
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# ------------------------------------------------------------------------------
+# Windows PowerShell build commands (run from repository root):
+#   rustup target add aarch64-linux-android armv7-linux-androideabi
+#   cargo install cargo-ndk
+#   cargo ndk -t arm64-v8a -t armeabi-v7a -o app/src/main/jniLibs build --manifest-path rust_core/Cargo.toml --release
+# ------------------------------------------------------------------------------
