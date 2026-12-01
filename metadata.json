@@ -1,0 +1,6 @@
+{
+  "name": "put in air",
+  "description": "Chromium-powered browser and resilient chunked background upload engine with SHA-256 integrity verification, auto-inspect/auto-fix diagnostics, and deep Tor/Orbot proxy routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

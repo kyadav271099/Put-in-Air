@@ -1,0 +1,82 @@
+<resources>
+    <string name="app_name">put in air</string>
+
+    <!-- Navigation -->
+    <string name="nav_browser">Browser</string>
+    <string name="nav_uploads">Uploads</string>
+
+    <!-- Network / Tor States -->
+    <string name="tor_status_connected">Tor Connected</string>
+    <string name="tor_status_connecting">Connecting…</string>
+    <string name="tor_status_orbot_off">Orbot Off</string>
+    <string name="tor_status_direct">Direct</string>
+    <string name="tor_badge_active">Tor Active</string>
+    <string name="tor_badge_direct">Direct</string>
+    <string name="tor_toggle_label">Tor / Orbot</string>
+    <string name="tor_orbot_missing_title">Orbot Not Installed</string>
+    <string name="tor_orbot_missing_body">Orbot is required to route browser traffic and background uploads through the Tor network and .onion endpoints. Install Orbot from Google Play or F-Droid, start it, and toggle Tor back on.</string>
+    <string name="tor_orbot_start_action">Launch Orbot</string>
+    <string name="tor_orbot_install_action">Get Orbot</string>
+    <string name="action_dismiss">Dismiss</string>
+
+    <!-- Browser -->
+    <string name="browser_url_placeholder">Enter URL, .onion, or search…</string>
+    <string name="browser_back_cd">Navigate back</string>
+    <string name="browser_forward_cd">Navigate forward</string>
+    <string name="browser_reload_cd">Reload page</string>
+    <string name="browser_stop_cd">Stop loading</string>
+    <string name="browser_go_cd">Open address</string>
+    <string name="browser_home_cd">Browser home</string>
+    <string name="browser_intercept_active">Upload Bridge Armed</string>
+    <string name="browser_direct_upload_action">Quick Upload</string>
+
+    <!-- Uploads -->
+    <string name="uploads_title">put in air</string>
+    <string name="uploads_subtitle">Chunked Relay &amp; Diagnostics</string>
+    <string name="tab_active">Active</string>
+    <string name="tab_queued_paused">Queued / Paused</string>
+    <string name="tab_completed">Completed</string>
+    <string name="tab_failed">Failed</string>
+    <string name="tab_all">All History</string>
+    <string name="uploads_empty_title">Airspace Clear</string>
+    <string name="uploads_empty_body">Initiate any file upload inside the built-in browser or tap Quick Upload to dispatch a chunked, SHA-256 verified transfer in the background.</string>
+    <string name="uploads_quick_add">New Chunked Upload</string>
+
+    <!-- Upload Actions & Labels -->
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_retry_failed_chunks">Retry Failed Chunks</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Remove</string>
+    <string name="action_autofix_log">Auto-Fix Log</string>
+    <string name="label_route_tor_onion">Tor .onion</string>
+    <string name="label_route_tor">Tor</string>
+    <string name="label_route_direct">Direct</string>
+    <string name="label_sha256_verified">SHA-256 Verified</string>
+    <string name="label_sha256_pending">Hashing SHA-256…</string>
+    <string name="label_sha256_mismatch">SHA-256 Mismatch</string>
+    <string name="label_chunks_format">Chunks %1$d / %2$d</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="notif_channel_uploads_name">Background Uploads</string>
+    <string name="notif_channel_uploads_desc">Live progress, transfer speed, and integrity verification for active chunked uploads.</string>
+    <string name="notif_uploading_title">Uploading %1$s</string>
+    <string name="notif_paused_title">Paused: %1$s</string>
+    <string name="notif_verifying_title">Verifying SHA-256: %1$s</string>
+    <string name="notif_completed_title">Verified &amp; Uploaded: %1$s</string>
+    <string name="notif_failed_title">Upload Failed: %1$s</string>
+
+    <!-- Quick Upload Dialog -->
+    <string name="quick_upload_title">Dispatch Chunked Upload</string>
+    <string name="quick_upload_url_label">Destination Endpoint URL</string>
+    <string name="quick_upload_field_label">Multipart Field Name</string>
+    <string name="quick_upload_pick_file">Choose File from Storage</string>
+    <string name="quick_upload_start">Start Background Upload</string>
+    <string name="quick_upload_chunk_size_label">Chunk Size</string>
+    <string name="quick_upload_method_label">HTTP Method</string>
+
+    <!-- Notification permission banner -->
+    <string name="permission_notif_banner">Enable notifications to see live background upload progress and Pause/Cancel controls.</string>
+    <string name="permission_notif_grant">Enable</string>
+</resources>
