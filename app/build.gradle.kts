@@ -133,7 +133,8 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // Minimal Kotlin OS shell ONLY — zero OkHttp, zero Room DB (all networking, adblocking, and SQLite live in Rust/C++20).
 dependencies {
   implementation("androidx.room:room-runtime:2.7.0")
-  implementation("androidx.room:room-ktx:2.7.0")   implementation("com.squareup.okhttp3:okhttp:4.12.0")
+  implementation("androidx.room:room-ktx:2.7.0") 
+  implementation("com.squareup.okhttp3:okhttp:4.12.0")
   implementation("androidx.datastore:datastore-preferences:1.1.4")
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.activity.compose)
