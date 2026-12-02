@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -12,6 +13,7 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.ServiceWorkerController
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -22,6 +24,8 @@ import android.webkit.WebViewClient
 import androidx.compose.runtime.Immutable
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CoroutineScope
@@ -50,7 +54,8 @@ data class BrowserUiState(
     val progress: Int = 100,
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
-    val siteAdblockEnabled: Boolean = true
+    val siteAdblockEnabled: Boolean = true,
+    val desktopMode: Boolean = false
 )
 
 private data class RegisteredFile(
@@ -71,6 +76,8 @@ private data class BlobTempSession(
 
 /**
  * Retains a single Chromium WebView instance across Compose tab switches and owns:
+ * - Standard Chrome Mobile / Desktop identity (zero `; wv`, zero `Version/4.0`, clean `Sec-CH-UA`
+ *   Client Hints, suppressed `X-Requested-With`, full Service Worker + WebCrypto + IndexedDB support)
  * - Real-time URL / Back / Forward state synced in onPageStarted, onPageFinished, and doUpdateVisitedHistory
  * - Clean Home Screen <-> WebView back-stack navigation (handling about:blank cleanly)
  * - Persistent per-site AdBlock enforcement in both shouldInterceptRequest and cosmetic injection
@@ -267,6 +274,22 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     /**
+     * Switches between standard Chrome Mobile and Chrome Desktop identity (both User-Agent
+     * and Sec-CH-UA Client Hints) and reloads the active page cleanly.
+     */
+    fun setDesktopMode(enabled: Boolean) {
+        if (_uiState.value.desktopMode == enabled) return
+        _uiState.update { it.copy(desktopMode = enabled) }
+        val wv = webViewInstance ?: return
+        applyChromeIdentity(wv.settings, desktopMode = enabled)
+        wv.settings.useWideViewPort = true
+        wv.settings.loadWithOverviewMode = true
+        if (!_uiState.value.isOnHomeScreen) {
+            wv.reload()
+        }
+    }
+
+    /**
      * Toggles per-site AdBlock persistently in Rust SQLite and immediately reloads
      * the page. Never auto-resets on reload, redirect, or app restart.
      */
@@ -382,24 +405,113 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
+    /**
+     * Strips Android WebView fingerprints (`; wv`, `Version/4.0`) from the system Chromium
+     * User-Agent, aligns `Sec-CH-UA` Client Hints to standard Google Chrome / Chromium brands,
+     * and suppresses `X-Requested-With` so modern web apps (Proton Drive, Mega, Google Drive)
+     * never reject the browser as an unsupported WebView.
+     */
+    private fun applyChromeIdentity(settings: WebSettings, desktopMode: Boolean) {
+        val defaultUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }
+            .getOrDefault("Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36")
+
+        val chromeMatch = CHROME_VERSION_REGEX.find(defaultUa)
+        val chromeMajor = chromeMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: "135"
+        val chromeFull = chromeMatch?.groupValues?.getOrNull(0)
+            ?.removePrefix("Chrome/")
+            ?.takeIf { it.isNotBlank() }
+            ?: "$chromeMajor.0.0.0"
+
+        val cleanMobileUa = defaultUa
+            .replace(WV_TOKEN_AFTER_SEMI_REGEX, "")
+            .replace(WV_TOKEN_BEFORE_SEMI_REGEX, "")
+            .replace(VERSION_TOKEN_REGEX, "")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+
+        val desktopUa =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeFull Safari/537.36"
+
+        settings.userAgentString = if (desktopMode) desktopUa else cleanMobileUa
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+            runCatching {
+                val brands = listOf(
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Chromium")
+                        .setMajorVersion(chromeMajor)
+                        .setFullVersion(chromeFull)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(chromeMajor)
+                        .setFullVersion(chromeFull)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Not-A.Brand")
+                        .setMajorVersion("99")
+                        .setFullVersion("99.0.0.0")
+                        .build()
+                )
+                val metadata = UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(chromeFull)
+                    .setPlatform(if (desktopMode) "Linux" else "Android")
+                    .setPlatformVersion(if (desktopMode) "6.6.0" else Build.VERSION.RELEASE)
+                    .setArchitecture(if (desktopMode) "x86" else "arm")
+                    .setModel(if (desktopMode) "" else Build.MODEL)
+                    .setMobile(!desktopMode)
+                    .setBitness(64)
+                    .build()
+                WebSettingsCompat.setUserAgentMetadata(settings, metadata)
+            }
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            runCatching {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+            }
+        }
+    }
+
+    private fun configureServiceWorkers() {
+        runCatching {
+            val swSettings = ServiceWorkerController.getInstance().serviceWorkerWebSettings
+            swSettings.allowContentAccess = true
+            swSettings.allowFileAccess = false
+            swSettings.blockNetworkLoads = false
+            swSettings.cacheMode = WebSettings.LOAD_DEFAULT
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(): WebView {
+        configureServiceWorkers()
+
         val webView = WebView(appContext)
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        @Suppress("DEPRECATION")
         settings.databaseEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(false)
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
 
+        applyChromeIdentity(settings, desktopMode = _uiState.value.desktopMode)
+
+        // Enable cookies + cross-subdomain SSO cookies (e.g., account.proton.me <-> drive.proton.me)
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(webView, false)
+        cm.setAcceptThirdPartyCookies(webView, true)
 
         // Inject Brave Shields shim + Universal Upload Hook at DOCUMENT_START on main frame + all iframes
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -590,7 +702,6 @@ class WebViewHolder(private val appContext: Context) {
                     currentFaviconBitmap = icon
                     val pageUrl = view?.url.orEmpty()
                     if (pageUrl.startsWith("http")) {
-                        // Also refresh cached icon if this site is already pinned as a favorite
                         val host = NativeBridge.normalizeHost(pageUrl)
                         val matchingFav = NativeBridge.favorites.value.firstOrNull {
                             NativeBridge.normalizeHost(it.url) == host && it.iconPath.isBlank()
@@ -643,7 +754,6 @@ class WebViewHolder(private val appContext: Context) {
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                // Critical for modern SPAs changing URLs via history.pushState / replaceState
                 syncNavigationState(view = view, url = url)
             }
 
@@ -704,7 +814,7 @@ class WebViewHolder(private val appContext: Context) {
     private fun queryUriMeta(uri: Uri): RegisteredFile {
         var name = "upload.bin"
         var size = 0L
-        var lastMod = 0L
+        val lastMod = 0L
         appContext.contentResolver.query(
             uri,
             arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
@@ -735,13 +845,27 @@ class WebViewHolder(private val appContext: Context) {
 
     private fun inferAdblockResourceType(url: String, accept: String?): String {
         val lower = url.lowercase()
+        val path = lower.substringBefore('?').substringBefore('#')
         return when {
-            lower.endsWith(".js") || lower.contains(".js?") -> "script"
-            lower.endsWith(".css") || lower.contains(".css?") -> "stylesheet"
-            lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".webp") || lower.endsWith(".gif") -> "image"
+            path.endsWith(".wasm") -> "wasm"
+            path.endsWith(".js") || path.endsWith(".mjs") -> "script"
+            path.endsWith(".css") -> "stylesheet"
+            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") -> "font"
+            path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
+                path.endsWith(".ico") -> "image"
+            accept?.contains("application/wasm") == true -> "wasm"
             accept?.contains("text/css") == true -> "stylesheet"
             accept?.contains("image/") == true -> "image"
             else -> "xmlhttprequest"
         }
+    }
+
+    companion object {
+        private val CHROME_VERSION_REGEX = Regex("Chrome/(\\d+)(?:\\.\\d+){0,3}")
+        private val WV_TOKEN_AFTER_SEMI_REGEX = Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE)
+        private val WV_TOKEN_BEFORE_SEMI_REGEX = Regex("\\bwv\\s*;\\s*", RegexOption.IGNORE_CASE)
+        private val VERSION_TOKEN_REGEX = Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s*", RegexOption.IGNORE_CASE)
+        private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
     }
 }

@@ -11,7 +11,23 @@
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
   var sliceMetaMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var xhrStateMap = typeof WeakMap === 'function' ? new WeakMap() : null;
   var hostBurstHistory = Object.create(null);
+
+  function defineSafeMethod(target, propName, wrapperFn) {
+    try {
+      Object.defineProperty(target, propName, {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: wrapperFn
+      });
+    } catch (e) {
+      try {
+        target[propName] = wrapperFn;
+      } catch (err) {}
+    }
+  }
 
   function getBridge() {
     try {
@@ -48,8 +64,32 @@
 
   function isUploadMethod(method) {
     var m = (method || '').toUpperCase();
-    // Explicitly skip OPTIONS preflight, GET, HEAD, DELETE
     return m === 'POST' || m === 'PUT' || m === 'PATCH';
+  }
+
+  // Always pass small auth, key-exchange, SRP, and API metadata calls straight through untouched
+  function isSmallAuthOrApiEndpoint(absUrl, headersMap) {
+    try {
+      var u = new URL(absUrl);
+      var p = (u.pathname || '').toLowerCase();
+      if (p.indexOf('/auth') >= 0 ||
+          p.indexOf('/oauth') >= 0 ||
+          p.indexOf('/srp') >= 0 ||
+          p.indexOf('/keys') >= 0 ||
+          p.indexOf('/login') >= 0 ||
+          p.indexOf('/token') >= 0 ||
+          p.indexOf('/session') >= 0 ||
+          p.indexOf('/events') >= 0) {
+        return true;
+      }
+      var ct = (headersMap['Content-Type'] || headersMap['content-type'] || '').toLowerCase();
+      if (ct.indexOf('application/json') >= 0 ||
+          ct.indexOf('application/x-www-form-urlencoded') >= 0 ||
+          ct.indexOf('text/plain') >= 0) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
   }
 
   function recordHostBurst(host, sizeBytes, hasRangeOrSlice) {
@@ -62,13 +102,13 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 0. Track File.prototype.slice() / Blob.prototype.slice() for zero-copy FD slicing
+  // 0. Track File.prototype.slice() / Blob.prototype.slice() via Reflect.apply
   // ---------------------------------------------------------------------------
   try {
-    if (sliceMetaMap && typeof Blob !== 'undefined' && Blob.prototype && Blob.prototype.slice) {
+    if (sliceMetaMap && typeof Blob !== 'undefined' && Blob.prototype && typeof Blob.prototype.slice === 'function') {
       var origBlobSlice = Blob.prototype.slice;
-      Blob.prototype.slice = function (start, end, contentType) {
-        var sliced = origBlobSlice.apply(this, arguments);
+      defineSafeMethod(Blob.prototype, 'slice', function slice(start, end, contentType) {
+        var sliced = Reflect.apply(origBlobSlice, this, arguments);
         try {
           var parentMeta = sliceMetaMap.get(this);
           var isFile = typeof File !== 'undefined' && this instanceof File;
@@ -94,7 +134,7 @@
           }
         } catch (err) {}
         return sliced;
-      };
+      });
     }
   } catch (e) {}
 
@@ -197,9 +237,7 @@
       } catch (e) {}
     }
 
-    // 2. File.prototype.slice() chunk (e.g. spacebyte.in / Resumable.js / Uppy / TUS):
-    //    Match the parent File in SelectedFileRegistry and stream [sliceStart..sliceStart+sliceLength)
-    //    directly from the native ParcelFileDescriptor with ZERO JS base64 copying!
+    // 2. File.prototype.slice() chunk -> stream [sliceStart..sliceStart+sliceLength) from native FD
     if (sliceMeta) {
       try {
         var parentToken = bridge.matchSelectedFile(
@@ -224,7 +262,7 @@
       } catch (e) {}
     }
 
-    // 3. Dynamically generated / WASM-encrypted Blob -> stream cleanly to native cache FD
+    // 3. Dynamically generated / WebCrypto-encrypted Blob -> stream cleanly to native cache FD
     var parentKey = sliceMeta
       ? (host + '::' + sliceMeta.parentName + '::' + sliceMeta.parentSize)
       : (host + '::' + name + '::' + size);
@@ -304,25 +342,30 @@
 
   // ---------------------------------------------------------------------------
   // 2. Inspect outgoing body (FormData / File / Blob / ArrayBuffer)
+  //    Never intercepts small API, auth, or encryption-key requests.
   // ---------------------------------------------------------------------------
   function analyzeBody(body, headersMap, absUrl) {
     if (!body) return Promise.resolve(null);
-    // Never intercept plain JSON/text/URLSearchParams API calls
     if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
       return Promise.resolve(null);
     }
 
     var host = extractHost(absUrl);
 
-    // Case A: FormData (captures ALL metadata text fields + File/Blob entries in exact order)
+    // Case A: FormData (captures metadata text fields + substantial File/Blob entries in order)
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       var entries = [];
       var fileCount = 0;
+      var totalBinaryBytes = 0;
+      var hasExplicitFile = false;
       if (typeof body.forEach === 'function') {
         body.forEach(function (value, key) {
-          if ((typeof File !== 'undefined' && value instanceof File) ||
-              (typeof Blob !== 'undefined' && value instanceof Blob)) {
+          var isFileObj = typeof File !== 'undefined' && value instanceof File;
+          var isBlobObj = typeof Blob !== 'undefined' && value instanceof Blob;
+          if (isFileObj || isBlobObj) {
             fileCount += 1;
+            totalBinaryBytes += (value.size || 0);
+            if (isFileObj) hasExplicitFile = true;
             entries.push({ isFile: true, key: key, value: value });
           } else {
             entries.push({ isFile: false, key: key, value: String(value) });
@@ -330,6 +373,10 @@
         });
       }
       if (fileCount === 0) return Promise.resolve(null);
+      // Pass through small FormData encryption-key/metadata blobs (e.g., Proton key packets) untouched
+      if (!hasExplicitFile && totalBinaryBytes < BINARY_THRESHOLD_BYTES && !hasChunkedHeaders(headersMap)) {
+        return Promise.resolve(null);
+      }
 
       var orderedParts = [];
       var primaryFileInfo = null;
@@ -369,13 +416,12 @@
     // Case B: File or Blob
     if ((typeof File !== 'undefined' && body instanceof File) ||
         (typeof Blob !== 'undefined' && body instanceof Blob)) {
-      var isFileObj = typeof File !== 'undefined' && body instanceof File;
+      var isFileObjB = typeof File !== 'undefined' && body instanceof File;
       var sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
       var isRange = hasChunkedHeaders(headersMap);
-      // Skip tiny JSON/API blobs (< 64 KB) unless it's an explicit File or chunk slice
       var ct = (body.type || headersMap['Content-Type'] || headersMap['content-type'] || '').toLowerCase();
-      if (!isFileObj && !sliceMeta && !isRange &&
-          ((body.size || 0) < BINARY_THRESHOLD_BYTES || ct.indexOf('application/json') >= 0)) {
+      if (!isFileObjB && !sliceMeta && !isRange &&
+          ((body.size || 0) < BINARY_THRESHOLD_BYTES || ct.indexOf('application/json') >= 0 || isSmallAuthOrApiEndpoint(absUrl, headersMap))) {
         return Promise.resolve(null);
       }
       return resolveFileOrBlobToNativeToken(body, 'upload.bin', host).then(function (resolved) {
@@ -388,12 +434,13 @@
       });
     }
 
-    // Case C: ArrayBuffer or TypedArray >= 64 KB (or chunked range)
+    // Case C: ArrayBuffer or TypedArray >= 64 KB (or chunked range), never small auth/key buffers
     var isArrayBuffer = typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer;
     var isArrayView = typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body);
     if (isArrayBuffer || isArrayView) {
       var byteLen = body.byteLength || 0;
-      if (byteLen >= BINARY_THRESHOLD_BYTES || hasChunkedHeaders(headersMap)) {
+      if ((byteLen >= BINARY_THRESHOLD_BYTES || hasChunkedHeaders(headersMap)) &&
+          !isSmallAuthOrApiEndpoint(absUrl, headersMap)) {
         var contentType = headersMap['Content-Type'] || headersMap['content-type'] || 'application/octet-stream';
         var wrappedBlob = new Blob([body], { type: contentType });
         return resolveFileOrBlobToNativeToken(wrappedBlob, 'binary_chunk.bin', host).then(function (resolved) {
@@ -480,11 +527,12 @@
 
   function applySyntheticXhrResponse(xhr, msg) {
     try {
+      var st = xhrStateMap ? xhrStateMap.get(xhr) : null;
       var status = typeof msg.status === 'number' ? msg.status : 200;
       var statusText = msg.statusText || (status >= 200 && status < 300 ? 'OK' : 'Error');
       var bodyText = typeof msg.body === 'string' ? msg.body : '';
       var headersMap = msg.headers || {};
-      var responseUrl = msg.responseUrl || xhr.__putAirUrl || '';
+      var responseUrl = msg.responseUrl || (st && st.url) || '';
 
       var responseVal = bodyText;
       if (xhr.responseType === 'json') {
@@ -499,8 +547,8 @@
         return k.toLowerCase() + ': ' + headersMap[k];
       }).join('\r\n');
 
-      xhr.getAllResponseHeaders = function () { return rawHeadersStr; };
-      xhr.getResponseHeader = function (name) {
+      defineSafeMethod(xhr, 'getAllResponseHeaders', function getAllResponseHeaders() { return rawHeadersStr; });
+      defineSafeMethod(xhr, 'getResponseHeader', function getResponseHeader(name) {
         if (!name) return null;
         var target = String(name).toLowerCase();
         var keys = Object.keys(headersMap);
@@ -508,7 +556,7 @@
           if (keys[i].toLowerCase() === target) return headersMap[keys[i]];
         }
         return null;
-      };
+      });
 
       Object.defineProperty(xhr, 'status', { configurable: true, get: function () { return status; } });
       Object.defineProperty(xhr, 'statusText', { configurable: true, get: function () { return statusText; } });
@@ -516,7 +564,6 @@
       Object.defineProperty(xhr, 'response', { configurable: true, get: function () { return responseVal; } });
       Object.defineProperty(xhr, 'responseURL', { configurable: true, get: function () { return responseUrl; } });
 
-      // Step through HEADERS_RECEIVED (2) -> LOADING (3) -> DONE (4) for strict SPA libraries (Axios/Uppy/jQuery)
       Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 2; } });
       try { xhr.dispatchEvent(new Event('readystatechange')); } catch (e) {}
       Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return 3; } });
@@ -533,7 +580,7 @@
     } catch (e) {}
   }
 
-  window.__putAirNativeCallback = function (msg) {
+  defineSafeMethod(window, '__putAirNativeCallback', function (msg) {
     if (!msg || !msg.requestId) return;
     var entry = pendingRequests[msg.requestId];
     if (!entry) return;
@@ -591,11 +638,15 @@
         } catch (e) {}
       }
     }
-  };
+  });
 
   // ---------------------------------------------------------------------------
-  // 4. HTML <form> Interception (submit event + prototype.submit)
+  // 4. HTML <form> Interception (submit event + prototype.submit via Reflect.apply)
   // ---------------------------------------------------------------------------
+  var origFormSubmit = (typeof HTMLFormElement !== 'undefined' && HTMLFormElement.prototype)
+    ? HTMLFormElement.prototype.submit
+    : null;
+
   function interceptHtmlForm(form) {
     if (!form || !form.querySelectorAll) return false;
     var bridge = getBridge();
@@ -619,17 +670,17 @@
 
     analyzeBody(fd, {}, absUrl).then(function (analyzed) {
       if (!analyzed) {
-        HTMLFormElement.prototype.__putAirOrigSubmit.call(form);
+        if (origFormSubmit) Reflect.apply(origFormSubmit, form, []);
         return;
       }
       var reqId = nextRequestId();
       var payload = buildDispatchPayload(reqId, absUrl, method, {}, analyzed);
       var started = bridge.startUniversalUpload(JSON.stringify(payload));
-      if (!started) {
-        HTMLFormElement.prototype.__putAirOrigSubmit.call(form);
+      if (!started && origFormSubmit) {
+        Reflect.apply(origFormSubmit, form, []);
       }
     }).catch(function () {
-      try { HTMLFormElement.prototype.__putAirOrigSubmit.call(form); } catch (e) {}
+      try { if (origFormSubmit) Reflect.apply(origFormSubmit, form, []); } catch (e) {}
     });
 
     return true;
@@ -645,110 +696,124 @@
     } catch (e) {}
   }, true);
 
-  if (typeof HTMLFormElement !== 'undefined' && HTMLFormElement.prototype && !HTMLFormElement.prototype.__putAirOrigSubmit) {
-    HTMLFormElement.prototype.__putAirOrigSubmit = HTMLFormElement.prototype.submit;
-    HTMLFormElement.prototype.submit = function () {
+  if (origFormSubmit) {
+    defineSafeMethod(HTMLFormElement.prototype, 'submit', function submit() {
       try {
         if (interceptHtmlForm(this)) return;
       } catch (e) {}
-      return HTMLFormElement.prototype.__putAirOrigSubmit.apply(this, arguments);
-    };
+      return Reflect.apply(origFormSubmit, this, arguments);
+    });
   }
 
   // ---------------------------------------------------------------------------
-  // 5. XMLHttpRequest Interception
+  // 5. XMLHttpRequest Interception (preserves prototype chain via WeakMap + Reflect.apply)
   // ---------------------------------------------------------------------------
-  var origXhrOpen = XMLHttpRequest.prototype.open;
-  var origXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-  var origXhrSend = XMLHttpRequest.prototype.send;
-  var origXhrAbort = XMLHttpRequest.prototype.abort;
+  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+    var origXhrOpen = XMLHttpRequest.prototype.open;
+    var origXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    var origXhrSend = XMLHttpRequest.prototype.send;
+    var origXhrAbort = XMLHttpRequest.prototype.abort;
 
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this.__putAirMethod = (method || 'POST').toUpperCase();
-    this.__putAirUrl = resolveAbsoluteUrl(url);
-    this.__putAirHeaders = {};
-    this.__putAirRequestId = null;
-    return origXhrOpen.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
-    if (!this.__putAirHeaders) this.__putAirHeaders = {};
-    var key = String(k);
-    var val = String(v);
-    if (this.__putAirHeaders[key]) {
-      this.__putAirHeaders[key] = this.__putAirHeaders[key] + ', ' + val;
-    } else {
-      this.__putAirHeaders[key] = val;
-    }
-    return origXhrSetHeader.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.abort = function () {
-    if (this.__putAirRequestId) {
-      var bridge = getBridge();
-      try { bridge && bridge.cancelInterceptedUpload(this.__putAirRequestId); } catch (e) {}
-      delete pendingRequests[this.__putAirRequestId];
-      this.__putAirRequestId = null;
-      return;
-    }
-    return origXhrAbort.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.send = function (body) {
-    var xhr = this;
-    var bridge = getBridge();
-    var absUrl = xhr.__putAirUrl || window.location.href;
-    var method = xhr.__putAirMethod || 'POST';
-    var headersMap = xhr.__putAirHeaders || {};
-
-    if (!bridge || !body || !isHttpUrl(absUrl) || !isUploadMethod(method)) {
-      return origXhrSend.apply(xhr, arguments);
+    function getXhrState(xhr) {
+      if (!xhrStateMap) return null;
+      var st = xhrStateMap.get(xhr);
+      if (!st) {
+        st = { method: 'POST', url: window.location.href, headers: {}, requestId: null };
+        xhrStateMap.set(xhr, st);
+      }
+      return st;
     }
 
-    var shouldInspect =
-      (typeof FormData !== 'undefined' && body instanceof FormData) ||
-      (typeof File !== 'undefined' && body instanceof File) ||
-      (typeof Blob !== 'undefined' && body instanceof Blob) ||
-      (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || (ArrayBuffer.isView && ArrayBuffer.isView(body))));
+    defineSafeMethod(XMLHttpRequest.prototype, 'open', function open(method, url) {
+      var st = getXhrState(this);
+      if (st) {
+        st.method = (method || 'POST').toUpperCase();
+        st.url = resolveAbsoluteUrl(url);
+        st.headers = {};
+        st.requestId = null;
+      }
+      return Reflect.apply(origXhrOpen, this, arguments);
+    });
 
-    if (!shouldInspect) {
-      return origXhrSend.apply(xhr, arguments);
-    }
+    defineSafeMethod(XMLHttpRequest.prototype, 'setRequestHeader', function setRequestHeader(k, v) {
+      var st = getXhrState(this);
+      if (st) {
+        var key = String(k);
+        var val = String(v);
+        st.headers[key] = st.headers[key] ? (st.headers[key] + ', ' + val) : val;
+      }
+      return Reflect.apply(origXhrSetHeader, this, arguments);
+    });
 
-    var args = arguments;
-    analyzeBody(body, headersMap, absUrl).then(function (analyzed) {
-      if (!analyzed) {
-        origXhrSend.apply(xhr, args);
+    defineSafeMethod(XMLHttpRequest.prototype, 'abort', function abort() {
+      var st = getXhrState(this);
+      if (st && st.requestId) {
+        var bridge = getBridge();
+        try { bridge && bridge.cancelInterceptedUpload(st.requestId); } catch (e) {}
+        delete pendingRequests[st.requestId];
+        st.requestId = null;
         return;
       }
-      var reqId = nextRequestId();
-      xhr.__putAirRequestId = reqId;
-      pendingRequests[reqId] = {
-        type: 'xhr',
-        xhr: xhr,
-        totalBytes: analyzed.primaryFile.sizeBytes
-      };
-
-      var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
-      var started = bridge.startUniversalUpload(JSON.stringify(payload));
-      if (!started) {
-        delete pendingRequests[reqId];
-        xhr.__putAirRequestId = null;
-        origXhrSend.apply(xhr, args);
-      }
-    }).catch(function () {
-      try { origXhrSend.apply(xhr, args); } catch (e) {}
+      return Reflect.apply(origXhrAbort, this, arguments);
     });
-  };
+
+    defineSafeMethod(XMLHttpRequest.prototype, 'send', function send(body) {
+      var xhr = this;
+      var bridge = getBridge();
+      var st = getXhrState(xhr);
+      var absUrl = (st && st.url) || window.location.href;
+      var method = (st && st.method) || 'POST';
+      var headersMap = (st && st.headers) || {};
+
+      if (!bridge || !body || !isHttpUrl(absUrl) || !isUploadMethod(method)) {
+        return Reflect.apply(origXhrSend, xhr, arguments);
+      }
+
+      var shouldInspect =
+        (typeof FormData !== 'undefined' && body instanceof FormData) ||
+        (typeof File !== 'undefined' && body instanceof File) ||
+        (typeof Blob !== 'undefined' && body instanceof Blob) ||
+        (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || (ArrayBuffer.isView && ArrayBuffer.isView(body))));
+
+      if (!shouldInspect) {
+        return Reflect.apply(origXhrSend, xhr, arguments);
+      }
+
+      var args = arguments;
+      analyzeBody(body, headersMap, absUrl).then(function (analyzed) {
+        if (!analyzed) {
+          Reflect.apply(origXhrSend, xhr, args);
+          return;
+        }
+        var reqId = nextRequestId();
+        if (st) st.requestId = reqId;
+        pendingRequests[reqId] = {
+          type: 'xhr',
+          xhr: xhr,
+          totalBytes: analyzed.primaryFile.sizeBytes
+        };
+
+        var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
+        var started = bridge.startUniversalUpload(JSON.stringify(payload));
+        if (!started) {
+          delete pendingRequests[reqId];
+          if (st) st.requestId = null;
+          Reflect.apply(origXhrSend, xhr, args);
+        }
+      }).catch(function () {
+        try { Reflect.apply(origXhrSend, xhr, args); } catch (e) {}
+      });
+    });
+  }
 
   // ---------------------------------------------------------------------------
-  // 6. window.fetch Interception (Request object + (url, init))
+  // 6. window.fetch Interception (preserves Request/Response/Headers untouched)
   // ---------------------------------------------------------------------------
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
-    window.fetch = function (input, init) {
+    defineSafeMethod(window, 'fetch', function fetch(input, init) {
       var bridge = getBridge();
-      if (!bridge) return origFetch.apply(this, arguments);
+      if (!bridge) return Reflect.apply(origFetch, this, arguments);
 
       var rawUrl = typeof input === 'string'
         ? input
@@ -757,7 +822,7 @@
       var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
       if (!isHttpUrl(absUrl) || !isUploadMethod(method)) {
-        return origFetch.apply(this, arguments);
+        return Reflect.apply(origFetch, this, arguments);
       }
 
       var mergedHeaders = normalizeHeaders(input && input.headers);
@@ -766,6 +831,9 @@
 
       var body = init && init.body !== undefined ? init.body : null;
       if (!body && typeof Request !== 'undefined' && input instanceof Request) {
+        if (isSmallAuthOrApiEndpoint(absUrl, mergedHeaders)) {
+          return Reflect.apply(origFetch, this, arguments);
+        }
         var ct = (mergedHeaders['Content-Type'] || mergedHeaders['content-type'] || '').toLowerCase();
         var cl = parseInt(mergedHeaders['Content-Length'] || mergedHeaders['content-length'] || '0', 10) || 0;
         if (cl >= BINARY_THRESHOLD_BYTES || ct.indexOf('octet-stream') >= 0 || ct.indexOf('multipart/') >= 0 || hasChunkedHeaders(mergedHeaders)) {
@@ -773,22 +841,22 @@
           return cloned.blob().then(function (reqBlob) {
             return handleFetchUpload(input, init, absUrl, method, mergedHeaders, reqBlob);
           }).catch(function () {
-            return origFetch.call(window, input, init);
+            return Reflect.apply(origFetch, window, [input, init]);
           });
         }
-        return origFetch.apply(this, arguments);
+        return Reflect.apply(origFetch, this, arguments);
       }
 
-      if (!body) return origFetch.apply(this, arguments);
+      if (!body) return Reflect.apply(origFetch, this, arguments);
       return handleFetchUpload(input, init, absUrl, method, mergedHeaders, body);
-    };
+    });
   }
 
   function handleFetchUpload(input, init, absUrl, method, headersMap, body) {
     var bridge = getBridge();
     return analyzeBody(body, headersMap, absUrl).then(function (analyzed) {
       if (!analyzed) {
-        return origFetch.call(window, input, init);
+        return Reflect.apply(origFetch, window, [input, init]);
       }
       return new Promise(function (resolve, reject) {
         var reqId = nextRequestId();
@@ -811,7 +879,7 @@
         var started = bridge.startUniversalUpload(JSON.stringify(payload));
         if (!started) {
           delete pendingRequests[reqId];
-          origFetch.call(window, input, init).then(resolve, reject);
+          Reflect.apply(origFetch, window, [input, init]).then(resolve, reject);
         }
       });
     });

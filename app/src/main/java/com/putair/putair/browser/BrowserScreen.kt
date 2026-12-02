@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -202,6 +203,23 @@ fun BrowserScreen(
                     contentDescription = stringResource(R.string.browser_shields_cd),
                     tint = if (browserState.siteAdblockEnabled) {
                         semanticColors.directAccent
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    holder.setDesktopMode(!browserState.desktopMode)
+                },
+                modifier = Modifier.testTag("browser_desktop_mode_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DesktopWindows,
+                    contentDescription = stringResource(R.string.browser_desktop_mode_cd),
+                    tint = if (browserState.desktopMode) {
+                        MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     }

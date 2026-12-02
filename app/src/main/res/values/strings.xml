@@ -28,6 +28,8 @@
     <string name="browser_reload_cd">Reload page</string>
     <string name="browser_stop_cd">Stop loading</string>
     <string name="browser_shields_cd">Brave Shields controls</string>
+    <string name="browser_desktop_mode">Desktop Site</string>
+    <string name="browser_desktop_mode_cd">Toggle desktop site mode</string>
     <string name="browser_intercept_active">Native Upload Relay Active</string>
     <string name="browser_direct_upload_action">Direct Upload</string>
     <string name="shields_title">Brave Shields (Rust Adblock)</string>

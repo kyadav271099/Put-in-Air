@@ -174,11 +174,16 @@ impl AdblockEngine {
         }
     }
 
-    fn check_safety_allowlist(&self, url_str: &str) -> Option<&'static str> {
+    fn check_safety_allowlist(
+        &self,
+        url_str: &str,
+        source_url_str: &str,
+        request_type: &str,
+    ) -> Option<&'static str> {
         let parsed = Url::parse(url_str).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
 
-        // 1. Always allow CAPTCHA / anti-bot challenge domains so uploads never deadlock
+        // 1. Always allow CAPTCHA / anti-bot challenge domains so logins & uploads never deadlock
         for allowed in CAPTCHA_ALLOWLIST_HOSTS {
             if host == *allowed || host.ends_with(&format!(".{}", allowed)) {
                 return Some("captcha_challenge_allowlist");
@@ -200,6 +205,53 @@ impl AdblockEngine {
             || query.contains("Signature=")
         {
             return Some("presigned_upload_url");
+        }
+
+        // 4. First-party / same-site & WebWorker / WASM / auth safety:
+        //    Never block same-site scripts, WASM crypto modules, WebWorkers, or SSO endpoints
+        //    (e.g., account.proton.me <-> drive.proton.me, *.protonmail.com, mega.nz, drive.google.com)
+        //    while continuing to block third-party ad networks and cross-site trackers.
+        if !source_url_str.is_empty() {
+            if let Ok(source_parsed) = Url::parse(source_url_str) {
+                if let Some(source_host_raw) = source_parsed.host_str() {
+                    let source_host = source_host_raw.to_ascii_lowercase();
+                    if is_same_site_or_trusted_suite(&host, &source_host) {
+                        let path_lower = parsed.path().to_ascii_lowercase();
+                        let rt_lower = request_type.to_ascii_lowercase();
+                        let is_core_app_resource = matches!(
+                            rt_lower.as_str(),
+                            "script"
+                                | "wasm"
+                                | "worker"
+                                | "serviceworker"
+                                | "sharedworker"
+                                | "stylesheet"
+                                | "font"
+                                | "document"
+                                | "sub_frame"
+                                | "xmlhttprequest"
+                                | "fetch"
+                        ) || path_lower.ends_with(".wasm")
+                            || path_lower.ends_with(".js")
+                            || path_lower.ends_with(".mjs")
+                            || path_lower.ends_with(".css")
+                            || path_lower.contains("worker")
+                            || path_lower.contains("/auth")
+                            || path_lower.contains("/oauth")
+                            || path_lower.contains("/api/");
+
+                        // Only allow first-party resources that aren't explicit ad/telemetry beacons
+                        let is_first_party_ad_beacon = path_lower.contains("/ads/")
+                            || path_lower.contains("/adserver")
+                            || path_lower.contains("/doubleclick")
+                            || path_lower.contains("/pagead");
+
+                        if is_core_app_resource && !is_first_party_ad_beacon {
+                            return Some("first_party_app_resource");
+                        }
+                    }
+                }
+            }
         }
 
         None
@@ -224,7 +276,7 @@ impl AdblockEngine {
             };
         }
 
-        if let Some(reason) = self.check_safety_allowlist(url) {
+        if let Some(reason) = self.check_safety_allowlist(url, source_url, request_type) {
             return AdblockCheckResult {
                 matched: false,
                 important: false,
@@ -476,3 +528,51 @@ fn extract_attr_value(tag_raw: &str, tag_low: &str, attr: &str) -> Option<String
         Some(rest[..end].trim().to_string())
     }
 }
+
+fn registrable_domain(host: &str) -> String {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return trimmed;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const MULTI_PART_TLDS: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "co.nz", "co.jp", "co.in", "com.au", "com.br",
+        "com.cn", "com.mx", "com.sg", "com.tw",
+    ];
+    if MULTI_PART_TLDS.contains(&last_two.as_str()) && labels.len() >= 3 {
+        format!(
+            "{}.{}.{}",
+            labels[labels.len() - 3],
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        )
+    } else {
+        last_two
+    }
+}
+
+fn is_same_site_or_trusted_suite(host: &str, source_host: &str) -> bool {
+    if host == source_host {
+        return true;
+    }
+    let d1 = registrable_domain(host);
+    let d2 = registrable_domain(source_host);
+    if !d1.is_empty() && d1 == d2 {
+        return true;
+    }
+
+    const TRUSTED_SUITES: &[&[&str]] = &[
+        &["proton.me", "protonmail.com", "proton.ch", "protonstatus.com"],
+        &["mega.nz", "mega.co.nz", "mega.io"],
+        &["google.com", "gstatic.com", "googleusercontent.com", "googleapis.com"],
+    ];
+
+    for suite in TRUSTED_SUITES {
+        if suite.contains(&d1.as_str()) && suite.contains(&d2.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+

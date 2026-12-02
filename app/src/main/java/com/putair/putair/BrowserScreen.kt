@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
@@ -535,6 +536,51 @@ fun BrowserScreen(
                             modifier = Modifier.testTag("shields_site_switch")
                         )
                     }
+                }
+
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DesktopWindows,
+                            contentDescription = stringResource(R.string.browser_desktop_mode_cd),
+                            tint = if (browserState.desktopMode) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.browser_desktop_mode),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = if (browserState.desktopMode) {
+                                    "Chrome Desktop identity (Linux x86_64)"
+                                } else {
+                                    "Chrome Mobile identity (zero WebView tokens)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = browserState.desktopMode,
+                        onCheckedChange = { enabled -> holder.setDesktopMode(enabled) },
+                        modifier = Modifier.testTag("browser_desktop_mode_switch")
+                    )
                 }
 
                 HorizontalDivider()
