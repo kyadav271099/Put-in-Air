@@ -34,7 +34,7 @@ class PutInAirApp : Application() {
     }
 
     val uploadInspector: UploadInspectorAndFixer by lazy {
-        UploadInspectorAndFixer(applicationContext, uploadRepository, orbotProxyManager)
+        UploadInspectorAndFixer(uploadRepository, orbotProxyManager)
     }
 
     val uploadEngine: UploadEngine by lazy {
