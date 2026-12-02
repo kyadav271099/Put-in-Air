@@ -21,8 +21,9 @@ jobs:
           java-version: "21"
           distribution: "temurin"
 
-      - name: Install Android SDK platforms, NDK 27, and CMake 3.22.1
+      - name: Install Android SDK platforms, NDK 27, CMake 3.22.1 & patchelf
         run: |
+          sudo apt-get update && sudo apt-get install -y patchelf
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install \
@@ -61,9 +62,9 @@ jobs:
           command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
           cargo ndk --version
 
-      - name: Compile 16 KB-aligned Rust core (libputair_rust.so)
+      - name: Compile 16 KB-aligned Rust core with SONAME (libputair_rust.so)
         env:
-          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          RUSTFLAGS: "-C link-arg=-Wl,-soname,libputair_rust.so -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
           cd rust_core
           cargo ndk \
@@ -72,9 +73,21 @@ jobs:
             -o ../app/src/main/jniLibs \
             build --release
           cd ..
+          for ABI in arm64-v8a armeabi-v7a; do
+            SO_FILE="app/src/main/jniLibs/${ABI}/libputair_rust.so"
+            patchelf --set-soname libputair_rust.so "$SO_FILE"
+            echo "${ABI} SONAME: $(patchelf --print-soname "$SO_FILE")"
+          done
           ls -lh \
             app/src/main/jniLibs/arm64-v8a/libputair_rust.so \
             app/src/main/jniLibs/armeabi-v7a/libputair_rust.so
+
+      - name: Ensure CMakeLists.txt uses IMPORTED_SONAME
+        run: |
+          CMAKE_FILE="app/src/main/cpp/CMakeLists.txt"
+          if [ -f "$CMAKE_FILE" ] && ! grep -q "IMPORTED_SONAME" "$CMAKE_FILE"; then
+            sed -i 's|IMPORTED_LOCATION "${RUST_LIB_PATH}"|IMPORTED_LOCATION "${RUST_LIB_PATH}"\n    IMPORTED_SONAME "libputair_rust.so"|g' "$CMAKE_FILE"
+          fi
 
       - name: Materialize debug.keystore for debugConfig signing
         run: |
@@ -106,7 +119,7 @@ jobs:
             gradle :app:assembleDebug -PenableNativeBuild=true --stacktrace
           fi
 
-      - name: Verify native .so libraries inside APK (arm64-v8a & armeabi-v7a)
+      - name: Verify native .so libraries & SONAME linkage inside APK
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
@@ -119,7 +132,17 @@ jobs:
               fi
             done
           done
-          echo "PASS: All 6 required native libraries verified inside ${APK_PATH}"
+
+          TMP_DIR=$(mktemp -d)
+          unzip -q "$APK_PATH" "lib/arm64-v8a/libputair_cpp.so" -d "$TMP_DIR"
+          echo "NEEDED libraries in packaged libputair_cpp.so:"
+          patchelf --print-needed "$TMP_DIR/lib/arm64-v8a/libputair_cpp.so"
+          if patchelf --print-needed "$TMP_DIR/lib/arm64-v8a/libputair_cpp.so" | grep -q "/home/runner"; then
+            echo "ERROR: Hardcoded /home/runner path still embedded in libputair_cpp.so!"
+            exit 1
+          fi
+          rm -rf "$TMP_DIR"
+          echo "PASS: All 6 required native libraries and clean SONAME linkage verified inside ${APK_PATH}"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
