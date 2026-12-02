@@ -382,7 +382,7 @@ jobs:
                   with open(strings_path, "w") as f:
                       f.write(s_content)
 
-          # 6. Keep your manual PutInAirApp.kt edits intact; only append missing members if absent
+          # 6. Wire inspector into UploadEngine in PutInAirApp.kt without overwriting your manual edits
           def extract_constructor_params(src, class_name):
               m = re.search(rf'class\s+{class_name}\b[^{{]*?\(', src, re.DOTALL)
               if not m:
@@ -433,74 +433,53 @@ jobs:
                   "AppDatabase": "database",
               }.get(base, "applicationContext")
 
-          wv_holder_expr = None
-          for j_root, _, j_files in os.walk("app/src/main/java"):
-              for jf in j_files:
-                  if jf.endswith(".kt"):
-                      with open(os.path.join(j_root, jf), "r") as f:
-                          j_src = f.read()
-                      m_wv = re.search(r'\b(class|object)\s+WebViewHolder\b', j_src)
-                      if m_wv:
-                          pkg_m = re.search(r'^\s*package\s+([\w.]+)', j_src, re.MULTILINE)
-                          pkg_name = pkg_m.group(1) if pkg_m else "com.putair.putair"
-                          fqn = f"{pkg_name}.WebViewHolder"
-                          if m_wv.group(1) == "object":
-                              wv_holder_expr = f"    val webViewHolder = {fqn}"
-                          else:
-                              wv_params = extract_constructor_params(j_src, "WebViewHolder")
-                              wv_args = ", ".join(f"{n} = {map_arg(t)}" for n, t in wv_params)
-                              wv_holder_expr = f"    val webViewHolder: {fqn} by lazy {{ {fqn}({wv_args}) }}"
-                          break
-              if wv_holder_expr:
-                  break
-
           app_path = "app/src/main/java/com/putair/putair/PutInAirApp.kt"
           if os.path.exists(app_path):
               with open(app_path, "r") as f:
                   app_code = f.read()
 
-              missing_app_members = []
-              if "webViewHolder" not in app_code and wv_holder_expr:
-                  missing_app_members.append(wv_holder_expr)
-              if "isWebViewRetained" not in app_code:
-                  missing_app_members.append(
-                      "    val isWebViewRetained: Boolean get() = retainedWebView != null\n"
-                      "    fun isWebViewRetained(): Boolean = retainedWebView != null"
-                  )
-              if "keepWebViewAliveForUpload" not in app_code:
-                  missing_app_members.append(
-                      "    @Volatile var keepWebViewAliveForUpload: Boolean = false\n"
-                      "    fun keepWebViewAliveForUpload(keep: Boolean = true) { keepWebViewAliveForUpload = keep }"
-                  )
+              insp_src = open("app/src/main/java/com/putair/putair/inspector/UploadInspectorAndFixer.kt").read() if os.path.exists("app/src/main/java/com/putair/putair/inspector/UploadInspectorAndFixer.kt") else ""
+              eng_src = open("app/src/main/java/com/putair/putair/upload/UploadEngine.kt").read() if os.path.exists("app/src/main/java/com/putair/putair/upload/UploadEngine.kt") else ""
+              insp_args = ", ".join(f"{n} = {map_arg(t)}" for n, t in extract_constructor_params(insp_src, "UploadInspectorAndFixer"))
+              eng_args = ", ".join(f"{n} = {map_arg(t)}" for n, t in extract_constructor_params(eng_src, "UploadEngine"))
 
-              if missing_app_members:
+              if "uploadInspector" not in app_code:
                   last_brace = app_code.rfind("}")
                   if last_brace != -1:
-                      app_code = app_code[:last_brace] + "\n" + "\n".join(missing_app_members) + "\n}\n"
-                      with open(app_path, "w") as f:
-                          f.write(app_code)
+                      insp_prop = f"\n    val uploadInspector: com.putair.putair.inspector.UploadInspectorAndFixer by lazy {{ com.putair.putair.inspector.UploadInspectorAndFixer({insp_args}) }}\n"
+                      app_code = app_code[:last_brace] + insp_prop + "}\n"
 
-          # 7. Repair stripped StateFlow types in MainViewModel.kt only if missing
+              if "inspector" not in app_code and eng_args:
+                  app_code = re.sub(
+                      r'UploadEngine\([^)]*\)',
+                      f'UploadEngine({eng_args})',
+                      app_code,
+                      count=1
+                  )
+
+              with open(app_path, "w") as f:
+                  f.write(app_code)
+
+          # 7. Unconditionally repair stripped StateFlow lines 67 & 73 in MainViewModel.kt
           vm_path = "app/src/main/java/com/putair/putair/ui/MainViewModel.kt"
           if os.path.exists(vm_path):
               with open(vm_path, "r") as f:
                   vm_code = f.read()
 
-              if f"StateFlow{LT}" not in vm_code:
-                  vm_code = re.sub(
-                      r'^[ \t]*val\s+chunksByUploadId\b.*$',
-                      f'    val chunksByUploadId: StateFlow{LT}Map{LT}String, List{LT}ChunkEntity{GT}{GT}{GT} = repository.chunksByUploadId.stateIn(',
-                      vm_code,
-                      flags=re.MULTILINE
-                  )
-                  vm_code = re.sub(
-                      r'^[ \t]*val\s+liveTelemetry\b.*$',
-                      f'    val liveTelemetry: StateFlow{LT}Map{LT}String, UploadTelemetry{GT}{GT} = uploadEngine.telemetry',
-                      vm_code,
-                      flags=re.MULTILINE
-                  )
-                  with open(vm_path, "w") as f:
-                      f.write(vm_code)
+              vm_code = re.sub(
+                  r'^[ \t]*val\s+chunksByUploadId\b.*$',
+                  f'    val chunksByUploadId: StateFlow{LT}Map{LT}String, List{LT}ChunkEntity{GT}{GT}{GT} = repository.chunksByUploadId.stateIn(',
+                  vm_code,
+                  flags=re.MULTILINE
+              )
+              vm_code = re.sub(
+                  r'^[ \t]*val\s+liveTelemetry\b.*$',
+                  f'    val liveTelemetry: StateFlow{LT}Map{LT}String, UploadTelemetry{GT}{GT} = uploadEngine.telemetry',
+                  vm_code,
+                  flags=re.MULTILINE
+              )
+              with open(vm_path, "w") as f:
+                  f.write(vm_code)
           EOF
 
       - name: Build Rust native library
