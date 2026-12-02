@@ -1,18 +1,14 @@
 package com.putair.putair.ui
 
-import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,32 +16,29 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -53,116 +46,150 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
-import com.putair.putair.data.ChecksumStatus
-import com.putair.putair.data.ChunkEntity
-import com.putair.putair.data.ChunkState
-import com.putair.putair.data.NetworkRoute
-import com.putair.putair.data.UploadEntity
-import com.putair.putair.data.UploadStatus
-import com.putair.putair.upload.Sha256IntegrityVerifier
-import com.putair.putair.upload.UploadEngine
-import com.putair.putair.upload.UploadTelemetry
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.putair.putair.UploadRecord
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UploadHistoryCard(
-    upload: UploadEntity,
-    telemetry: UploadTelemetry?,
-    chunks: List<ChunkEntity>,
+fun TorStatusBanner(
+    torEnabled: Boolean,
+    orbotInstalled: Boolean,
+    onInstallOrbot: () -> Unit,
+    onLaunchOrbot: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val semanticColors = LocalPutAirColors.current
+    val containerColor = when {
+        torEnabled -> semanticColors.torContainer
+        !orbotInstalled -> semanticColors.warningContainer
+        else -> semanticColors.directContainer
+    }
+    val accentColor = when {
+        torEnabled -> semanticColors.torAccent
+        !orbotInstalled -> semanticColors.warningAccent
+        else -> semanticColors.directAccent
+    }
+    val statusText = when {
+        torEnabled -> stringResource(R.string.tor_status_connected)
+        !orbotInstalled -> stringResource(R.string.tor_status_orbot_missing)
+        else -> stringResource(R.string.tor_status_direct)
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("tor_status_banner"),
+        color = containerColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = if (torEnabled) Icons.Default.Security else Icons.Default.Public,
+                    contentDescription = statusText,
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!orbotInstalled) {
+                TextButton(
+                    onClick = onInstallOrbot,
+                    modifier = Modifier.testTag("tor_install_orbot_button")
+                ) {
+                    Text(stringResource(R.string.tor_orbot_install_action))
+                }
+            } else if (torEnabled) {
+                TextButton(
+                    onClick = onLaunchOrbot,
+                    modifier = Modifier.testTag("tor_launch_orbot_button")
+                ) {
+                    Text(stringResource(R.string.tor_orbot_start_action))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun UploadTaskCard(
+    record: UploadRecord,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onRetry: () -> Unit,
-    onRetryFailedChunks: (List<Int>) -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val semantic = LocalPutAirColors.current
-    var autoFixExpanded by remember(upload.id) { mutableStateOf(false) }
+    val semanticColors = LocalPutAirColors.current
+    var showLog by remember(record.id) { mutableStateOf(false) }
 
-    val effectiveStatus = telemetry?.status ?: upload.status
-    val bytesUploaded = telemetry?.bytesUploaded ?: upload.bytesUploaded
-    val totalBytes = telemetry?.totalBytes?.takeIf { it > 0 } ?: upload.fileSizeBytes
-    val progressPct = telemetry?.progressPercent ?: upload.progressPercent
-    val currentSpeed = telemetry?.smoothedSpeedBytesPerSec ?: upload.currentSpeedBytesPerSec
-    val avgSpeed = telemetry?.averageSpeedBytesPerSec ?: upload.averageSpeedBytesPerSec
-    val etaSeconds = telemetry?.etaSeconds ?: upload.etaSeconds
-    val completedChunks = telemetry?.completedChunks ?: upload.completedChunks
-    val totalChunks = telemetry?.totalChunks?.takeIf { it > 0 } ?: upload.totalChunks
-    val failedChunkIndices = chunks
-        .filter { it.state == ChunkState.FAILED }
-        .map { it.chunkIndex }
-        .ifEmpty { telemetry?.failedChunkIndices ?: upload.failedChunkIndices }
-    val diagnosticStatus = telemetry?.diagnosticStatus ?: upload.diagnosticStatus
-    val checksumStatus = telemetry?.checksumStatus ?: upload.checksumStatus
-    val preSha = telemetry?.preUploadSha256?.ifBlank { upload.preUploadSha256 } ?: upload.preUploadSha256
-    val postSha = telemetry?.postUploadSha256?.ifBlank { upload.postUploadSha256 } ?: upload.postUploadSha256
-
-    val isActive = effectiveStatus == UploadStatus.HASHING ||
-        effectiveStatus == UploadStatus.UPLOADING ||
-        effectiveStatus == UploadStatus.VERIFYING
-    val isTorRoute = upload.networkRoute != NetworkRoute.DIRECT
-
-    val formattedTime = remember(upload.createdAtMillis) {
-        SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(upload.createdAtMillis))
+    val animatedProgress by animateFloatAsState(
+        targetValue = record.progressFraction,
+        label = "upload_card_progress"
+    )
+    val isTorRoute = record.routeBadge.contains("Tor", ignoreCase = true)
+    val statusColor = when (record.status) {
+        "COMPLETED" -> semanticColors.directAccent
+        "FAILED", "CANCELLED" -> MaterialTheme.colorScheme.error
+        "CAPTCHA_REQUIRED", "PAUSED" -> semanticColors.warningAccent
+        else -> MaterialTheme.colorScheme.primary
     }
 
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .testTag("upload_card_${upload.id}"),
+            .animateContentSize()
+            .testTag("upload_card_${record.id}"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
-                effectiveStatus == UploadStatus.FAILED -> semantic.chunkFailed.copy(alpha = 0.55f)
-                isActive && isTorRoute -> semantic.torAccent.copy(alpha = 0.5f)
-                isActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                else -> semantic.cardBorder
-            }
-        )
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, semanticColors.cardBorder.copy(alpha = 0.6f))
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Header: File Name + Route Badge
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = upload.fileName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        text = record.fileName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${upload.destinationDomain} • ${UploadEngine.formatBytesShort(totalBytes)} • $formattedTime",
+                        text = record.targetUrl,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -172,468 +199,350 @@ fun UploadHistoryCard(
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                RouteBadge(route = upload.networkRoute)
-            }
-
-            // Live Progress Bar & Telemetry Strip
-            if (isActive || effectiveStatus == UploadStatus.PAUSED || effectiveStatus == UploadStatus.QUEUED) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LinearProgressIndicator(
-                        progress = { (progressPct / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                        color = if (isTorRoute) semantic.torAccent else MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "$progressPct% • ${UploadEngine.formatBytesShort(bytesUploaded)} / ${UploadEngine.formatBytesShort(totalBytes)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (isActive) {
-                                "${UploadEngine.formatSpeed(currentSpeed)} • ETA ${UploadEngine.formatEta(etaSeconds)}"
-                            } else {
-                                effectiveStatus.name
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            } else {
-                // Completed / Failed summary telemetry
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Avg ${UploadEngine.formatSpeed(avgSpeed)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "${UploadEngine.formatBytesShort(bytesUploaded)} / ${UploadEngine.formatBytesShort(totalBytes)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // Segmented Chunk Strip + SHA-256 Integrity Verification Row
-            if (totalChunks > 0 || preSha.isNotBlank()) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = semantic.terminalSurface,
-                    border = BorderStroke(1.dp, semantic.cardBorder.copy(alpha = 0.6f)),
-                    modifier = Modifier.fillMaxWidth()
+                    shape = RoundedCornerShape(50),
+                    color = if (isTorRoute) semanticColors.torContainer else semanticColors.directContainer
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = stringResource(R.string.label_chunks_format, completedChunks, totalChunks),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            ChecksumStatusChip(status = checksumStatus)
-                        }
-
-                        // Visual chunk matrix strip (up to 32 segments for clarity)
-                        if (chunks.isNotEmpty()) {
-                            val visibleChunks = if (chunks.size <= 32) chunks else chunks.take(32)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(7.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                visibleChunks.forEach { chunk ->
-                                    val color = when (chunk.state) {
-                                        ChunkState.COMPLETED -> semantic.chunkVerified
-                                        ChunkState.UPLOADING -> semantic.chunkUploading
-                                        ChunkState.FAILED -> semantic.chunkFailed
-                                        ChunkState.PENDING -> semantic.chunkPending
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(7.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(color)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (preSha.isNotBlank()) {
-                            Text(
-                                text = buildString {
-                                    append("SHA-256 PRE: ${preSha.take(16)}…")
-                                    if (postSha.isNotBlank()) {
-                                        append("  •  POST: ${postSha.take(16)}…")
-                                    }
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    Text(
+                        text = record.routeBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isTorRoute) semanticColors.torAccent else semanticColors.directAccent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
             }
 
-            // Diagnostic status line
+            Spacer(modifier = Modifier.height(10.dp))
+
+            LinearProgressIndicator(
+                progress = { animatedProgress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp)),
+                color = statusColor,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = when (effectiveStatus) {
-                        UploadStatus.COMPLETED -> Icons.Filled.CheckCircle
-                        UploadStatus.FAILED -> Icons.Filled.ErrorOutline
-                        else -> Icons.Filled.Build
-                    },
-                    contentDescription = null,
-                    tint = when (effectiveStatus) {
-                        UploadStatus.COMPLETED -> semantic.directAccent
-                        UploadStatus.FAILED -> semantic.chunkFailed
-                        else -> semantic.warningAccent
-                    },
-                    modifier = Modifier.size(15.dp)
+                Text(
+                    text = "${stringResource(R.string.label_progress)}: ${formatSize(record.uploadedBytes)} / ${formatSize(record.totalBytes)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = diagnosticStatus,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    text = if (record.status == "ACTIVE") {
+                        "${stringResource(R.string.label_speed)}: ${formatRate(record.speedBps)} • ${stringResource(R.string.label_eta)}: ${formatEta(record.etaSeconds)}"
+                    } else {
+                        "${stringResource(R.string.label_status)}: ${record.status}"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = statusColor,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            if (record.totalChunks > 1) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "${stringResource(R.string.label_chunks)}: ${record.chunkIndex}/${record.totalChunks}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (record.sha256Verified && record.sha256Hex.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.VerifiedUser,
+                        contentDescription = stringResource(R.string.label_sha256),
+                        tint = semanticColors.directAccent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "${stringResource(R.string.label_sha256)}: ${record.sha256Hex.take(16)}…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semanticColors.directAccent
+                    )
+                }
+            }
+
+            if (record.lastError.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = stringResource(R.string.label_error),
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "${stringResource(R.string.label_error)}: ${record.lastError}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (record.autofixLog.isNotEmpty()) {
+                    TextButton(
+                        onClick = { showLog = !showLog },
+                        modifier = Modifier.testTag("toggle_autofix_log_${record.id}")
+                    ) {
+                        Text("${stringResource(R.string.action_autofix_log)} (${record.autofixLog.size})")
+                        Icon(
+                            imageVector = if (showLog) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    when (record.status) {
+                        "ACTIVE" -> {
+                            IconButton(
+                                onClick = onPause,
+                                modifier = Modifier.testTag("pause_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Pause, contentDescription = stringResource(R.string.action_pause))
+                            }
+                            IconButton(
+                                onClick = onCancel,
+                                modifier = Modifier.testTag("cancel_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
+                            }
+                        }
+                        "PAUSED", "QUEUED", "CAPTCHA_REQUIRED" -> {
+                            IconButton(
+                                onClick = onResume,
+                                modifier = Modifier.testTag("resume_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.action_resume))
+                            }
+                            IconButton(
+                                onClick = onCancel,
+                                modifier = Modifier.testTag("cancel_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
+                            }
+                        }
+                        "COMPLETED" -> {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = stringResource(R.string.tab_completed),
+                                tint = semanticColors.directAccent,
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .size(20.dp)
+                            )
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.testTag("delete_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                            }
+                        }
+                        else -> {
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.testTag("delete_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = showLog && record.autofixLog.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    color = semanticColors.terminalSurface,
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        record.autofixLog.forEach { entry ->
+                            Text(
+                                text = "• $entry",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QuickUploadBottomSheet(
+    onDismiss: () -> Unit,
+    onStartUpload: (targetUrl: String, fieldName: String, uri: Uri) -> Unit
+) {
+    var targetUrl by remember { mutableStateOf("") }
+    var fieldName by remember { mutableStateOf("file") }
+    var selectedUri by remember { mutableStateOf<Uri?>(null) }
+
+    val pickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        selectedUri = uri
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.quick_upload_title),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            OutlinedTextField(
+                value = targetUrl,
+                onValueChange = { targetUrl = it },
+                label = { Text(stringResource(R.string.quick_upload_url_label)) },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("quick_upload_url_input")
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = fieldName,
+                onValueChange = { fieldName = it },
+                label = { Text(stringResource(R.string.quick_upload_field_label)) },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("quick_upload_field_input")
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = { pickerLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("quick_upload_pick_file_button")
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = selectedUri?.lastPathSegment
+                        ?: stringResource(R.string.quick_upload_pick_file),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Action Buttons (Pause / Resume / Retry Failed Chunks / Retry / Cancel / Remove)
-            FlowRow(
+            if (selectedUri == null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.quick_upload_no_file),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.End
             ) {
-                if (isActive) {
-                    OutlinedButton(
-                        onClick = onPause,
-                        modifier = Modifier.testTag("pause_upload_${upload.id}")
-                    ) {
-                        Icon(Icons.Filled.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_pause))
-                    }
-                    OutlinedButton(
-                        onClick = onCancel,
-                        modifier = Modifier.testTag("cancel_upload_${upload.id}")
-                    ) {
-                        Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                } else if (effectiveStatus == UploadStatus.PAUSED || effectiveStatus == UploadStatus.QUEUED) {
-                    Button(
-                        onClick = onResume,
-                        modifier = Modifier.testTag("resume_upload_${upload.id}")
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_resume))
-                    }
-                    OutlinedButton(
-                        onClick = onCancel,
-                        modifier = Modifier.testTag("cancel_upload_${upload.id}")
-                    ) {
-                        Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                } else {
-                    if (effectiveStatus == UploadStatus.FAILED || effectiveStatus == UploadStatus.CANCELLED) {
-                        if (failedChunkIndices.isNotEmpty()) {
-                            Button(
-                                onClick = { onRetryFailedChunks(failedChunkIndices) },
-                                modifier = Modifier.testTag("retry_chunks_${upload.id}")
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("${stringResource(R.string.action_retry_failed_chunks)} (${failedChunkIndices.size})")
-                            }
-                        } else {
-                            Button(
-                                onClick = onRetry,
-                                modifier = Modifier.testTag("retry_upload_${upload.id}")
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.action_retry))
-                            }
-                        }
-                    }
-                    TextButton(
-                        onClick = onDelete,
-                        modifier = Modifier.testTag("delete_upload_${upload.id}")
-                    ) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_delete))
-                    }
-                }
-            }
-
-            // Expandable Auto-Fix Log
-            if (upload.autoFixLog.isNotBlank()) {
-                HorizontalDivider(color = semantic.cardBorder.copy(alpha = 0.5f))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { autoFixExpanded = !autoFixExpanded }
-                        .padding(vertical = 4.dp)
-                        .testTag("autofix_toggle_${upload.id}"),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("quick_upload_cancel_button")
                 ) {
-                    Text(
-                        text = "${stringResource(R.string.action_autofix_log)} (${upload.autoFixLog.lines().size})",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = semantic.warningAccent
-                    )
-                    Icon(
-                        imageVector = if (autoFixExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                        contentDescription = stringResource(R.string.action_autofix_log),
-                        tint = semantic.warningAccent
-                    )
+                    Text(stringResource(R.string.quick_upload_cancel))
                 }
-
-                AnimatedVisibility(visible = autoFixExpanded) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = semantic.terminalSurface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = upload.autoFixLog,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RouteBadge(route: NetworkRoute) {
-    val semantic = LocalPutAirColors.current
-    val (label, bg, fg, icon) = when (route) {
-        NetworkRoute.TOR_ONION -> Quad(
-            stringResource(R.string.label_route_tor_onion),
-            semantic.torContainer,
-            semantic.onTorContainer,
-            Icons.Filled.Security
-        )
-        NetworkRoute.TOR_EXIT -> Quad(
-            stringResource(R.string.label_route_tor),
-            semantic.torContainer,
-            semantic.onTorContainer,
-            Icons.Filled.Security
-        )
-        NetworkRoute.DIRECT -> Quad(
-            stringResource(R.string.label_route_direct),
-            semantic.directContainer,
-            semantic.directAccent,
-            Icons.Filled.Wifi
-        )
-    }
-
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = bg
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(imageVector = icon, contentDescription = null, tint = fg, modifier = Modifier.size(12.dp))
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = fg)
-        }
-    }
-}
-
-@Composable
-private fun ChecksumStatusChip(status: ChecksumStatus) {
-    val semantic = LocalPutAirColors.current
-    val (label, color) = when (status) {
-        ChecksumStatus.VERIFIED -> stringResource(R.string.label_sha256_verified) to semantic.directAccent
-        ChecksumStatus.COMPUTING -> stringResource(R.string.label_sha256_pending) to MaterialTheme.colorScheme.primary
-        ChecksumStatus.MISMATCH -> stringResource(R.string.label_sha256_mismatch) to semantic.chunkFailed
-        else -> "SHA-256 Pending" to MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Filled.VerifiedUser,
-            contentDescription = null,
-            tint = color,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = color)
-    }
-}
-
-@Composable
-fun QuickUploadDialog(
-    onDismiss: () -> Unit,
-    onDispatch: (fileUri: Uri, targetUrl: String, method: String, fieldName: String, chunkSizeBytes: Long) -> Unit
-) {
-    val context = LocalContext.current
-    var selectedUri by remember { mutableStateOf<Uri?>(null) }
-    var selectedLabel by remember { mutableStateOf<String?>(null) }
-    var targetUrl by remember { mutableStateOf("https://httpbin.org/post") }
-    var fieldName by remember { mutableStateOf("file") }
-    var httpMethod by remember { mutableStateOf("POST") }
-    var chunkSizeBytes by remember { mutableLongStateOf(1024L * 1024L) }
-
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            selectedUri = uri
-            val meta = Sha256IntegrityVerifier.resolveFileMetadata(context, uri)
-            selectedLabel = "${meta.displayName} (${UploadEngine.formatBytesShort(meta.sizeBytes)})"
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = stringResource(R.string.quick_upload_title),
-                style = MaterialTheme.typography.titleLarge
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(
-                    onClick = { filePicker.launch(arrayOf("*/*")) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("quick_upload_pick_file_button")
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        val uri = selectedUri ?: return@Button
+                        onStartUpload(targetUrl, fieldName, uri)
+                        onDismiss()
+                    },
+                    enabled = selectedUri != null &&
+                        (targetUrl.trim().startsWith("http://") || targetUrl.trim().startsWith("https://")),
+                    modifier = Modifier.testTag("quick_upload_submit_button")
                 ) {
-                    Icon(Icons.Filled.AttachFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = selectedLabel ?: stringResource(R.string.quick_upload_pick_file),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedTextField(
-                    value = targetUrl,
-                    onValueChange = { targetUrl = it },
-                    label = { Text(stringResource(R.string.quick_upload_url_label)) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("quick_upload_url_input")
-                )
-
-                OutlinedTextField(
-                    value = fieldName,
-                    onValueChange = { fieldName = it },
-                    label = { Text(stringResource(R.string.quick_upload_field_label)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text(
-                    text = stringResource(R.string.quick_upload_chunk_size_label),
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        256L * 1024L to "256 KB",
-                        1024L * 1024L to "1 MB",
-                        4L * 1024L * 1024L to "4 MB"
-                    ).forEach { (bytes, label) ->
-                        FilterChip(
-                            selected = chunkSizeBytes == bytes,
-                            onClick = { chunkSizeBytes = bytes },
-                            label = { Text(label) }
-                        )
-                    }
-                }
-
-                Text(
-                    text = stringResource(R.string.quick_upload_method_label),
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("POST", "PUT").forEach { method ->
-                        FilterChip(
-                            selected = httpMethod == method,
-                            onClick = { httpMethod = method },
-                            label = { Text(method) }
-                        )
-                    }
+                    Text(stringResource(R.string.quick_upload_submit))
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    selectedUri?.let { uri ->
-                        onDispatch(uri, targetUrl, httpMethod, fieldName, chunkSizeBytes)
-                    }
-                },
-                enabled = selectedUri != null && targetUrl.isNotBlank(),
-                modifier = Modifier.testTag("quick_upload_start_button")
-            ) {
-                Text(stringResource(R.string.quick_upload_start))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.action_dismiss))
-            }
+
+            Spacer(modifier = Modifier.height(20.dp))
         }
-    )
+    }
 }
 
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+private fun formatSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = bytes / 1024.0
+    val mb = kb / 1024.0
+    val gb = mb / 1024.0
+    return when {
+        gb >= 1.0 -> String.format("%.2f GB", gb)
+        mb >= 1.0 -> String.format("%.2f MB", mb)
+        kb >= 1.0 -> String.format("%.1f KB", kb)
+        else -> "$bytes B"
+    }
+}
+
+private fun formatRate(bps: Long): String {
+    if (bps <= 0L) return "0 B/s"
+    val kb = bps / 1024.0
+    val mb = kb / 1024.0
+    return when {
+        mb >= 1.0 -> String.format("%.2f MB/s", mb)
+        kb >= 1.0 -> String.format("%.1f KB/s", kb)
+        else -> "$bps B/s"
+    }
+}
+
+private fun formatEta(seconds: Long): String {
+    if (seconds <= 0L) return "--"
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val s = seconds % 60
+    return when {
+        h > 0 -> "${h}h ${m}m"
+        m > 0 -> "${m}m ${s}s"
+        else -> "${s}s"
+    }
+}

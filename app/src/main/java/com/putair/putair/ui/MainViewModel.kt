@@ -2,213 +2,233 @@ package com.putair.putair.ui
 
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.putair.putair.PutInAirApp
-import com.putair.putair.data.ChunkEntity
-import com.putair.putair.data.UploadEntity
-import com.putair.putair.tor.TorConnectionState
-import com.putair.putair.upload.UploadDispatchRequest
-import com.putair.putair.upload.UploadForegroundService
-import com.putair.putair.upload.UploadTelemetry
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import com.putair.putair.CaptchaChallenge
+import com.putair.putair.FavoriteSite
+import com.putair.putair.NativeBridge
+import com.putair.putair.UploadForegroundService
+import com.putair.putair.UploadRecord
+import com.putair.putair.UploadSection
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.util.UUID
 
-enum class UploadFilterTab(val index: Int) {
-    ACTIVE(0),
-    QUEUED_PAUSED(1),
-    COMPLETED(2),
-    FAILED(3),
-    ALL(4)
-}
-
+/**
+ * Thin AndroidViewModel wired strictly to [NativeBridge] (Rust + C++20 JNI core).
+ * Zero Room, zero OkHttp, and zero DataStore logic lives in Kotlin.
+ */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val app = application as PutInAirApp
-    private val repository = app.uploadRepository
-    private val orbotProxyManager = app.orbotProxyManager
-    private val uploadEngine = app.uploadEngine
-
-    val allUploads: StateFlow<List<UploadEntity>> = repository.allUploads.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val activeUploads: StateFlow<List<UploadEntity>> = repository.activeUploads.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val queuedAndPausedUploads: StateFlow<List<UploadEntity>> = repository.queuedAndPausedUploads.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val completedUploads: StateFlow<List<UploadEntity>> = repository.completedUploads.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val failedUploads: StateFlow<List<UploadEntity>> = repository.failedUploads.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
-
-    val chunksByUploadId: StateFlow>> = repository.chunksByUploadId.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyMap()
-    )
-
-    val liveTelemetry: StateFlow> = uploadEngine.telemetry
-    val isTorEnabled: StateFlow<Boolean> = orbotProxyManager.isTorEnabled
-    val torConnectionState: StateFlow<TorConnectionState> = orbotProxyManager.connectionState
-    val activeProxyEndpoint: StateFlow<String?> = orbotProxyManager.activeProxyEndpoint
-
-    private val _selectedTab = MutableStateFlow(UploadFilterTab.ACTIVE)
-    val selectedTab: StateFlow<UploadFilterTab> = _selectedTab.asStateFlow()
-
-    private val _showOrbotGuideDialog = MutableStateFlow(false)
-    val showOrbotGuideDialog: StateFlow<Boolean> = _showOrbotGuideDialog.asStateFlow()
-
-    private val _showQuickUploadDialog = MutableStateFlow(false)
-    val showQuickUploadDialog: StateFlow<Boolean> = _showQuickUploadDialog.asStateFlow()
-
-    fun selectTab(tab: UploadFilterTab) {
-        _selectedTab.value = tab
+    companion object {
+        const val ORBOT_PACKAGE = "org.torproject.android"
+        const val ORBOT_SOCKS_HOST = "127.0.0.1"
+        const val ORBOT_SOCKS_PORT = 9050
     }
 
-    fun toggleTorMode(enabled: Boolean) {
-        viewModelScope.launch {
-            val state = orbotProxyManager.setTorEnabled(enabled)
-            if (enabled && (state == TorConnectionState.ORBOT_NOT_INSTALLED || state == TorConnectionState.ORBOT_OFF)) {
-                _showOrbotGuideDialog.value = true
+    private val appContext = application.applicationContext
+
+    private val _selectedSection = MutableStateFlow(UploadSection.ACTIVE)
+    val selectedSection: StateFlow<UploadSection> = _selectedSection.asStateFlow()
+
+    private val _orbotInstalled = MutableStateFlow(checkOrbotInstalled())
+    val orbotInstalled: StateFlow<Boolean> = _orbotInstalled.asStateFlow()
+
+    val uploads: StateFlow<List<UploadRecord>> = NativeBridge.uploads
+    val torEnabled: StateFlow<Boolean> = NativeBridge.torEnabled
+    val activeCaptcha: StateFlow<CaptchaChallenge?> = NativeBridge.activeCaptcha
+    val favorites: StateFlow<List<FavoriteSite>> = NativeBridge.favorites
+    val blockedRequestCount: StateFlow<Int> = NativeBridge.blockedRequestCount
+
+    val filteredUploads: StateFlow<List<UploadRecord>> = combine(
+        uploads,
+        selectedSection
+    ) { list, section ->
+        when (section) {
+            UploadSection.ACTIVE -> list.filter { it.status == "ACTIVE" }
+            UploadSection.QUEUED_PAUSED -> list.filter {
+                it.status == "QUEUED" || it.status == "PAUSED" || it.status == "CAPTCHA_REQUIRED"
             }
+            UploadSection.COMPLETED -> list.filter { it.status == "COMPLETED" }
+            UploadSection.FAILED -> list.filter { it.status == "FAILED" || it.status == "CANCELLED" }
+            UploadSection.ALL -> list
         }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyList()
+    )
+
+    fun selectSection(section: UploadSection) {
+        _selectedSection.value = section
     }
 
-    fun refreshTorStatus() {
-        viewModelScope.launch {
-            orbotProxyManager.refreshStatus()
+    fun refreshOrbotStatus(): Boolean {
+        val installed = checkOrbotInstalled()
+        _orbotInstalled.value = installed
+        return installed
+    }
+
+    /**
+     * Switches Tor SOCKS5h routing across both Chromium WebView (`ProxyController`)
+     * and the Rust `UploadEngine` (`127.0.0.1:9050`).
+     * Returns `false` if Tor was requested but Orbot is not installed.
+     */
+    fun setTorEnabled(enabled: Boolean): Boolean {
+        val installed = refreshOrbotStatus()
+        if (enabled && !installed) {
+            return false
         }
+        NativeBridge.setTorMode(enabled, ORBOT_SOCKS_HOST, ORBOT_SOCKS_PORT)
+        applyWebViewTorProxy(enabled)
+        return true
     }
 
-    fun dismissOrbotGuideDialog() {
-        _showOrbotGuideDialog.value = false
-    }
-
-    fun openQuickUploadDialog() {
-        _showQuickUploadDialog.value = true
-    }
-
-    fun dismissQuickUploadDialog() {
-        _showQuickUploadDialog.value = false
-    }
-
-    fun launchOrbotApp() {
-        val intent = orbotProxyManager.buildLaunchOrbotIntent()
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { app.startActivity(intent) }
-        } else {
-            openOrbotInstallPage()
-        }
-    }
-
-    fun openOrbotInstallPage() {
-        val intent = orbotProxyManager.buildInstallOrbotIntent().apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { app.startActivity(intent) }
-    }
-
-    fun dispatchBackgroundUpload(request: UploadDispatchRequest) {
-        runCatching {
-            app.contentResolver.takePersistableUriPermission(
-                request.fileUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        }
-        UploadForegroundService.dispatchUpload(app, request)
-        _selectedTab.value = UploadFilterTab.ACTIVE
-    }
-
-    fun dispatchQuickUpload(
-        fileUri: Uri,
-        targetUrl: String,
-        httpMethod: String,
-        formFieldName: String,
-        chunkSizeBytes: Long
-    ) {
-        val normalizedUrl = targetUrl.trim().let {
-            if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) {
-                it
-            } else if (it.lowercase().endsWith(".onion")) {
-                "http://$it"
+    fun launchOrbot(): Boolean {
+        return runCatching {
+            val startIntent = Intent("org.torproject.android.intent.action.START").apply {
+                setPackage(ORBOT_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(startIntent)
+            true
+        }.getOrElse {
+            val launch = appContext.packageManager.getLaunchIntentForPackage(ORBOT_PACKAGE)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                appContext.startActivity(launch)
+                true
             } else {
-                "https://$it"
+                false
             }
         }
-        dispatchBackgroundUpload(
-            UploadDispatchRequest(
-                fileUri = fileUri,
-                targetUrl = normalizedUrl,
-                httpMethod = httpMethod,
-                formFieldName = formFieldName.ifBlank { "file" },
-                chunkSizeBytes = chunkSizeBytes
-            )
-        )
-        _showQuickUploadDialog.value = false
     }
 
-    fun pauseUpload(uploadId: String) {
-        UploadForegroundService.sendControlAction(app, UploadForegroundService.ACTION_PAUSE, uploadId)
-    }
-
-    fun resumeUpload(uploadId: String) {
-        UploadForegroundService.sendControlAction(app, UploadForegroundService.ACTION_RESUME, uploadId)
-    }
-
-    fun retryUpload(uploadId: String) {
-        UploadForegroundService.sendControlAction(app, UploadForegroundService.ACTION_RETRY, uploadId)
-    }
-
-    fun retryFailedChunksOnly(uploadId: String, failedChunkIndices: List<Int>) {
-        if (failedChunkIndices.isEmpty()) {
-            retryUpload(uploadId)
-            return
-        }
-        UploadForegroundService.sendControlAction(
-            context = app,
-            action = UploadForegroundService.ACTION_RETRY_CHUNKS,
-            uploadId = uploadId,
-            chunkIndices = failedChunkIndices
-        )
-    }
-
-    fun cancelUpload(uploadId: String) {
-        UploadForegroundService.sendControlAction(app, UploadForegroundService.ACTION_CANCEL, uploadId)
-    }
-
-    fun deleteUpload(uploadId: String) {
-        viewModelScope.launch {
-            repository.deleteUpload(uploadId)
+    fun openOrbotStorePage() {
+        runCatching {
+            val market = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://play.google.com/store/apps/details?id=$ORBOT_PACKAGE")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(market)
         }
     }
 
-    fun clearFinishedHistory() {
-        viewModelScope.launch {
-            repository.clearFinishedHistory()
+    fun startDirectUpload(
+        targetUrl: String,
+        fieldName: String,
+        uri: Uri
+    ) {
+        val cleanUrl = targetUrl.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
+        val safeField = fieldName.trim().ifEmpty { "file" }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val pfd = runCatching {
+                appContext.contentResolver.openFileDescriptor(uri, "r")
+            }.getOrNull() ?: return@launch
+
+            var displayName = "upload.bin"
+            var fileSize = pfd.statSize.coerceAtLeast(0L)
+            val mimeType = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
+
+            runCatching {
+                appContext.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) {
+                            cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            val queried = cursor.getLong(sizeIdx)
+                            if (queried > 0L) fileSize = queried
+                        }
+                    }
+                }
+            }
+
+            val reqJson = JSONObject()
+                .put("request_id", "direct-${UUID.randomUUID()}")
+                .put("aggregation_key", "")
+                .put("target_url", cleanUrl)
+                .put("method", "POST")
+                .put("body_kind", "multipart")
+                .put("file_field_name", safeField)
+                .put("file_name", displayName)
+                .put("mime_type", mimeType)
+                .put("file_size_bytes", fileSize)
+                .put("parent_total_bytes", fileSize)
+                .put("slice_start", 0L)
+                .put("headers", JSONObject())
+                .put("text_parts", org.json.JSONArray())
+                .put("cookies", "")
+                .toString()
+
+            val uploadId = NativeBridge.startUpload(reqJson, pfd)
+            if (uploadId != null) {
+                UploadForegroundService.ensureRunning(appContext)
+            }
+        }
+    }
+
+    fun pauseUpload(uploadId: String) = NativeBridge.pauseUpload(uploadId)
+
+    fun resumeUpload(uploadId: String) = NativeBridge.resumeUpload(uploadId)
+
+    fun cancelUpload(uploadId: String) = NativeBridge.cancelUpload(uploadId)
+
+    fun deleteHistory(uploadId: String) = NativeBridge.deleteHistory(uploadId)
+
+    fun resumeAfterCaptcha(uploadId: String, freshCookies: String) =
+        NativeBridge.resumeAfterCaptcha(uploadId, freshCookies)
+
+    fun dismissCaptcha() = NativeBridge.dismissCaptchaBanner()
+
+    fun refreshHistory() = NativeBridge.refreshHistoryFromNative(UploadSection.ALL)
+
+    private fun checkOrbotInstalled(): Boolean {
+        return runCatching {
+            appContext.packageManager.getPackageInfo(ORBOT_PACKAGE, PackageManager.GET_ACTIVITIES)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyWebViewTorProxy(enabled: Boolean) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
+        val executor = { r: Runnable -> r.run() }
+        runCatching {
+            if (enabled) {
+                val config = ProxyConfig.Builder()
+                    .addProxyRule("socks5://$ORBOT_SOCKS_HOST:$ORBOT_SOCKS_PORT")
+                    .addBypassRule("127.0.0.1")
+                    .addBypassRule("localhost")
+                    .build()
+                ProxyController.getInstance().setProxyOverride(config, executor) {}
+            } else {
+                ProxyController.getInstance().clearProxyOverride(executor) {}
+            }
         }
     }
 }

@@ -9,19 +9,27 @@
     <!-- Network / Tor States -->
     <string name="tor_status_connected">Tor Active</string>
     <string name="tor_status_direct">Direct</string>
+    <string name="tor_status_connecting">Connecting to Tor…</string>
+    <string name="tor_status_orbot_missing">Orbot Required</string>
+    <string name="tor_badge_active">TOR</string>
+    <string name="tor_badge_direct">DIRECT</string>
     <string name="tor_toggle_label">Tor</string>
     <string name="tor_orbot_missing_title">Orbot Not Installed</string>
     <string name="tor_orbot_missing_body">Install and start Orbot (SOCKS5 127.0.0.1:9050) to route Chromium WebView and Rust background uploads over Tor and .onion services with zero DNS leaks.</string>
     <string name="tor_orbot_start_action">Launch Orbot</string>
+    <string name="tor_orbot_install_action">Get Orbot</string>
     <string name="action_dismiss">Dismiss</string>
 
     <!-- Browser & Shields -->
     <string name="browser_url_placeholder">Enter URL, .onion, or search…</string>
+    <string name="browser_home_cd">Browser home</string>
     <string name="browser_back_cd">Navigate back</string>
     <string name="browser_forward_cd">Navigate forward</string>
     <string name="browser_reload_cd">Reload page</string>
     <string name="browser_stop_cd">Stop loading</string>
     <string name="browser_shields_cd">Brave Shields controls</string>
+    <string name="browser_intercept_active">Native Upload Relay Active</string>
+    <string name="browser_direct_upload_action">Direct Upload</string>
     <string name="shields_title">Brave Shields (Rust Adblock)</string>
     <string name="shields_update_lists">Update Filter Lists</string>
 
@@ -37,11 +45,24 @@
     <string name="uploads_empty_body">Upload files on any website inside the Chromium browser or launch a direct background transfer streamed via native ParcelFileDescriptor.</string>
     <string name="uploads_quick_add">New Upload</string>
 
+    <!-- Upload Card Labels -->
+    <string name="label_speed">Speed</string>
+    <string name="label_eta">ETA</string>
+    <string name="label_progress">Progress</string>
+    <string name="label_chunks">Chunks</string>
+    <string name="label_route">Route</string>
+    <string name="label_sha256">SHA-256</string>
+    <string name="label_status">Status</string>
+    <string name="label_error">Error</string>
+
     <!-- Actions -->
     <string name="action_pause">Pause</string>
     <string name="action_resume">Resume</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_delete">Remove</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_copy_hash">Copy SHA-256</string>
+    <string name="action_open_browser">Open Browser</string>
     <string name="action_autofix_log">Auto-Fix Log</string>
 
     <!-- CAPTCHA Recovery -->
@@ -50,17 +71,27 @@
     <string name="captcha_solved_action">Resume Upload Now</string>
 
     <!-- Foreground Service Notifications -->
+    <string name="notif_channel_name">Background Uploads</string>
+    <string name="notif_channel_desc">Live transfer speed, percentage, and Pause/Cancel controls for Rust background uploads.</string>
     <string name="notif_channel_uploads_name">Background Uploads</string>
     <string name="notif_channel_uploads_desc">Live transfer speed, percentage, and Pause/Cancel controls for Rust background uploads.</string>
     <string name="notif_channel_captcha_name">CAPTCHA Verification Alerts</string>
     <string name="notif_channel_captcha_desc">High-priority alerts when a website requires CAPTCHA verification to resume a paused upload.</string>
+    <string name="notif_title_uploading">Uploading %1$d file(s)</string>
+    <string name="notif_title_idle">put in air upload relay ready</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_action_resume">Resume</string>
+    <string name="notif_action_cancel">Cancel</string>
 
     <!-- Quick Upload Sheet -->
     <string name="quick_upload_title">Native Background Upload</string>
     <string name="quick_upload_url_label">Destination URL (https:// or .onion)</string>
     <string name="quick_upload_field_label">Multipart Field Name</string>
     <string name="quick_upload_pick_file">Pick File (Zero-Copy FD)</string>
+    <string name="quick_upload_no_file">No file selected</string>
     <string name="quick_upload_start">Start Native Upload</string>
+    <string name="quick_upload_submit">Start Upload</string>
+    <string name="quick_upload_cancel">Cancel</string>
 
     <!-- Notification permission banner -->
     <string name="permission_notif_banner">Enable notifications for live background upload progress and CAPTCHA resume alerts.</string>
