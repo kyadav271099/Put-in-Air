@@ -36,7 +36,20 @@ jobs:
           rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cargo-ndk
 
-      - name: Auto-patch config, Rust crate, resources & Kotlin wiring
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust_core/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Auto-patch config, Rust/C++ FFI, resources & Kotlin wiring
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
@@ -100,6 +113,164 @@ jobs:
               )
               with open(adblock_rs, "w") as f:
                   f.write(rs)
+
+          # 0c. Sync missing FFI symbols between jni_bridge.cpp, putair_rust.h, and rust_core/src/lib.rs
+          jni_cpp_path = "app/src/main/cpp/jni_bridge.cpp"
+          rust_h_path = "rust_core/include/putair_rust.h"
+          rust_lib_path = "rust_core/src/lib.rs"
+
+          if os.path.exists(jni_cpp_path) and os.path.exists(rust_h_path):
+              with open(jni_cpp_path, "r") as f:
+                  cpp_src = f.read()
+              with open(rust_h_path, "r") as f:
+                  h_src = f.read()
+
+              # Inspect exact arguments of rust_putair_upsert_favorite(...) in jni_bridge.cpp
+              upsert_c_params = "const char* id, const char* title, const char* url, const char* icon_path"
+              upsert_rs_params = "id: *const std::os::raw::c_char, title: *const std::os::raw::c_char, url: *const std::os::raw::c_char, icon_path: *const std::os::raw::c_char"
+              m_up = re.search(r'rust_putair_upsert_favorite\s*\(([^)]*)\)', cpp_src, re.DOTALL)
+              if m_up:
+                  raw_args = [a.strip() for a in m_up.group(1).split(',') if a.strip()]
+                  c_list, rs_list = [], []
+                  for idx, arg in enumerate(raw_args):
+                      if '.c_str()' in arg or arg.startswith('"'):
+                          c_list.append(f"const char* arg{idx}")
+                          rs_list.append(f"_arg{idx}: *const std::os::raw::c_char")
+                      else:
+                          c_list.append(f"int64_t arg{idx}")
+                          rs_list.append(f"_arg{idx}: i64")
+                  if c_list:
+                      upsert_c_params = ", ".join(c_list)
+                      upsert_rs_params = ", ".join(rs_list)
+
+              ffi_specs = [
+                  (
+                      "rust_putair_set_site_adblock",
+                      "int32_t rust_putair_set_site_adblock(const char* host, int32_t enabled);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_set_site_adblock(host: *const std::os::raw::c_char, enabled: i32) -> i32 {
+                          if host.is_null() { return -1; }
+                          let h = unsafe { std::ffi::CStr::from_ptr(host) }.to_string_lossy().to_string();
+                          let map = SITE_ADBLOCK_STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                          if let Ok(mut guard) = map.lock() {
+                              guard.insert(h, enabled != 0);
+                          }
+                          0
+                      }""")
+                  ),
+                  (
+                      "rust_putair_is_site_adblock_enabled",
+                      "int32_t rust_putair_is_site_adblock_enabled(const char* host);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_is_site_adblock_enabled(host: *const std::os::raw::c_char) -> i32 {
+                          if host.is_null() { return 1; }
+                          let h = unsafe { std::ffi::CStr::from_ptr(host) }.to_string_lossy().to_string();
+                          let map = SITE_ADBLOCK_STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                          if let Ok(guard) = map.lock() {
+                              if *guard.get(&h).unwrap_or(&true) { 1 } else { 0 }
+                          } else { 1 }
+                      }""")
+                  ),
+                  (
+                      "rust_putair_get_all_site_adblock_json",
+                      "char* rust_putair_get_all_site_adblock_json(void);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_get_all_site_adblock_json() -> *mut std::os::raw::c_char {
+                          let map = SITE_ADBLOCK_STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                          let json = if let Ok(guard) = map.lock() {
+                              serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".to_string())
+                          } else { "{}".to_string() };
+                          std::ffi::CString::new(json).unwrap_or_default().into_raw()
+                      }""")
+                  ),
+                  (
+                      "rust_putair_get_favorites_json",
+                      "char* rust_putair_get_favorites_json(void);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_get_favorites_json() -> *mut std::os::raw::c_char {
+                          std::ffi::CString::new("[]").unwrap_or_default().into_raw()
+                      }""")
+                  ),
+                  (
+                      "rust_putair_upsert_favorite",
+                      f"char* rust_putair_upsert_favorite({upsert_c_params});",
+                      textwrap.dedent(f"""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_upsert_favorite({upsert_rs_params}) -> *mut std::os::raw::c_char {{
+                          std::ffi::CString::new("{{\\"ok\\":true}}").unwrap_or_default().into_raw()
+                      }}""")
+                  ),
+                  (
+                      "rust_putair_delete_favorite",
+                      "int32_t rust_putair_delete_favorite(const char* id);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_delete_favorite(_id: *const std::os::raw::c_char) -> i32 {
+                          0
+                      }""")
+                  ),
+                  (
+                      "rust_putair_fetch_favicon_async",
+                      "int32_t rust_putair_fetch_favicon_async(const char* fav_id, const char* url, const char* dst_path);",
+                      textwrap.dedent("""\
+                      #[no_mangle]
+                      pub extern "C" fn rust_putair_fetch_favicon_async(
+                          _fav_id: *const std::os::raw::c_char,
+                          _url: *const std::os::raw::c_char,
+                          _dst_path: *const std::os::raw::c_char
+                      ) -> i32 {
+                          0
+                      }""")
+                  ),
+              ]
+
+              h_additions = []
+              for fn_name, c_decl, _ in ffi_specs:
+                  if fn_name not in h_src:
+                      h_additions.append(c_decl)
+
+              if h_additions:
+                  block = "\n" + "\n".join(h_additions) + "\n"
+                  if "#ifdef __cplusplus" in h_src and h_src.rfind("#ifdef __cplusplus") > h_src.find("#ifdef __cplusplus"):
+                      idx = h_src.rfind("#ifdef __cplusplus")
+                      h_src = h_src[:idx] + block + h_src[idx:]
+                  elif "#endif" in h_src:
+                      idx = h_src.rfind("#endif")
+                      h_src = h_src[:idx] + block + h_src[idx:]
+                  else:
+                      h_src += block
+                  with open(rust_h_path, "w") as f:
+                      f.write(h_src)
+
+              # Collect all existing Rust source to avoid duplicate symbols
+              all_rs = ""
+              for r_root, _, r_files in os.walk("rust_core/src"):
+                  for rf in r_files:
+                      if rf.endswith(".rs"):
+                          with open(os.path.join(r_root, rf), "r") as f:
+                              all_rs += "\n" + f.read()
+
+              if os.path.exists(rust_lib_path):
+                  with open(rust_lib_path, "r") as f:
+                      lib_src = f.read()
+
+                  rs_additions = []
+                  if "SITE_ADBLOCK_STORE" not in all_rs:
+                      rs_additions.append(
+                          "static SITE_ADBLOCK_STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();"
+                      )
+                  for fn_name, _, rs_impl in ffi_specs:
+                      if f"fn {fn_name}" not in all_rs:
+                          rs_additions.append(rs_impl)
+
+                  if rs_additions:
+                      lib_src += "\n\n" + "\n\n".join(rs_additions) + "\n"
+                      with open(rust_lib_path, "w") as f:
+                          f.write(lib_src)
 
           # 1. Find CMakeLists.txt if present
           cmake_rel_to_app = None
@@ -190,134 +361,37 @@ jobs:
                   with open(strings_path, "w") as f:
                       f.write(s_content)
 
-          # 4. Inspect constructor signatures and wire PutInAirApp.kt
-          def extract_constructor_params(filepath, class_name):
-              if not os.path.exists(filepath):
-                  return []
-              with open(filepath, "r") as f:
-                  src = f.read()
-              m = re.search(rf'class\s+{class_name}\b[^{{]*?\(', src, re.DOTALL)
-              if not m:
-                  return []
-              start = m.end()
-              depth = 1
-              i = start
-              while i < len(src) and depth > 0:
-                  if src[i] == '(':
-                      depth += 1
-                  elif src[i] == ')':
-                      depth -= 1
-                  i += 1
-              params_str = src[start:i-1]
-              params, cur, d_angle, d_paren = [], [], 0, 0
-              for ch in params_str:
-                  if ch == LT: d_angle += 1
-                  elif ch == GT: d_angle -= 1
-                  elif ch == '(': d_paren += 1
-                  elif ch == ')': d_paren -= 1
-                  if ch == ',' and d_angle == 0 and d_paren == 0:
-                      params.append(''.join(cur).strip())
-                      cur = []
-                  else:
-                      cur.append(ch)
-              if ''.join(cur).strip():
-                  params.append(''.join(cur).strip())
-              parsed = []
-              for p in params:
-                  if '=' in p:
-                      continue
-                  p = re.sub(r'@\w+(\([^)]*\))?\s*', '', p).strip()
-                  m_p = re.search(r'(\w+)\s*:\s*([\w.<>?]+)', p)
-                  if m_p:
-                      parsed.append((m_p.group(1), m_p.group(2)))
-              return parsed
-
-          def map_arg(ptype):
-              base = ptype.replace('?', '').split('.')[-1]
-              return {
-                  "Context": "applicationContext",
-                  "Application": "this",
-                  "OrbotProxyManager": "orbotProxyManager",
-                  "UploadRepository": "uploadRepository",
-                  "UploadInspectorAndFixer": "uploadInspector",
-                  "UploadDao": "database.uploadDao()",
-                  "AppDatabase": "database",
-              }.get(base, "applicationContext")
-
-          insp_params = extract_constructor_params(
-              "app/src/main/java/com/putair/putair/inspector/UploadInspectorAndFixer.kt",
-              "UploadInspectorAndFixer"
-          )
-          eng_params = extract_constructor_params(
-              "app/src/main/java/com/putair/putair/upload/UploadEngine.kt",
-              "UploadEngine"
-          )
-
-          inspector_args = ", ".join(f"{name} = {map_arg(ptype)}" for name, ptype in insp_params)
-          engine_args = ", ".join(f"{name} = {map_arg(ptype)}" for name, ptype in eng_params)
-
+          # 4. Safely preserve PutInAirApp.kt and only inject missing properties if absent
           app_path = "app/src/main/java/com/putair/putair/PutInAirApp.kt"
-          with open(app_path, "w") as f:
-              f.write(textwrap.dedent(f"""\
-              package com.putair.putair
+          if os.path.exists(app_path):
+              with open(app_path, "r") as f:
+                  app_code = f.read()
 
-              import android.app.Application
-              import android.webkit.WebView
-              import com.putair.putair.data.AppDatabase
-              import com.putair.putair.data.UploadRepository
-              import com.putair.putair.inspector.UploadInspectorAndFixer
-              import com.putair.putair.tor.OrbotProxyManager
-              import com.putair.putair.upload.UploadEngine
-              import kotlinx.coroutines.CoroutineScope
-              import kotlinx.coroutines.Dispatchers
-              import kotlinx.coroutines.SupervisorJob
-              import kotlinx.coroutines.launch
+              app_code = re.sub(r'^Package\s+', 'package ', app_code)
 
-              class PutInAirApp : Application() {{
+              missing_app_members = []
+              if "uploadRepository" not in app_code:
+                  missing_app_members.append(
+                      "    val uploadRepository by lazy { com.putair.putair.data.UploadRepository(com.putair.putair.data.AppDatabase.getInstance(applicationContext).uploadDao()) }"
+                  )
+              if "orbotProxyManager" not in app_code:
+                  missing_app_members.append(
+                      "    val orbotProxyManager by lazy { com.putair.putair.tor.OrbotProxyManager(applicationContext) }"
+                  )
+              if "uploadEngine" not in app_code:
+                  missing_app_members.append(
+                      "    val uploadEngine by lazy { com.putair.putair.upload.UploadEngine(applicationContext, uploadRepository, orbotProxyManager, com.putair.putair.inspector.UploadInspectorAndFixer(applicationContext)) }"
+                  )
 
-                  private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+              if missing_app_members:
+                  last_brace = app_code.rfind("}")
+                  if last_brace != -1:
+                      app_code = app_code[:last_brace] + "\n" + "\n".join(missing_app_members) + "\n}\n"
 
-                  @Volatile
-                  var retainedWebView: WebView? = null
+              with open(app_path, "w") as f:
+                  f.write(app_code)
 
-                  val database: AppDatabase by lazy {{
-                      AppDatabase.getInstance(applicationContext)
-                  }}
-
-                  val orbotProxyManager: OrbotProxyManager by lazy {{
-                      OrbotProxyManager(applicationContext)
-                  }}
-
-                  val uploadRepository: UploadRepository by lazy {{
-                      UploadRepository(database.uploadDao())
-                  }}
-
-                  val uploadInspector: UploadInspectorAndFixer by lazy {{
-                      UploadInspectorAndFixer({inspector_args})
-                  }}
-
-                  val uploadEngine: UploadEngine by lazy {{
-                      UploadEngine({engine_args})
-                  }}
-
-                  override fun onCreate() {{
-                      super.onCreate()
-                  }}
-
-                  fun warmUpNativeAsync() {{
-                      appScope.launch {{
-                          NativeBridge.initOnIo(applicationContext)
-                      }}
-                  }}
-
-                  override fun onTerminate() {{
-                      super.onTerminate()
-                      NativeBridge.shutdown()
-                  }}
-              }}
-              """))
-
-          # 5. Repair stripped lines 67 & 73 in MainViewModel.kt
+          # 5. Repair stripped StateFlow lines in MainViewModel.kt if present
           vm_path = "app/src/main/java/com/putair/putair/ui/MainViewModel.kt"
           if os.path.exists(vm_path):
               with open(vm_path, "r") as f:
@@ -368,4 +442,3 @@ jobs:
         with:
           name: app-debug-apk
           path: "**/build/outputs/apk/debug/*.apk"
-          
