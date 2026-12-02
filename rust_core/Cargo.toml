@@ -9,9 +9,9 @@ name = "putair_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
-# Async runtime & streaming I/O
+# Async runtime & streaming I/O (CancellationToken lives in tokio_util::sync; enabled via "rt")
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net"] }
-tokio-util = { version = "0.7", features = ["io", "sync"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 bytes = "1.10"
 futures-core = "0.3"
 futures-util = "0.3"
@@ -43,12 +43,5 @@ android_logger = "0.14"
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = "symbols"
-panic = "abort"
-
-# ------------------------------------------------------------------------------
-# Windows PowerShell build commands (run from repository root):
-#   rustup target add aarch64-linux-android armv7-linux-androideabi
-#   cargo install cargo-ndk
-#   cargo ndk -t arm64-v8a -t armeabi-v7a -o app/src/main/jniLibs build --manifest-path rust_core/Cargo.toml --release
-# ------------------------------------------------------------------------------
+strip = true
+panic = "unwind"

@@ -16,8 +16,68 @@ jclass g_bridgeClass = nullptr;
 jmethodID g_onNativeEventMethod = nullptr;
 std::mutex g_jniMutex;
 
+/**
+ * RAII guard that obtains a valid JNIEnv* for the current thread, attaching
+ * worker threads (Tokio/Rust) if detached and detaching automatically on scope exit.
+ */
+class ScopedJniEnv {
+public:
+    explicit ScopedJniEnv(JavaVM* vm) : vm_(vm) {
+        if (vm_ == nullptr) return;
+        const jint status = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED) {
+            if (vm_->AttachCurrentThread(&env_, nullptr) == JNI_OK && env_ != nullptr) {
+                attached_ = true;
+            } else {
+                env_ = nullptr;
+            }
+        } else if (status != JNI_OK) {
+            env_ = nullptr;
+        }
+    }
+
+    ~ScopedJniEnv() {
+        if (attached_ && vm_ != nullptr) {
+            vm_->DetachCurrentThread();
+        }
+    }
+
+    ScopedJniEnv(const ScopedJniEnv&) = delete;
+    ScopedJniEnv& operator=(const ScopedJniEnv&) = delete;
+
+    JNIEnv* get() const noexcept { return env_; }
+    explicit operator bool() const noexcept { return env_ != nullptr; }
+
+private:
+    JavaVM* vm_{nullptr};
+    JNIEnv* env_{nullptr};
+    bool attached_{false};
+};
+
+/** RAII wrapper guaranteeing JNI local references are always deleted on scope exit. */
+template <typename T>
+class ScopedLocalRef {
+public:
+    ScopedLocalRef(JNIEnv* env, T ref) noexcept : env_(env), ref_(ref) {}
+    ~ScopedLocalRef() {
+        if (env_ != nullptr && ref_ != nullptr) {
+            env_->DeleteLocalRef(ref_);
+        }
+    }
+
+    ScopedLocalRef(const ScopedLocalRef&) = delete;
+    ScopedLocalRef& operator=(const ScopedLocalRef&) = delete;
+
+    T get() const noexcept { return ref_; }
+    explicit operator bool() const noexcept { return ref_ != nullptr; }
+
+private:
+    JNIEnv* env_{nullptr};
+    T ref_{nullptr};
+};
+
 std::string jstringToStdString(JNIEnv* env, jstring jstr) {
-    if (jstr == nullptr) return {};
+    if (env == nullptr || jstr == nullptr) return {};
     const char* chars = env->GetStringUTFChars(jstr, nullptr);
     if (chars == nullptr) return {};
     std::string out(chars);
@@ -25,58 +85,93 @@ std::string jstringToStdString(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-jstring rustStringToJstringAndFree(JNIEnv* env, char* rustPtr) {
+jstring rustStringToJstringAndFree(JNIEnv* env, char* rustPtr, const char* fallback = "{}") {
     if (rustPtr == nullptr) {
-        return env->NewStringUTF("{}");
+        return env->NewStringUTF(fallback);
     }
     jstring result = env->NewStringUTF(rustPtr);
-    rust_putair_free_string(rustPtr);
-    return result;
+    putair_free_string(rustPtr);
+    return result != nullptr ? result : env->NewStringUTF(fallback);
 }
 
 void dispatchJsonToKotlin(const std::string& json) {
-    JavaVM* vm = g_vm;
-    jclass bridgeCls = g_bridgeClass;
-    jmethodID methodId = g_onNativeEventMethod;
+    JavaVM* vm = nullptr;
+    jclass bridgeCls = nullptr;
+    jmethodID methodId = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_jniMutex);
+        vm = g_vm;
+        bridgeCls = g_bridgeClass;
+        methodId = g_onNativeEventMethod;
+    }
     if (vm == nullptr || bridgeCls == nullptr || methodId == nullptr) {
         return;
     }
 
-    JNIEnv* env = nullptr;
-    bool attached = false;
-    const jint envStatus = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
-    if (envStatus == JNI_EDETACHED) {
-        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
-            return;
-        }
-        attached = true;
-    } else if (envStatus != JNI_OK || env == nullptr) {
+    ScopedJniEnv scopedEnv(vm);
+    if (!scopedEnv) {
         return;
     }
+    JNIEnv* env = scopedEnv.get();
 
-    jstring payload = env->NewStringUTF(json.c_str());
-    if (payload != nullptr) {
-        env->CallStaticVoidMethod(bridgeCls, methodId, payload);
+    ScopedLocalRef<jstring> payload(env, env->NewStringUTF(json.c_str()));
+    if (payload) {
+        env->CallStaticVoidMethod(bridgeCls, methodId, payload.get());
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
         }
-        env->DeleteLocalRef(payload);
-    }
-
-    if (attached) {
-        vm->DetachCurrentThread();
     }
 }
 
 } // namespace
 
+extern "C" {
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
+    std::lock_guard<std::mutex> lock(g_jniMutex);
     g_vm = vm;
     LOGI("libputair_cpp.so loaded (C++20 + Rust FFI ready)");
     return JNI_VERSION_1_6;
 }
 
-extern "C" {
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /*reserved*/) {
+    try {
+        putair_shutdown();
+        putair::FdStreamer::instance().releaseAll();
+        putair::TelemetryEngine::instance().reset();
+
+        std::lock_guard<std::mutex> lock(g_jniMutex);
+        if (vm != nullptr && g_bridgeClass != nullptr) {
+            JNIEnv* env = nullptr;
+            if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env != nullptr) {
+                env->DeleteGlobalRef(g_bridgeClass);
+            }
+        }
+        g_bridgeClass = nullptr;
+        g_onNativeEventMethod = nullptr;
+        g_vm = nullptr;
+    } catch (...) {}
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_nativePing(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* rustVerPtr = putair_rust_version();
+        std::string rustVer = (rustVerPtr != nullptr) ? std::string(rustVerPtr) : "unknown";
+        if (rustVerPtr != nullptr) {
+            putair_free_string(rustVerPtr);
+        }
+        const std::string combined =
+            "Rust + C++20 JNI Active [" + rustVer + " | C++20 FdStreamer + 120ms TelemetryEngine]";
+        return env->NewStringUTF(combined.c_str());
+    } catch (...) {
+        LOGE("Exception in nativePing");
+        return env->NewStringUTF("ERROR: C++20 nativePing exception");
+    }
+}
 
 JNIEXPORT jint JNICALL
 Java_com_putair_putair_NativeBridge_putair_1init(
@@ -89,15 +184,14 @@ Java_com_putair_putair_NativeBridge_putair_1init(
         {
             std::lock_guard<std::mutex> lock(g_jniMutex);
             if (g_bridgeClass == nullptr) {
-                jclass localCls = env->FindClass("com/putair/putair/NativeBridge");
-                if (localCls != nullptr) {
-                    g_bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
+                ScopedLocalRef<jclass> localCls(env, env->FindClass("com/putair/putair/NativeBridge"));
+                if (localCls) {
+                    g_bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls.get()));
                     g_onNativeEventMethod = env->GetStaticMethodID(
                         g_bridgeClass,
                         "onNativeEvent",
                         "(Ljava/lang/String;)V"
                     );
-                    env->DeleteLocalRef(localCls);
                 }
             }
         }
@@ -106,7 +200,7 @@ Java_com_putair_putair_NativeBridge_putair_1init(
 
         const std::string db = jstringToStdString(env, dbPath);
         const std::string adblock = jstringToStdString(env, adblockDir);
-        const int32_t rc = rust_putair_init(
+        const int32_t rc = putair_init(
             db.c_str(),
             adblock.c_str(),
             putair::putair_cpp_rust_event_cb,
@@ -133,7 +227,7 @@ Java_com_putair_putair_NativeBridge_putair_1start_1upload(
         if (nativeFd < 0) {
             return env->NewStringUTF("{\"error\":\"Failed to adopt Android file descriptor\"}");
         }
-        char* resp = rust_putair_start_upload(req.c_str(), nativeFd);
+        char* resp = putair_start_upload(req.c_str(), nativeFd);
         return rustStringToJstringAndFree(env, resp);
     } catch (...) {
         LOGE("Exception in putair_start_upload");
@@ -150,7 +244,7 @@ Java_com_putair_putair_NativeBridge_putair_1pause_1resume_1cancel(
 ) {
     try {
         const std::string id = jstringToStdString(env, uploadId);
-        return static_cast<jint>(rust_putair_control_upload(id.c_str(), static_cast<int32_t>(action)));
+        return static_cast<jint>(putair_control_upload(id.c_str(), static_cast<int32_t>(action)));
     } catch (...) {
         return -99;
     }
@@ -166,7 +260,7 @@ Java_com_putair_putair_NativeBridge_putair_1resume_1after_1captcha(
     try {
         const std::string id = jstringToStdString(env, uploadId);
         const std::string cookies = jstringToStdString(env, freshCookies);
-        return static_cast<jint>(rust_putair_resume_after_captcha(id.c_str(), cookies.c_str()));
+        return static_cast<jint>(putair_resume_after_captcha(id.c_str(), cookies.c_str()));
     } catch (...) {
         return -99;
     }
@@ -182,7 +276,7 @@ Java_com_putair_putair_NativeBridge_putair_1set_1tor_1mode(
 ) {
     try {
         const std::string host = jstringToStdString(env, socksHost);
-        return static_cast<jint>(rust_putair_set_tor_mode(
+        return static_cast<jint>(putair_set_tor_mode(
             enabled == JNI_TRUE ? 1 : 0,
             host.c_str(),
             static_cast<uint16_t>(socksPort)
@@ -204,8 +298,8 @@ Java_com_putair_putair_NativeBridge_putair_1adblock_1check(
         const std::string u = jstringToStdString(env, url);
         const std::string s = jstringToStdString(env, sourceUrl);
         const std::string rt = jstringToStdString(env, requestType);
-        char* res = rust_putair_adblock_check(u.c_str(), s.c_str(), rt.c_str());
-        return rustStringToJstringAndFree(env, res);
+        char* res = putair_adblock_check(u.c_str(), s.c_str(), rt.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"matched\":false}");
     } catch (...) {
         return env->NewStringUTF("{\"matched\":false}");
     }
@@ -219,8 +313,12 @@ Java_com_putair_putair_NativeBridge_putair_1adblock_1cosmetic(
 ) {
     try {
         const std::string u = jstringToStdString(env, url);
-        char* res = rust_putair_adblock_cosmetic(u.c_str());
-        return rustStringToJstringAndFree(env, res);
+        char* res = putair_adblock_cosmetic(u.c_str());
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"hide_selectors\":[],\"injected_script\":\"\",\"generichide\":false}"
+        );
     } catch (...) {
         return env->NewStringUTF("{\"hide_selectors\":[],\"injected_script\":\"\",\"generichide\":false}");
     }
@@ -233,7 +331,7 @@ Java_com_putair_putair_NativeBridge_putair_1update_1adblock_1lists(
     jboolean force
 ) {
     try {
-        return static_cast<jint>(rust_putair_update_adblock_lists(force == JNI_TRUE ? 1 : 0));
+        return static_cast<jint>(putair_update_adblock_lists(force == JNI_TRUE ? 1 : 0));
     } catch (...) {
         return -99;
     }
@@ -248,7 +346,7 @@ Java_com_putair_putair_NativeBridge_putair_1set_1site_1adblock(
 ) {
     try {
         const std::string h = jstringToStdString(env, host);
-        return static_cast<jint>(rust_putair_set_site_adblock(h.c_str(), enabled == JNI_TRUE ? 1 : 0));
+        return static_cast<jint>(putair_set_site_adblock(h.c_str(), enabled == JNI_TRUE ? 1 : 0));
     } catch (...) {
         return -99;
     }
@@ -262,7 +360,7 @@ Java_com_putair_putair_NativeBridge_putair_1is_1site_1adblock_1enabled(
 ) {
     try {
         const std::string h = jstringToStdString(env, host);
-        return rust_putair_is_site_adblock_enabled(h.c_str()) != 0 ? JNI_TRUE : JNI_FALSE;
+        return putair_is_site_adblock_enabled(h.c_str()) != 0 ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         return JNI_TRUE;
     }
@@ -274,8 +372,8 @@ Java_com_putair_putair_NativeBridge_putair_1get_1all_1site_1adblock_1json(
     jobject /*thiz*/
 ) {
     try {
-        char* res = rust_putair_get_all_site_adblock_json();
-        return rustStringToJstringAndFree(env, res);
+        char* res = putair_get_all_site_adblock_json();
+        return rustStringToJstringAndFree(env, res, "{}");
     } catch (...) {
         return env->NewStringUTF("{}");
     }
@@ -287,8 +385,8 @@ Java_com_putair_putair_NativeBridge_putair_1get_1favorites_1json(
     jobject /*thiz*/
 ) {
     try {
-        char* res = rust_putair_get_favorites_json();
-        return rustStringToJstringAndFree(env, res);
+        char* res = putair_favorites_json();
+        return rustStringToJstringAndFree(env, res, "[]");
     } catch (...) {
         return env->NewStringUTF("[]");
     }
@@ -309,14 +407,14 @@ Java_com_putair_putair_NativeBridge_putair_1upsert_1favorite(
         const std::string titleS = jstringToStdString(env, title);
         const std::string urlS = jstringToStdString(env, url);
         const std::string iconS = jstringToStdString(env, iconPath);
-        char* res = rust_putair_upsert_favorite(
+        char* res = putair_upsert_favorite(
             idS.c_str(),
             titleS.c_str(),
             urlS.c_str(),
             iconS.c_str(),
             static_cast<int32_t>(position)
         );
-        return rustStringToJstringAndFree(env, res);
+        return rustStringToJstringAndFree(env, res, "{\"error\":\"Upsert failed\"}");
     } catch (...) {
         return env->NewStringUTF("{\"error\":\"JNI exception\"}");
     }
@@ -330,7 +428,7 @@ Java_com_putair_putair_NativeBridge_putair_1delete_1favorite(
 ) {
     try {
         const std::string idS = jstringToStdString(env, id);
-        return static_cast<jint>(rust_putair_delete_favorite(idS.c_str()));
+        return static_cast<jint>(putair_delete_favorite(idS.c_str()));
     } catch (...) {
         return -99;
     }
@@ -348,7 +446,7 @@ Java_com_putair_putair_NativeBridge_putair_1fetch_1favicon_1async(
         const std::string fid = jstringToStdString(env, favoriteId);
         const std::string u = jstringToStdString(env, pageUrl);
         const std::string dst = jstringToStdString(env, destPath);
-        return static_cast<jint>(rust_putair_fetch_favicon_async(fid.c_str(), u.c_str(), dst.c_str()));
+        return static_cast<jint>(putair_fetch_favicon_async(fid.c_str(), u.c_str(), dst.c_str()));
     } catch (...) {
         return -99;
     }
@@ -362,8 +460,8 @@ Java_com_putair_putair_NativeBridge_putair_1get_1history_1json(
 ) {
     try {
         const std::string section = jstringToStdString(env, sectionFilter);
-        char* res = rust_putair_get_history_json(section.c_str());
-        return rustStringToJstringAndFree(env, res);
+        char* res = putair_get_history_json(section.c_str());
+        return rustStringToJstringAndFree(env, res, "[]");
     } catch (...) {
         return env->NewStringUTF("[]");
     }
@@ -377,7 +475,7 @@ Java_com_putair_putair_NativeBridge_putair_1delete_1history(
 ) {
     try {
         const std::string id = jstringToStdString(env, uploadId);
-        return static_cast<jint>(rust_putair_delete_history(id.c_str()));
+        return static_cast<jint>(putair_delete_history(id.c_str()));
     } catch (...) {
         return -99;
     }
@@ -389,7 +487,7 @@ Java_com_putair_putair_NativeBridge_putair_1shutdown(
     jobject /*thiz*/
 ) {
     try {
-        rust_putair_shutdown();
+        putair_shutdown();
         putair::FdStreamer::instance().releaseAll();
         putair::TelemetryEngine::instance().reset();
     } catch (...) {}

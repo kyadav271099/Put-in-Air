@@ -1,7 +1,6 @@
 package com.putair.putair
 
 import android.content.Context
-import android.webkit.WebView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -213,16 +212,24 @@ private suspend fun executeDiagnostics(context: Context): List<DiagnosticItem> =
             )
         )
 
-        // 2. Rust + C++20 Native Core
+        // 2. Rust + C++20 Native Core (live JNI symbol-table handshake)
+        val nativeStatus = NativeBridge.verifyNativeBridge(context)
+        val errText = nativeStatus.errorDetail.orEmpty()
+        val isUnbundledPreview = errText.contains("not bundled", ignoreCase = true) ||
+            errText.contains("couldn't find", ignoreCase = true)
         results.add(
             DiagnosticItem(
                 id = "native_jni",
                 title = "Rust Core + C++20 JNI Bridge",
-                status = if (NativeBridge.isNativeLoaded) "PASS" else "WARN",
-                detail = if (NativeBridge.isNativeLoaded) {
-                    "libputair_rust.so & libputair_cpp.so loaded (64 KB FdStreamer + 120ms TelemetryEngine active)."
+                status = when {
+                    nativeStatus.isBound -> "PASS"
+                    isUnbundledPreview -> "WARN"
+                    else -> "FAIL"
+                },
+                detail = if (nativeStatus.isBound) {
+                    nativeStatus.versionSummary ?: "Rust + C++20 JNI Active"
                 } else {
-                    "Preview shell active — run build_native.ps1 (cargo-ndk + NDK CMake) to bundle libputair_rust.so & libputair_cpp.so."
+                    "JNI status: ${errText.ifBlank { "Unknown linker error" }}"
                 }
             )
         )

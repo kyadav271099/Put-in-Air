@@ -9,13 +9,22 @@ plugins {
 
 android {
   namespace = "com.example"
-  // Aligned with preinstalled SDK 36.1 in cloud build environment (use compileSdk = 37 / targetSdk = 37 when Android 17 SDK is installed locally)
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+
+  val sdkRoot = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: ""
+  val hasSdk37 =
+    (sdkRoot.isNotEmpty() && file("$sdkRoot/platforms/android-37").exists()) ||
+      providers.gradleProperty("targetApi37").orNull == "true"
+
+  if (hasSdk37) {
+    compileSdk = 37
+  } else {
+    compileSdk { version = release(36) { minorApiLevel = 1 } }
+  }
 
   defaultConfig {
     applicationId = "com.putair.putair"
     minSdk = 29
-    targetSdk = 36
+    targetSdk = if (hasSdk37) 37 else 36
     versionCode = 2
     versionName = "2.0.0-native"
 
@@ -28,6 +37,10 @@ android {
     externalNativeBuild {
       cmake {
         cppFlags += listOf("-std=c++20", "-O3")
+        arguments += listOf(
+          "-DANDROID_STL=c++_shared",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+        )
       }
     }
   }
@@ -51,6 +64,12 @@ android {
   sourceSets {
     getByName("main") {
       jniLibs.srcDirs("src/main/jniLibs")
+    }
+  }
+
+  packaging {
+    jniLibs {
+      useLegacyPackaging = false
     }
   }
 

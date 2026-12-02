@@ -1,12 +1,14 @@
+use crate::history_db::{normalize_host, HistoryDb};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
-use adblock::resources::ResourceStorage;
+use adblock::resources::Resource;
 use adblock::Engine;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
@@ -65,18 +67,23 @@ pub struct CosmeticResult {
 pub struct AdblockEngine {
     engine: RwLock<Engine>,
     adblock_dir: PathBuf,
+    db: Arc<HistoryDb>,
+    site_overrides: RwLock<HashMap<String, bool>>,
     active_upload_hosts: RwLock<HashSet<String>>,
     loaded_rule_count: RwLock<usize>,
 }
 
 impl AdblockEngine {
-    pub fn load_from_dir<P: AsRef<Path>>(adblock_dir: P) -> Self {
+    pub fn load_from_dir<P: AsRef<Path>>(adblock_dir: P, db: Arc<HistoryDb>) -> Self {
         let dir = adblock_dir.as_ref().to_path_buf();
         let _ = fs::create_dir_all(&dir);
         let (engine, count) = Self::compile_engine(&dir);
+        let persisted = db.get_all_site_adblock().unwrap_or_default();
         Self {
             engine: RwLock::new(engine),
             adblock_dir: dir,
+            db,
+            site_overrides: RwLock::new(persisted),
             active_upload_hosts: RwLock::new(HashSet::new()),
             loaded_rule_count: RwLock::new(count),
         }
@@ -112,12 +119,39 @@ impl AdblockEngine {
 
         let resources_path = dir.join("resources.json");
         if let Ok(res_json) = fs::read_to_string(&resources_path) {
-            if let Ok(storage) = ResourceStorage::from_json(&res_json) {
-                engine.use_resources(storage);
+            if let Ok(resources) = serde_json::from_str::<Vec<Resource>>(&res_json) {
+                engine.use_resources(resources);
             }
         }
 
         (engine, total_lines)
+    }
+
+    pub fn set_site_enabled(&self, raw_host: &str, enabled: bool) -> Result<(), String> {
+        let host = normalize_host(raw_host);
+        if host.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .set_site_adblock(&host, enabled)
+            .map_err(|e| format!("SQLite set_site_adblock failed: {}", e))?;
+        self.site_overrides.write().insert(host, enabled);
+        Ok(())
+    }
+
+    pub fn is_site_enabled(&self, raw_host_or_url: &str) -> bool {
+        let host = normalize_host(raw_host_or_url);
+        if host.is_empty() {
+            return true;
+        }
+        if let Some(&val) = self.site_overrides.read().get(&host) {
+            return val;
+        }
+        self.db.is_site_adblock_enabled(&host).unwrap_or(true)
+    }
+
+    pub fn all_site_overrides(&self) -> HashMap<String, bool> {
+        self.site_overrides.read().clone()
     }
 
     pub fn register_active_upload_host(&self, url_str: &str) {
@@ -177,6 +211,19 @@ impl AdblockEngine {
         source_url: &str,
         request_type: &str,
     ) -> AdblockCheckResult {
+        // Strictly enforce persistent per-site OFF toggle before evaluating any filter rules
+        if (!source_url.is_empty() && !self.is_site_enabled(source_url))
+            || !self.is_site_enabled(url)
+        {
+            return AdblockCheckResult {
+                matched: false,
+                important: false,
+                exception: Some("site_adblock_disabled_by_user".to_string()),
+                redirect: None,
+                allowlisted_reason: Some("site_adblock_disabled_by_user".to_string()),
+            };
+        }
+
         if let Some(reason) = self.check_safety_allowlist(url) {
             return AdblockCheckResult {
                 matched: false,
@@ -212,6 +259,13 @@ impl AdblockEngine {
     }
 
     pub fn get_cosmetic_resources(&self, url: &str) -> CosmeticResult {
+        if !self.is_site_enabled(url) {
+            return CosmeticResult {
+                hide_selectors: Vec::new(),
+                injected_script: String::new(),
+                generichide: false,
+            };
+        }
         let guard = self.engine.read();
         let cosmetic = guard.url_cosmetic_resources(url);
         CosmeticResult {
@@ -223,6 +277,80 @@ impl AdblockEngine {
 
     pub fn loaded_rules(&self) -> usize {
         *self.loaded_rule_count.read()
+    }
+
+    /// Tor-aware background fetcher for Speed Dial favicons (`<link rel="apple-touch-icon">`,
+    /// `<link rel="icon">`, or `/favicon.ico`) saved directly to `dest_path`.
+    pub async fn fetch_favicon_to_file(
+        page_url: &str,
+        dest_path: &str,
+        tor_enabled: bool,
+        socks_host: &str,
+        socks_port: u16,
+    ) -> Result<String, String> {
+        let base_url = Url::parse(page_url).map_err(|e| format!("Invalid URL: {}", e))?;
+        let is_onion = base_url
+            .host_str()
+            .map(|h| h.to_ascii_lowercase().ends_with(".onion"))
+            .unwrap_or(false);
+
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (Linux; Android 17) AppleWebKit/537.36 Chrome/135.0 Mobile Safari/537.36");
+
+        if tor_enabled || is_onion {
+            let proxy_url = format!("socks5h://{}:{}", socks_host, socks_port);
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| format!("Invalid Tor proxy: {}", e))?;
+            builder = builder.proxy(proxy);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("Favicon client init failed: {}", e))?;
+
+        let mut candidates: Vec<Url> = Vec::new();
+        if let Ok(resp) = client.get(base_url.clone()).send().await {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    let head_slice = if html.len() > 65_536 {
+                        &html[..65_536]
+                    } else {
+                        &html
+                    };
+                    for href in extract_icon_hrefs(head_slice) {
+                        if let Ok(resolved) = base_url.join(&href) {
+                            candidates.push(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(root_ico) = base_url.join("/favicon.ico") {
+            candidates.push(root_ico);
+        }
+
+        for icon_url in candidates {
+            if let Ok(resp) = client.get(icon_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() >= 32 && bytes.len() <= 2 * 1024 * 1024 {
+                            let target = Path::new(dest_path);
+                            if let Some(parent) = target.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let tmp = format!("{}.tmp", dest_path);
+                            if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, target).is_ok() {
+                                return Ok(dest_path.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err("No valid favicon found".to_string())
     }
 
     /// Tor-aware background updater for Brave / EasyList / uBlock filter lists.
@@ -290,5 +418,57 @@ impl AdblockEngine {
         }
 
         Ok(updated)
+    }
+}
+
+fn extract_icon_hrefs(html: &str) -> Vec<String> {
+    let mut apple_icons = Vec::new();
+    let mut regular_icons = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel_pos) = lower[cursor..].find("<link") {
+        let tag_start = cursor + rel_pos;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel + 1;
+        let tag_raw = &html[tag_start..tag_end];
+        let tag_low = &lower[tag_start..tag_end];
+        cursor = tag_end;
+
+        let is_apple = tag_low.contains("apple-touch-icon");
+        let is_icon = is_apple || tag_low.contains("rel=\"icon\"") || tag_low.contains("rel='icon'") || tag_low.contains("shortcut icon");
+        if !is_icon {
+            continue;
+        }
+        if let Some(href) = extract_attr_value(tag_raw, tag_low, "href") {
+            if !href.is_empty() && !href.starts_with("data:") {
+                if is_apple {
+                    apple_icons.push(href);
+                } else {
+                    regular_icons.push(href);
+                }
+            }
+        }
+    }
+    apple_icons.extend(regular_icons);
+    apple_icons
+}
+
+fn extract_attr_value(tag_raw: &str, tag_low: &str, attr: &str) -> Option<String> {
+    let needle = format!("{}=", attr);
+    let idx = tag_low.find(&needle)?;
+    let rest = tag_raw[idx + needle.len()..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].trim().to_string())
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        let end = stripped.find('\'')?;
+        Some(stripped[..end].trim().to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
     }
 }

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -17,7 +18,7 @@ int64_t steadyNowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-/** Lightweight zero-allocation JSON string field extractor for flat Rust events. */
+/** Lightweight JSON string field extractor for flat Rust events. */
 std::string extractJsonString(std::string_view json, std::string_view key) {
     std::string needle = "\"";
     needle.append(key);
@@ -53,7 +54,7 @@ struct AtomicStreamMetrics {
 };
 
 std::mutex g_metricsMutex;
-std::unordered_map<std::string, std::unique_ptr<AtomicStreamMetrics>> g_streamMetrics;
+std::unordered_map<std::string, std::shared_ptr<AtomicStreamMetrics>> g_streamMetrics;
 TelemetryEngine::DispatchFn g_dispatcher;
 
 } // namespace
@@ -77,10 +78,9 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     if (rawJson == nullptr) return;
     const std::string_view view(rawJson);
 
-    // Fast path: non-progress lifecycle / CAPTCHA / complete events dispatch immediately
+    // Fast path: non-progress lifecycle / CAPTCHA / favicon / complete events dispatch immediately
     const bool isProgress = (view.find("\"type\":\"progress\"") != std::string_view::npos);
     if (!isProgress) {
-        // If terminal event, clean up stream metrics entry
         if (view.find("\"type\":\"complete\"") != std::string_view::npos ||
             view.find("\"type\":\"error\"") != std::string_view::npos) {
             const std::string uid = extractJsonString(view, "upload_id");
@@ -105,23 +105,25 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     const std::string requestId = extractJsonString(view, "request_id");
     const uint64_t uploaded = extractJsonUint64(view, "uploaded_bytes");
     const uint64_t total = std::max<uint64_t>(extractJsonUint64(view, "total_bytes"), uploaded);
+    const uint64_t chunkLoaded = extractJsonUint64(view, "chunk_loaded");
+    const uint64_t chunkTotal = extractJsonUint64(view, "chunk_total");
     const int64_t nowMs = steadyNowMs();
 
-    AtomicStreamMetrics* slot = nullptr;
+    std::shared_ptr<AtomicStreamMetrics> slot;
     DispatchFn cb;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
         auto& ptr = g_streamMetrics[uploadId];
         if (!ptr) {
-            ptr = std::make_unique<AtomicStreamMetrics>();
+            ptr = std::make_shared<AtomicStreamMetrics>();
             ptr->lastEmitMs.store(nowMs - kTelemetryThrottleMs, std::memory_order_relaxed);
         }
-        slot = ptr.get();
+        slot = ptr;
         cb = g_dispatcher;
     }
 
-    const int64_t prevEmitMs = slot->lastEmitMs.load(std::memory_order_acquire);
-    const int64_t deltaMs = nowMs - prevEmitMs;
+    int64_t expectedEmitMs = slot->lastEmitMs.load(std::memory_order_acquire);
+    const int64_t deltaMs = nowMs - expectedEmitMs;
     const bool reachedEnd = (total > 0 && uploaded >= total);
 
     // Enforce 120ms throttle gate unless this tick completes the stream
@@ -130,7 +132,7 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     }
 
     if (!slot->lastEmitMs.compare_exchange_strong(
-            const_cast<int64_t&>(prevEmitMs), nowMs, std::memory_order_acq_rel)) {
+            expectedEmitMs, nowMs, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -154,17 +156,20 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
         ? static_cast<uint64_t>(std::ceil(static_cast<double>(remaining) / smoothedBps))
         : 0;
 
-    char outBuf[512];
+    char outBuf[640];
     const int written = std::snprintf(
         outBuf,
         sizeof(outBuf),
         "{\"type\":\"progress\",\"upload_id\":\"%s\",\"request_id\":\"%s\","
         "\"uploaded_bytes\":%llu,\"total_bytes\":%llu,"
+        "\"chunk_loaded\":%llu,\"chunk_total\":%llu,"
         "\"speed_bps\":%llu,\"percent\":%.2f,\"eta_seconds\":%llu}",
         uploadId.c_str(),
         requestId.c_str(),
         static_cast<unsigned long long>(uploaded),
         static_cast<unsigned long long>(total),
+        static_cast<unsigned long long>(chunkLoaded > 0 ? chunkLoaded : uploaded),
+        static_cast<unsigned long long>(chunkTotal > 0 ? chunkTotal : total),
         static_cast<unsigned long long>(smoothedBps),
         percent,
         static_cast<unsigned long long>(etaSec)
@@ -178,7 +183,9 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
 extern "C" {
 
 void putair_cpp_rust_event_cb(const char* event_json) {
-    TelemetryEngine::instance().onRustEvent(event_json);
+    try {
+        TelemetryEngine::instance().onRustEvent(event_json);
+    } catch (...) {}
 }
 
 } // extern "C"

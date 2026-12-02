@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,7 +24,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -103,7 +103,6 @@ private fun PutInAirRoot(
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route ?: PutAirNavRoutes.UPLOADS
-    val isExpandedScreen = LocalConfiguration.current.screenWidthDp >= 700
     val tabs = PutAirNavRoutes.defaultTabs
 
     val activeUploadCountFlow = remember {
@@ -133,60 +132,63 @@ private fun PutInAirRoot(
         }
     }
 
-    if (isExpandedScreen) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            NavigationRail {
-                tabs.forEach { tab ->
-                    val isSelected = currentRoute == tab.route
-                    val label = stringResource(tab.labelRes)
-                    NavigationRailItem(
-                        selected = isSelected,
-                        onClick = { navigateTo(tab.route) },
-                        icon = {
-                            Icon(
-                                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
-                                contentDescription = label,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        },
-                        label = { Text(label) },
-                        modifier = Modifier.testTag(tab.testTag)
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpandedScreen = maxWidth >= 700.dp
+        if (isExpandedScreen) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail {
+                    tabs.forEach { tab ->
+                        val isSelected = currentRoute == tab.route
+                        val label = stringResource(tab.labelRes)
+                        NavigationRailItem(
+                            selected = isSelected,
+                            onClick = { navigateTo(tab.route) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                                    contentDescription = label,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag(tab.testTag)
+                        )
+                    }
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    PutInAirNavHost(
+                        navController = navController,
+                        pendingUrl = pendingUrl,
+                        onPendingUrlConsumed = onPendingUrlConsumed,
+                        onOpenUrlInBrowser = onRequestOpenUrl
                     )
                 }
             }
-            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                PutInAirNavHost(
-                    navController = navController,
-                    pendingUrl = pendingUrl,
-                    onPendingUrlConsumed = onPendingUrlConsumed,
-                    onOpenUrlInBrowser = onRequestOpenUrl
-                )
-            }
-        }
-    } else {
-        Scaffold(
-            // Bottom bar handles navigationBarsPadding() directly for crisp flush edge-to-edge fit
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            bottomBar = {
-                CompactBottomBar(
-                    tabs = tabs,
-                    currentRoute = currentRoute,
-                    onSelectRoute = navigateTo,
-                    activeUploadCountFlow = activeUploadCountFlow
-                )
-            }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                PutInAirNavHost(
-                    navController = navController,
-                    pendingUrl = pendingUrl,
-                    onPendingUrlConsumed = onPendingUrlConsumed,
-                    onOpenUrlInBrowser = onRequestOpenUrl
-                )
+        } else {
+            Scaffold(
+                // Bottom bar handles navigationBarsPadding() directly for crisp flush edge-to-edge fit
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                bottomBar = {
+                    CompactBottomBar(
+                        tabs = tabs,
+                        currentRoute = currentRoute,
+                        onSelectRoute = navigateTo,
+                        activeUploadCountFlow = activeUploadCountFlow
+                    )
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    PutInAirNavHost(
+                        navController = navController,
+                        pendingUrl = pendingUrl,
+                        onPendingUrlConsumed = onPendingUrlConsumed,
+                        onOpenUrlInBrowser = onRequestOpenUrl
+                    )
+                }
             }
         }
     }

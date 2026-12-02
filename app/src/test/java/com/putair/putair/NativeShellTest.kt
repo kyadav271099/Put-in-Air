@@ -84,4 +84,11 @@ class NativeShellTest {
             NativeBridge.setSiteAdblock(siteUrl, true)
         }
     }
+
+    @Test
+    fun `verifyNativeBridge never fakes PASS when native libraries are unavailable`() {
+        val status = NativeBridge.verifyNativeBridge()
+        assertFalse(status.isBound)
+        assertTrue(!status.errorDetail.isNullOrBlank())
+    }
 }

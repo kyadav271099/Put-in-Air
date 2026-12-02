@@ -2,6 +2,7 @@ package com.putair.putair
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -21,7 +22,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 enum class UploadSection(val nativeKey: String) {
     ACTIVE("ACTIVE"),
@@ -30,6 +31,13 @@ enum class UploadSection(val nativeKey: String) {
     FAILED("FAILED"),
     ALL("ALL")
 }
+
+@Immutable
+data class NativeBridgeStatus(
+    val isBound: Boolean,
+    val versionSummary: String? = null,
+    val errorDetail: String? = null
+)
 
 @Immutable
 data class UploadRecord(
@@ -96,8 +104,8 @@ data class JsReplayEvent(
 
 /**
  * Thin JNI binding layer connecting the Android OS shell directly to
- * `libputair_cpp.so` (C++20 FdStreamer + 120ms TelemetryEngine) and `libputair_rust.so`
- * (Tokio/Reqwest streaming uploads, Tor SOCKS5h, Brave Adblock 0.13.6, WAL SQLite).
+ * `libputair_rust.so` (Tokio/Reqwest streaming uploads, Tor SOCKS5h, Brave Adblock 0.13.6, WAL SQLite)
+ * and `libputair_cpp.so` (C++20 FdStreamer + 120ms TelemetryEngine).
  */
 object NativeBridge {
     private const val TAG = "PutAirNativeBridge"
@@ -110,7 +118,10 @@ object NativeBridge {
     const val ACTION_CANCEL = 2
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val initialized = AtomicBoolean(false)
+    private val initLock = Any()
+
+    @Volatile
+    private var initAttempted: Boolean = false
 
     @Volatile
     private var appContext: Context? = null
@@ -120,6 +131,14 @@ object NativeBridge {
 
     @Volatile
     var isNativeLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var lastLoadError: String? = null
+        private set
+
+    @Volatile
+    var nativeVersionInfo: String? = null
         private set
 
     // Instant lock-free read cache for per-site AdBlock toggles (strictly persisted in SQLite)
@@ -158,7 +177,9 @@ object NativeBridge {
 
     // -------------------------------------------------------------------------
     // JNI external declarations implemented in app/src/main/cpp/jni_bridge.cpp
+    // Symbol mapping: Java_com_putair_putair_NativeBridge_<mangledName>
     // -------------------------------------------------------------------------
+    private external fun nativePing(): String
     private external fun putair_init(dbPath: String, adblockDir: String): Int
     private external fun putair_start_upload(requestJson: String, detachedFd: Int): String
     private external fun putair_pause_resume_cancel(uploadId: String, action: Int): Int
@@ -203,30 +224,169 @@ object NativeBridge {
         return hostOnly.lowercase().removePrefix("www.")
     }
 
+    /**
+     * Loads `libputair_rust.so` strictly before `libputair_cpp.so`, invokes the real
+     * JNI `nativePing()` handshake to verify symbol binding, and initializes the Rust core.
+     * Any `UnsatisfiedLinkError` or other `Throwable` is preserved verbatim in `lastLoadError`.
+     */
     fun initOnIo(context: Context) {
-        if (!initialized.compareAndSet(false, true)) return
-        appContext = context.applicationContext
-        previewPrefs = context.applicationContext.getSharedPreferences(PREFS_PREVIEW_FALLBACK, Context.MODE_PRIVATE)
+        synchronized(initLock) {
+            if (isNativeLoaded) return
+            appContext = context.applicationContext
+            previewPrefs = context.applicationContext.getSharedPreferences(
+                PREFS_PREVIEW_FALLBACK,
+                Context.MODE_PRIVATE
+            )
 
-        val adblockDir = File(context.filesDir, "adblock").apply { mkdirs() }
-        extractBundledAdblockAssets(context, adblockDir)
-        val dbPath = File(context.filesDir, "putair_history.sqlite").absolutePath
+            val adblockDir = File(context.filesDir, "adblock").apply { mkdirs() }
+            extractBundledAdblockAssets(context, adblockDir)
+            val dbPath = File(context.filesDir, "putair_history.sqlite").absolutePath
 
-        try {
-            System.loadLibrary("putair_rust")
-            System.loadLibrary("putair_cpp")
-            val rc = putair_init(dbPath, adblockDir.absolutePath)
-            isNativeLoaded = (rc == 0)
-            if (isNativeLoaded) {
+            initAttempted = true
+
+            // Inspect APK / nativeLibraryDir first so cloud-preview APKs built without cargo-ndk
+            // report exact missing-ABI diagnostics without triggering a fatal Log.e stack trace.
+            val missingReason = detectMissingNativeLibraryReason(context, "libputair_rust.so")
+            if (missingReason != null) {
+                isNativeLoaded = false
+                nativeVersionInfo = null
+                lastLoadError = missingReason
+                hydratePreviewFallbacks()
+                Log.w(TAG, missingReason)
+                return
+            }
+
+            try {
+                // Strict dependency load order: Rust core first, then C++20 JNI bridge
+                System.loadLibrary("putair_rust")
+                System.loadLibrary("putair_cpp")
+
+                // Real JNI handshake proving the symbol table is actually bound across Kotlin -> C++20 -> Rust
+                val pingResponse = nativePing()
+                if (pingResponse.isBlank() || pingResponse.startsWith("ERROR:")) {
+                    isNativeLoaded = false
+                    nativeVersionInfo = null
+                    lastLoadError = "JNI handshake failed: $pingResponse"
+                    hydratePreviewFallbacks()
+                    Log.e(TAG, lastLoadError!!)
+                    return
+                }
+
+                val rc = putair_init(dbPath, adblockDir.absolutePath)
+                if (rc != 0) {
+                    isNativeLoaded = false
+                    nativeVersionInfo = pingResponse
+                    lastLoadError = "putair_init returned error code $rc (ping=$pingResponse)"
+                    hydratePreviewFallbacks()
+                    Log.e(TAG, lastLoadError!!)
+                    return
+                }
+
+                nativeVersionInfo = pingResponse
+                lastLoadError = null
+                isNativeLoaded = true
+                Log.i(TAG, "Native bridge verified: $pingResponse")
+
                 hydrateSiteAdblockFromNative()
                 refreshFavoritesFromNative()
                 refreshHistoryFromNative()
                 putair_update_adblock_lists(false)
+            } catch (err: Throwable) {
+                isNativeLoaded = false
+                nativeVersionInfo = null
+                val causeSuffix = err.cause?.let { " | cause=${it.javaClass.simpleName}: ${it.message}" }.orEmpty()
+                lastLoadError = "${err.javaClass.simpleName}: ${err.message ?: "unknown linker failure"}$causeSuffix"
+                hydratePreviewFallbacks()
+                Log.e(TAG, "Native JNI load/bind failed: $lastLoadError", err)
             }
-        } catch (err: UnsatisfiedLinkError) {
+        }
+    }
+
+    /**
+     * Checks both extracted `nativeLibraryDir` and uncompressed APK entries (`useLegacyPackaging = false`)
+     * to determine whether `libName` is packaged for any ABI supported by the running device.
+     * Returns `null` when present (safe to call `System.loadLibrary`), or a precise diagnostic string when absent.
+     */
+    private fun detectMissingNativeLibraryReason(context: Context, libName: String): String? {
+        val appInfo = context.applicationInfo
+        val nativeDir = appInfo.nativeLibraryDir
+        if (!nativeDir.isNullOrEmpty() && File(nativeDir, libName).exists()) {
+            return null
+        }
+
+        val apkPaths = buildList {
+            if (!appInfo.sourceDir.isNullOrEmpty()) add(appInfo.sourceDir)
+            appInfo.splitSourceDirs?.forEach { if (!it.isNullOrEmpty()) add(it) }
+        }
+        val bundledAbis = LinkedHashSet<String>()
+        for (apkPath in apkPaths) {
+            runCatching {
+                ZipFile(apkPath).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val name = entries.nextElement().name
+                        if (name.startsWith("lib/") && name.endsWith("/$libName")) {
+                            val abi = name.removePrefix("lib/").substringBefore('/')
+                            if (abi.isNotEmpty()) bundledAbis.add(abi)
+                        }
+                    }
+                }
+            }
+        }
+
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        if (bundledAbis.any { it in supportedAbis }) {
+            return null
+        }
+
+        return if (bundledAbis.isEmpty()) {
+            "$libName not bundled in this APK (device ABIs: ${supportedAbis.joinToString()}). Build via .github/workflows/android-build.yml or build_native.ps1 (cargo-ndk + NDK CMake)."
+        } else {
+            "ABI mismatch: $libName is bundled for [${bundledAbis.joinToString()}], but device requires [${supportedAbis.joinToString()}]."
+        }
+    }
+
+    /**
+     * Performs a live verification of the Rust + C++20 JNI bridge for Diagnostics.
+     * Never fakes PASS; executes `nativePing()` against the loaded `.so` symbol table
+     * and returns the exact linker/binding error if loading failed.
+     */
+    fun verifyNativeBridge(context: Context? = null): NativeBridgeStatus {
+        val ctx = context ?: appContext
+        if (!isNativeLoaded && ctx != null) {
+            initOnIo(ctx)
+        }
+        if (!isNativeLoaded) {
+            val detail = lastLoadError
+                ?: if (!initAttempted) {
+                    "Native bridge not initialized yet."
+                } else {
+                    "Native libraries failed to load (unknown error)."
+                }
+            return NativeBridgeStatus(
+                isBound = false,
+                versionSummary = nativeVersionInfo,
+                errorDetail = detail
+            )
+        }
+
+        return try {
+            val livePing = nativePing()
+            if (livePing.isBlank() || livePing.startsWith("ERROR:")) {
+                val errMsg = "nativePing() handshake returned invalid response: $livePing"
+                lastLoadError = errMsg
+                NativeBridgeStatus(isBound = false, versionSummary = null, errorDetail = errMsg)
+            } else {
+                nativeVersionInfo = livePing
+                lastLoadError = null
+                NativeBridgeStatus(isBound = true, versionSummary = livePing, errorDetail = null)
+            }
+        } catch (err: Throwable) {
+            val errMsg = "${err.javaClass.simpleName}: ${err.message ?: "nativePing() invocation failed"}"
             isNativeLoaded = false
-            hydratePreviewFallbacks()
-            Log.w(TAG, "Native .so not bundled yet (run build_native.ps1 with cargo-ndk): ${err.message}")
+            lastLoadError = errMsg
+            Log.e(TAG, "Live nativePing() verification failed: $errMsg", err)
+            NativeBridgeStatus(isBound = false, versionSummary = null, errorDetail = errMsg)
         }
     }
 
@@ -395,6 +555,7 @@ object NativeBridge {
             } else {
                 "Direct"
             }
+            val reason = lastLoadError ?: "Native libputair_rust.so / libputair_cpp.so not loaded."
             val rec = UploadRecord(
                 id = previewId,
                 requestId = parsed.optString("request_id"),
@@ -404,9 +565,8 @@ object NativeBridge {
                 status = "PAUSED",
                 routeBadge = route,
                 totalBytes = parsed.optLong("parent_total_bytes", parsed.optLong("file_size_bytes", 0L)),
-                autofixLog = listOf(
-                    "Native libputair_rust.so not compiled yet — run build_native.ps1 (cargo-ndk + NDK CMake) for live Rust streaming."
-                ),
+                lastError = reason,
+                autofixLog = listOf("Native upload unavailable: $reason"),
                 updatedAtMs = System.currentTimeMillis()
             )
             _uploads.update { listOf(rec) + it }

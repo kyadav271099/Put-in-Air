@@ -1,0 +1,129 @@
+name: Android Native CI (Rust + C++20 + APK)
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Android SDK, NDK 27, and CMake
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platforms, NDK 27, and CMake 3.22.1
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "platforms;android-36" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          # Also install Android 17 (API 37) platform when published in SDK channel
+          sdkmanager --install "platforms;android-37" || true
+          NDK_PATH="$ANDROID_HOME/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK synced: $NDK_PATH"
+
+      - name: Install Rust stable + Android cross-compilation targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo registry, git index, and Rust target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust_core/target/
+          key: ${{ runner.os }}-cargo-ndk-${{ hashFiles('rust_core/Cargo.toml', 'rust_core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ndk-
+
+      - name: Install cargo-ndk
+        run: |
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          cargo ndk --version
+
+      - name: Compile 16 KB-aligned Rust core (libputair_rust.so)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o app/src/main/jniLibs \
+            build --manifest-path rust_core/Cargo.toml --release
+          ls -lh \
+            app/src/main/jniLibs/arm64-v8a/libputair_rust.so \
+            app/src/main/jniLibs/armeabi-v7a/libputair_rust.so
+
+      - name: Materialize debug.keystore for debugConfig signing
+        run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Build Debug APK (C++20 CMake + Rust jniLibs + Compose Shell)
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:assembleDebug -PenableNativeBuild=true --stacktrace
+          else
+            gradle :app:assembleDebug -PenableNativeBuild=true --stacktrace
+          fi
+
+      - name: Verify native .so libraries inside APK (arm64-v8a & armeabi-v7a)
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          unzip -l "$APK_PATH" | grep -E "lib/.*\.so$"
+          for ABI in arm64-v8a armeabi-v7a; do
+            for LIB in libputair_rust.so libputair_cpp.so libc++_shared.so; do
+              if ! unzip -l "$APK_PATH" | grep -q "lib/${ABI}/${LIB}"; then
+                echo "ERROR: Missing lib/${ABI}/${LIB} inside ${APK_PATH}"
+                exit 1
+              fi
+            done
+          done
+          echo "PASS: All 6 required native libraries verified inside ${APK_PATH}"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: put-in-air-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

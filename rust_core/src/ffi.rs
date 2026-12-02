@@ -1,27 +1,86 @@
+use crate::adblock_engine::AdblockEngine;
 use crate::upload_engine::{FdCloseFn, FdReadFn, StartUploadRequest};
 use crate::PutAirCore;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::catch_unwind;
+use std::ptr;
 use std::sync::Arc;
 
 pub type PutAirEventCallback = extern "C" fn(event_json: *const c_char);
 
-unsafe fn cstr_to_string(ptr: *const c_char) -> String {
-    if ptr.is_null() {
+unsafe fn cstr_to_string(ptr_in: *const c_char) -> String {
+    if ptr_in.is_null() {
         return String::new();
     }
-    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    CStr::from_ptr(ptr_in).to_string_lossy().into_owned()
 }
 
+/// Converts a Rust `String` into a NUL-terminated C string allocated on the Rust heap.
+/// Zero `unwrap()`/`expect()`: strips interior NUL bytes safely and returns null only on OOM.
 fn string_to_cstr(s: String) -> *mut c_char {
-    CString::new(s)
-        .unwrap_or_else(|_| CString::new("{}").unwrap())
-        .into_raw()
+    match CString::new(s) {
+        Ok(cs) => cs.into_raw(),
+        Err(err) => {
+            let sanitized: Vec<u8> = err
+                .into_vec()
+                .into_iter()
+                .filter(|&b| b != 0)
+                .collect();
+            CString::new(sanitized)
+                .map(CString::into_raw)
+                .unwrap_or(ptr::null_mut())
+        }
+    }
+}
+
+extern "C" fn fallback_fd_read(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64 {
+    if fd < 0 || dst.is_null() || len == 0 {
+        return -1;
+    }
+    #[cfg(target_os = "android")]
+    unsafe {
+        libc::pread64(
+            fd,
+            dst as *mut libc::c_void,
+            len as usize,
+            offset as libc::off64_t,
+        ) as i64
+    }
+    #[cfg(not(target_os = "android"))]
+    unsafe {
+        libc::pread(
+            fd,
+            dst as *mut libc::c_void,
+            len as usize,
+            offset as libc::off_t,
+        ) as i64
+    }
+}
+
+extern "C" fn fallback_fd_close(fd: i32) {
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_init(
+pub extern "C" fn putair_rust_version() -> *mut c_char {
+    catch_unwind(|| {
+        let ver = format!(
+            "putair_rust v{} (tokio+reqwest+rustls+adblock 0.13.6+sqlite WAL, arch={})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::ARCH
+        );
+        string_to_cstr(ver)
+    })
+    .unwrap_or_else(|_| string_to_cstr("putair_rust (panic recovered)".to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_init(
     db_path: *const c_char,
     adblock_dir: *const c_char,
     event_cb: Option<PutAirEventCallback>,
@@ -41,17 +100,6 @@ pub unsafe extern "C" fn rust_putair_init(
             None => Arc::new(|_| {}),
         };
 
-        extern "C" fn fallback_fd_read(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64 {
-            unsafe { libc::pread(fd, dst as *mut libc::c_void, len as usize, offset as libc::off_t) as i64 }
-        }
-        extern "C" fn fallback_fd_close(fd: i32) {
-            if fd >= 0 {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-        }
-
         let read_fn = fd_read_cb.unwrap_or(fallback_fd_read);
         let close_fn = fd_close_cb.unwrap_or(fallback_fd_close);
 
@@ -64,7 +112,7 @@ pub unsafe extern "C" fn rust_putair_init(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_start_upload(
+pub unsafe extern "C" fn putair_start_upload(
     request_json: *const c_char,
     fd: i32,
 ) -> *mut c_char {
@@ -94,7 +142,7 @@ pub unsafe extern "C" fn rust_putair_start_upload(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_control_upload(upload_id: *const c_char, action: i32) -> i32 {
+pub unsafe extern "C" fn putair_control_upload(upload_id: *const c_char, action: i32) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return -1;
@@ -110,7 +158,7 @@ pub unsafe extern "C" fn rust_putair_control_upload(upload_id: *const c_char, ac
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_resume_after_captcha(
+pub unsafe extern "C" fn putair_resume_after_captcha(
     upload_id: *const c_char,
     fresh_cookies: *const c_char,
 ) -> i32 {
@@ -130,7 +178,7 @@ pub unsafe extern "C" fn rust_putair_resume_after_captcha(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_set_tor_mode(
+pub unsafe extern "C" fn putair_set_tor_mode(
     enabled: i32,
     socks_host: *const c_char,
     socks_port: u16,
@@ -154,7 +202,7 @@ pub unsafe extern "C" fn rust_putair_set_tor_mode(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_adblock_check(
+pub unsafe extern "C" fn putair_adblock_check(
     url: *const c_char,
     source_url: *const c_char,
     request_type: *const c_char,
@@ -173,23 +221,28 @@ pub unsafe extern "C" fn rust_putair_adblock_check(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_adblock_cosmetic(url: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn putair_adblock_cosmetic(url: *const c_char) -> *mut c_char {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
-            return string_to_cstr(r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.to_string());
+            return string_to_cstr(
+                r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.to_string(),
+            );
         };
         let u = cstr_to_string(url);
         let res = core.adblock.get_cosmetic_resources(&u);
+        string_to_cstr(serde_json::to_string(&res).unwrap_or_else(|_| {
+            r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.into()
+        }))
+    })
+    .unwrap_or_else(|_| {
         string_to_cstr(
-            serde_json::to_string(&res)
-                .unwrap_or_else(|_| r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.into()),
+            r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.to_string(),
         )
     })
-    .unwrap_or_else(|_| string_to_cstr(r#"{"hide_selectors":[],"injected_script":"","generichide":false}"#.to_string()))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_update_adblock_lists(force: i32) -> i32 {
+pub unsafe extern "C" fn putair_update_adblock_lists(force: i32) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return -1;
@@ -207,7 +260,148 @@ pub unsafe extern "C" fn rust_putair_update_adblock_lists(force: i32) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_get_history_json(section_filter: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn putair_set_site_adblock(host: *const c_char, enabled: i32) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let h = cstr_to_string(host);
+        match core.adblock.set_site_enabled(&h, enabled != 0) {
+            Ok(_) => 0,
+            Err(_) => -2,
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_is_site_adblock_enabled(host: *const c_char) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return 1;
+        };
+        let h = cstr_to_string(host);
+        if core.adblock.is_site_enabled(&h) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_get_all_site_adblock_json() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr("{}".to_string());
+        };
+        let map = core.adblock.all_site_overrides();
+        string_to_cstr(serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()))
+    })
+    .unwrap_or_else(|_| string_to_cstr("{}".to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_favorites_json() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr("[]".to_string());
+        };
+        let list = core.db.get_favorites().unwrap_or_default();
+        string_to_cstr(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+    })
+    .unwrap_or_else(|_| string_to_cstr("[]".to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_upsert_favorite(
+    id: *const c_char,
+    title: *const c_char,
+    url: *const c_char,
+    icon_path: *const c_char,
+    position: i32,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"error":"Core not initialized"}"#.to_string());
+        };
+        let id_s = cstr_to_string(id);
+        let title_s = cstr_to_string(title);
+        let url_s = cstr_to_string(url);
+        let icon_s = cstr_to_string(icon_path);
+        match core
+            .db
+            .upsert_favorite(&id_s, &title_s, &url_s, &icon_s, position)
+        {
+            Ok(rec) => string_to_cstr(serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into())),
+            Err(e) => string_to_cstr(
+                serde_json::json!({ "error": format!("SQLite error: {}", e) }).to_string(),
+            ),
+        }
+    })
+    .unwrap_or_else(|_| string_to_cstr(r#"{"error":"panic"}"#.to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_delete_favorite(id: *const c_char) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let id_s = cstr_to_string(id);
+        match core.db.delete_favorite(&id_s) {
+            Ok(_) => 0,
+            Err(_) => -2,
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fetch_favicon_async(
+    favorite_id: *const c_char,
+    page_url: *const c_char,
+    dest_path: *const c_char,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let fid = cstr_to_string(favorite_id);
+        let url = cstr_to_string(page_url);
+        let dst = cstr_to_string(dest_path);
+        let tor = core.tor_cfg.read().clone();
+        let db = Arc::clone(&core.db);
+        let emit = Arc::clone(&core.emit_event);
+
+        core.runtime.spawn(async move {
+            if let Ok(saved_path) = AdblockEngine::fetch_favicon_to_file(
+                &url,
+                &dst,
+                tor.enabled,
+                &tor.socks_host,
+                tor.socks_port,
+            )
+            .await
+            {
+                let _ = db.update_favorite_icon(&fid, &saved_path);
+                let payload = serde_json::json!({
+                    "type": "favicon_ready",
+                    "favorite_id": fid,
+                    "icon_path": saved_path
+                })
+                .to_string();
+                (emit)(&payload);
+            }
+        });
+        0
+    })
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_get_history_json(section_filter: *const c_char) -> *mut c_char {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr("[]".to_string());
@@ -220,7 +414,7 @@ pub unsafe extern "C" fn rust_putair_get_history_json(section_filter: *const c_c
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_delete_history(upload_id: *const c_char) -> i32 {
+pub unsafe extern "C" fn putair_delete_history(upload_id: *const c_char) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return -1;
@@ -235,14 +429,16 @@ pub unsafe extern "C" fn rust_putair_delete_history(upload_id: *const c_char) ->
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        let _ = CString::from_raw(ptr);
-    }
+pub unsafe extern "C" fn putair_free_string(ptr_in: *mut c_char) {
+    let _ = catch_unwind(|| {
+        if !ptr_in.is_null() {
+            let _ = CString::from_raw(ptr_in);
+        }
+    });
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_putair_shutdown() {
+pub unsafe extern "C" fn putair_shutdown() {
     let _ = catch_unwind(|| {
         if let Some(core) = PutAirCore::get() {
             core.uploader.cancel_all();

@@ -9,7 +9,7 @@ extern "C" {
 
 /**
  * Callback invoked by Rust to emit compact JSON events (telemetry ticks,
- * status transitions, CAPTCHA challenges, and JS response replays) to C++20.
+ * status transitions, CAPTCHA challenges, favicon updates, and JS response replays) to C++20.
  */
 typedef void (*PutAirEventCallback)(const char* event_json);
 
@@ -32,7 +32,7 @@ typedef int64_t (*PutAirFdReadCallback)(
 typedef void (*PutAirFdCloseCallback)(int32_t fd);
 
 /**
- * Action constants for rust_putair_control_upload.
+ * Action constants for putair_control_upload.
  */
 enum PutAirControlAction {
     PUTAIR_ACTION_PAUSE  = 0,
@@ -40,7 +40,13 @@ enum PutAirControlAction {
     PUTAIR_ACTION_CANCEL = 2
 };
 
-int32_t rust_putair_init(
+/**
+ * Returns a heap-allocated Rust version/build signature string (free via putair_free_string).
+ * Callable immediately after dlopen() without requiring putair_init() first.
+ */
+char* putair_rust_version(void);
+
+int32_t putair_init(
     const char* db_path,
     const char* adblock_dir,
     PutAirEventCallback event_cb,
@@ -48,25 +54,44 @@ int32_t rust_putair_init(
     PutAirFdCloseCallback fd_close_cb
 );
 
-char* rust_putair_start_upload(const char* request_json, int32_t fd);
-int32_t rust_putair_control_upload(const char* upload_id, int32_t action);
-int32_t rust_putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);
-int32_t rust_putair_set_tor_mode(int32_t enabled, const char* socks_host, uint16_t socks_port);
+char* putair_start_upload(const char* request_json, int32_t fd);
+int32_t putair_control_upload(const char* upload_id, int32_t action);
+int32_t putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);
+int32_t putair_set_tor_mode(int32_t enabled, const char* socks_host, uint16_t socks_port);
 
-char* rust_putair_adblock_check(
+char* putair_adblock_check(
     const char* url,
     const char* source_url,
     const char* request_type
 );
 
-char* rust_putair_adblock_cosmetic(const char* url);
-int32_t rust_putair_update_adblock_lists(int32_t force);
+char* putair_adblock_cosmetic(const char* url);
+int32_t putair_update_adblock_lists(int32_t force);
 
-char* rust_putair_get_history_json(const char* section_filter);
-int32_t rust_putair_delete_history(const char* upload_id);
+int32_t putair_set_site_adblock(const char* host, int32_t enabled);
+int32_t putair_is_site_adblock_enabled(const char* host);
+char* putair_get_all_site_adblock_json(void);
 
-void rust_putair_free_string(char* ptr);
-void rust_putair_shutdown(void);
+char* putair_favorites_json(void);
+char* putair_upsert_favorite(
+    const char* id,
+    const char* title,
+    const char* url,
+    const char* icon_path,
+    int32_t position
+);
+int32_t putair_delete_favorite(const char* id);
+int32_t putair_fetch_favicon_async(
+    const char* favorite_id,
+    const char* page_url,
+    const char* dest_path
+);
+
+char* putair_get_history_json(const char* section_filter);
+int32_t putair_delete_history(const char* upload_id);
+
+void putair_free_string(char* ptr);
+void putair_shutdown(void);
 
 #ifdef __cplusplus
 }

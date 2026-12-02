@@ -495,10 +495,40 @@ class WebViewHolder(private val appContext: Context) {
                     }
 
                     val sliceStart = payload.optLong("sliceStart", 0L).coerceAtLeast(0L)
-                    val sliceLength = payload.optLong("sliceLength", 0L).let {
-                        if (it > 0L) it else fullFileSize
+                    val remainingBytes = (fullFileSize - sliceStart).coerceAtLeast(0L)
+                    val requestedSlice = payload.optLong("sliceLength", 0L)
+                    val sliceLength = when {
+                        requestedSlice > 0L && remainingBytes > 0L -> requestedSlice.coerceAtMost(remainingBytes)
+                        requestedSlice > 0L -> requestedSlice
+                        remainingBytes > 0L -> remainingBytes
+                        else -> fullFileSize
                     }
                     val cookies = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
+
+                    val headersObj = JSONObject()
+                    val rawHeaders = payload.optJSONObject("headers")
+                    var hasOrigin = false
+                    var hasReferer = false
+                    if (rawHeaders != null) {
+                        val keys = rawHeaders.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            val value = rawHeaders.optString(key)
+                            if (key.equals("origin", ignoreCase = true)) hasOrigin = true
+                            if (key.equals("referer", ignoreCase = true)) hasReferer = true
+                            headersObj.put(key, value)
+                        }
+                    }
+                    val origin = payload.optString("origin")
+                    if (!hasOrigin && origin.isNotBlank() && origin != "null") {
+                        headersObj.put("Origin", origin)
+                    }
+                    val referer = payload.optString("referer")
+                    if (!hasReferer && referer.isNotBlank() &&
+                        (referer.startsWith("http://") || referer.startsWith("https://"))
+                    ) {
+                        headersObj.put("Referer", referer)
+                    }
 
                     val nativeReq = JSONObject()
                         .put("request_id", payload.optString("requestId"))
@@ -509,15 +539,12 @@ class WebViewHolder(private val appContext: Context) {
                         .put("file_field_name", fileFieldName)
                         .put("file_name", payload.optString("fileName", "upload.bin"))
                         .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
-                        .put("file_size_bytes", fullFileSize)
+                        .put("file_size_bytes", sliceLength)
                         .put("parent_total_bytes", payload.optLong("parentTotalBytes", fullFileSize))
                         .put("slice_start", sliceStart)
-                        .put("slice_length", sliceLength)
-                        .put("headers", payload.optJSONObject("headers") ?: JSONObject())
+                        .put("headers", headersObj)
                         .put("text_parts", textParts)
                         .put("cookies", cookies)
-                        .put("origin", payload.optString("origin"))
-                        .put("referer", payload.optString("referer"))
                         .toString()
 
                     val uploadId = NativeBridge.startUpload(nativeReq, pfd)

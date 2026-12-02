@@ -6,8 +6,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Locate prebuilt Rust core shared library compiled via cargo-ndk
-set(RUST_LIB_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libputair_rust.so")
-set(RUST_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rust_core/include")
+set(RUST_LIB_PATH "${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libputair_rust.so")
+set(RUST_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../../../../rust_core/include")
+
+if(NOT EXISTS "${RUST_LIB_PATH}")
+    message(FATAL_ERROR
+        "Missing prebuilt Rust library: ${RUST_LIB_PATH}. "
+        "Compile Rust first with: cargo ndk -t arm64-v8a -t armeabi-v7a -o app/src/main/jniLibs build --manifest-path rust_core/Cargo.toml --release"
+    )
+endif()
 
 add_library(putair_rust SHARED IMPORTED)
 set_target_properties(putair_rust PROPERTIES
@@ -21,7 +28,7 @@ add_library(putair_cpp SHARED
 )
 
 target_include_directories(putair_cpp PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_SOURCE_DIR}"
     "${RUST_INCLUDE_DIR}"
 )
 
@@ -31,6 +38,12 @@ target_compile_options(putair_cpp PRIVATE
     -Wall
     -Wextra
     -Wno-unused-parameter
+)
+
+# Enforce 16 KB ELF LOAD segment alignment required on Android 16/17 devices
+target_link_options(putair_cpp PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,-z,common-page-size=16384"
 )
 
 find_library(log-lib log)

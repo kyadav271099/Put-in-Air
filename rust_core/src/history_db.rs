@@ -1,8 +1,10 @@
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadHistoryRecord {
@@ -28,6 +30,45 @@ pub struct UploadHistoryRecord {
     pub autofix_log: Vec<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FavoriteRecord {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub icon_path: String,
+    pub position: i32,
+    pub updated_at_ms: i64,
+}
+
+/// Normalizes a hostname or full URL consistently across Rust and Kotlin:
+/// lowercase, strip scheme/path/port, and strip leading `www.`.
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority = without_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("");
+    let after_userinfo = authority.rsplit('@').next().unwrap_or(authority);
+    let host_only = if after_userinfo.starts_with('[') {
+        after_userinfo
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        after_userinfo.split(':').next().unwrap_or("")
+    };
+    let lower = host_only.to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
 }
 
 pub struct HistoryDb {
@@ -76,6 +117,24 @@ impl HistoryDb {
                 ON upload_history(status, updated_at_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_upload_agg_key
                 ON upload_history(aggregation_key);
+
+            CREATE TABLE IF NOT EXISTS site_adblock_settings (
+                host TEXT PRIMARY KEY NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS favorites (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                icon_path TEXT NOT NULL DEFAULT '',
+                position INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_favorites_position
+                ON favorites(position ASC, updated_at_ms DESC);
             ",
         )?;
 
@@ -91,6 +150,186 @@ impl HistoryDb {
             .unwrap_or(0)
     }
 
+    // -------------------------------------------------------------------------
+    // Persistent Per-Site AdBlock Settings
+    // -------------------------------------------------------------------------
+    pub fn set_site_adblock(&self, raw_host: &str, enabled: bool) -> rusqlite::Result<()> {
+        let host = normalize_host(raw_host);
+        if host.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT INTO site_adblock_settings (host, enabled, updated_at_ms)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(host) DO UPDATE SET
+                enabled = excluded.enabled,
+                updated_at_ms = excluded.updated_at_ms
+            ",
+            params![host, if enabled { 1i64 } else { 0i64 }, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_site_adblock_enabled(&self, raw_host: &str) -> rusqlite::Result<bool> {
+        let host = normalize_host(raw_host);
+        if host.is_empty() {
+            return Ok(true);
+        }
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT enabled FROM site_adblock_settings WHERE host = ?1")?;
+        let mut rows = stmt.query(params![host])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get::<_, i64>(0)? != 0)
+        } else {
+            Ok(true)
+        }
+    }
+
+    pub fn get_all_site_adblock(&self) -> rusqlite::Result<HashMap<String, bool>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT host, enabled FROM site_adblock_settings")?;
+        let rows = stmt.query_map([], |row| {
+            let host: String = row.get(0)?;
+            let enabled: i64 = row.get(1)?;
+            Ok((host, enabled != 0))
+        })?;
+        let mut map = HashMap::new();
+        for item in rows {
+            if let Ok((k, v)) = item {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Browser Home Screen Favorites
+    // -------------------------------------------------------------------------
+    pub fn get_favorites(&self) -> rusqlite::Result<Vec<FavoriteRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "
+            SELECT id, title, url, icon_path, position, updated_at_ms
+            FROM favorites
+            ORDER BY position ASC, updated_at_ms DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FavoriteRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                icon_path: row.get(3)?,
+                position: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(rec) = r {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_favorite(
+        &self,
+        id: &str,
+        title: &str,
+        url: &str,
+        icon_path: &str,
+        position: i32,
+    ) -> rusqlite::Result<FavoriteRecord> {
+        let conn = self.conn.lock();
+        let final_id = if id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            id.trim().to_string()
+        };
+
+        let existing_icon: String = conn
+            .query_row(
+                "SELECT icon_path FROM favorites WHERE id = ?1",
+                params![&final_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+
+        let resolved_pos = if position >= 0 {
+            position
+        } else {
+            let max_pos: i32 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(position), -1) FROM favorites",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(-1);
+            max_pos + 1
+        };
+
+        let final_icon = if icon_path.trim().is_empty() {
+            existing_icon
+        } else {
+            icon_path.trim().to_string()
+        };
+        let now = Self::now_ms();
+        let clean_title = if title.trim().is_empty() {
+            let host = normalize_host(url);
+            if host.is_empty() {
+                "Site".to_string()
+            } else {
+                host
+            }
+        } else {
+            title.trim().to_string()
+        };
+        let clean_url = url.trim().to_string();
+
+        conn.execute(
+            "
+            INSERT INTO favorites (id, title, url, icon_path, position, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                url = excluded.url,
+                icon_path = excluded.icon_path,
+                position = excluded.position,
+                updated_at_ms = excluded.updated_at_ms
+            ",
+            params![&final_id, &clean_title, &clean_url, &final_icon, resolved_pos, now],
+        )?;
+
+        Ok(FavoriteRecord {
+            id: final_id,
+            title: clean_title,
+            url: clean_url,
+            icon_path: final_icon,
+            position: resolved_pos,
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn update_favorite_icon(&self, id: &str, icon_path: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE favorites SET icon_path = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, icon_path, Self::now_ms()],
+        )
+    }
+
+    pub fn delete_favorite(&self, id: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM favorites WHERE id = ?1", params![id])
+    }
+
+    // -------------------------------------------------------------------------
+    // Upload History Persistence
+    // -------------------------------------------------------------------------
     pub fn upsert(&self, rec: &UploadHistoryRecord) -> rusqlite::Result<()> {
         let log_json = serde_json::to_string(&rec.autofix_log).unwrap_or_else(|_| "[]".into());
         let conn = self.conn.lock();
