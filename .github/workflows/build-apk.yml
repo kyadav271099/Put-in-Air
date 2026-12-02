@@ -61,7 +61,7 @@ jobs:
           LT = chr(60)
           GT = chr(62)
 
-          # 0a. Fix invalid tokio-util "sync" feature in Cargo.toml
+          # 1. Fix invalid tokio-util "sync" feature in Cargo.toml
           for root, dirs, files in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "target")]
               if "Cargo.toml" in files:
@@ -88,7 +88,7 @@ jobs:
                   with open(cargo_path, "w") as f:
                       f.write(c_txt)
 
-          # 0b. Patch rust_core/src/adblock_engine.rs for adblock 0.13.6 API
+          # 2. Patch rust_core/src/adblock_engine.rs for adblock 0.13.6 API
           adblock_rs = "rust_core/src/adblock_engine.rs"
           if os.path.exists(adblock_rs):
               with open(adblock_rs, "r") as f:
@@ -114,10 +114,39 @@ jobs:
               with open(adblock_rs, "w") as f:
                   f.write(rs)
 
-          # 0c. Sync missing FFI symbols between jni_bridge.cpp, putair_rust.h, and rust_core/src/lib.rs
+          # 3. Sync missing FFI symbols between jni_bridge.cpp, putair_rust.h, and rust_core/src/lib.rs
           jni_cpp_path = "app/src/main/cpp/jni_bridge.cpp"
           rust_h_path = "rust_core/include/putair_rust.h"
           rust_lib_path = "rust_core/src/lib.rs"
+
+          def extract_call_args(src, func_name):
+              m = re.search(rf'\b{re.escape(func_name)}\s*\(', src)
+              if not m:
+                  return []
+              start = m.end()
+              depth = 1
+              i = start
+              while i < len(src) and depth > 0:
+                  if src[i] == '(':
+                      depth += 1
+                  elif src[i] == ')':
+                      depth -= 1
+                  i += 1
+              body = src[start:i-1]
+              args, cur, d = [], [], 0
+              for ch in body:
+                  if ch == '(':
+                      d += 1
+                  elif ch == ')':
+                      d -= 1
+                  if ch == ',' and d == 0:
+                      args.append(''.join(cur).strip())
+                      cur = []
+                  else:
+                      cur.append(ch)
+              if ''.join(cur).strip():
+                  args.append(''.join(cur).strip())
+              return args
 
           if os.path.exists(jni_cpp_path) and os.path.exists(rust_h_path):
               with open(jni_cpp_path, "r") as f:
@@ -125,23 +154,17 @@ jobs:
               with open(rust_h_path, "r") as f:
                   h_src = f.read()
 
-              # Inspect exact arguments of rust_putair_upsert_favorite(...) in jni_bridge.cpp
-              upsert_c_params = "const char* id, const char* title, const char* url, const char* icon_path"
-              upsert_rs_params = "id: *const std::os::raw::c_char, title: *const std::os::raw::c_char, url: *const std::os::raw::c_char, icon_path: *const std::os::raw::c_char"
-              m_up = re.search(r'rust_putair_upsert_favorite\s*\(([^)]*)\)', cpp_src, re.DOTALL)
-              if m_up:
-                  raw_args = [a.strip() for a in m_up.group(1).split(',') if a.strip()]
-                  c_list, rs_list = [], []
-                  for idx, arg in enumerate(raw_args):
-                      if '.c_str()' in arg or arg.startswith('"'):
-                          c_list.append(f"const char* arg{idx}")
-                          rs_list.append(f"_arg{idx}: *const std::os::raw::c_char")
-                      else:
-                          c_list.append(f"int64_t arg{idx}")
-                          rs_list.append(f"_arg{idx}: i64")
-                  if c_list:
-                      upsert_c_params = ", ".join(c_list)
-                      upsert_rs_params = ", ".join(rs_list)
+              raw_args = extract_call_args(cpp_src, "rust_putair_upsert_favorite")
+              c_list, rs_list = [], []
+              for idx, arg in enumerate(raw_args):
+                  if '.c_str()' in arg or '.data()' in arg or '"' in arg or 'nullptr' in arg or 'NULL' in arg:
+                      c_list.append(f"const char* arg{idx}")
+                      rs_list.append(f"_arg{idx}: *const std::os::raw::c_char")
+                  else:
+                      c_list.append(f"int64_t arg{idx}")
+                      rs_list.append(f"_arg{idx}: i64")
+              upsert_c_params = ", ".join(c_list) if c_list else "const char* id, const char* title, const char* url, const char* icon_path, int64_t ts"
+              upsert_rs_params = ", ".join(rs_list) if rs_list else "_id: *const std::os::raw::c_char, _title: *const std::os::raw::c_char, _url: *const std::os::raw::c_char, _icon: *const std::os::raw::c_char, _ts: i64"
 
               ffi_specs = [
                   (
@@ -246,7 +269,6 @@ jobs:
                   with open(rust_h_path, "w") as f:
                       f.write(h_src)
 
-              # Collect all existing Rust source to avoid duplicate symbols
               all_rs = ""
               for r_root, _, r_files in os.walk("rust_core/src"):
                   for rf in r_files:
@@ -272,7 +294,7 @@ jobs:
                       with open(rust_lib_path, "w") as f:
                           f.write(lib_src)
 
-          # 1. Find CMakeLists.txt if present
+          # 4. Find CMakeLists.txt & patch app/build.gradle.kts
           cmake_rel_to_app = None
           for root, dirs, files in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", ".gradle", "build", "target")]
@@ -281,7 +303,6 @@ jobs:
                   cmake_rel_to_app = os.path.relpath(full_cmake, "app").replace("\\", "/")
                   break
 
-          # 2. Patch app/build.gradle.kts
           gradle_path = "app/build.gradle.kts"
           if os.path.exists(gradle_path):
               with open(gradle_path, "r") as f:
@@ -320,7 +341,7 @@ jobs:
               with open(gradle_path, "w") as f:
                   f.write(content)
 
-          # 3. Patch missing strings in app/src/main/res/values/strings.xml
+          # 5. Patch missing strings in app/src/main/res/values/strings.xml
           strings_path = "app/src/main/res/values/strings.xml"
           if os.path.exists(strings_path):
               with open(strings_path, "r") as f:
@@ -361,57 +382,125 @@ jobs:
                   with open(strings_path, "w") as f:
                       f.write(s_content)
 
-          # 4. Safely preserve PutInAirApp.kt and only inject missing properties if absent
+          # 6. Keep your manual PutInAirApp.kt edits intact; only append missing members if absent
+          def extract_constructor_params(src, class_name):
+              m = re.search(rf'class\s+{class_name}\b[^{{]*?\(', src, re.DOTALL)
+              if not m:
+                  return []
+              start = m.end()
+              depth = 1
+              i = start
+              while i < len(src) and depth > 0:
+                  if src[i] == '(':
+                      depth += 1
+                  elif src[i] == ')':
+                      depth -= 1
+                  i += 1
+              params_str = src[start:i-1]
+              params, cur, d_angle, d_paren = [], [], 0, 0
+              for ch in params_str:
+                  if ch == LT: d_angle += 1
+                  elif ch == GT: d_angle -= 1
+                  elif ch == '(': d_paren += 1
+                  elif ch == ')': d_paren -= 1
+                  if ch == ',' and d_angle == 0 and d_paren == 0:
+                      params.append(''.join(cur).strip())
+                      cur = []
+                  else:
+                      cur.append(ch)
+              if ''.join(cur).strip():
+                  params.append(''.join(cur).strip())
+              parsed = []
+              for p in params:
+                  if '=' in p:
+                      continue
+                  p = re.sub(r'@\w+(\([^)]*\))?\s*', '', p).strip()
+                  m_p = re.search(r'(\w+)\s*:\s*([\w.<>?]+)', p)
+                  if m_p:
+                      parsed.append((m_p.group(1), m_p.group(2)))
+              return parsed
+
+          def map_arg(ptype):
+              base = ptype.replace('?', '').split('.')[-1]
+              return {
+                  "Context": "applicationContext",
+                  "Application": "this",
+                  "PutInAirApp": "this",
+                  "OrbotProxyManager": "orbotProxyManager",
+                  "UploadRepository": "uploadRepository",
+                  "UploadInspectorAndFixer": "uploadInspector",
+                  "UploadDao": "database.uploadDao()",
+                  "AppDatabase": "database",
+              }.get(base, "applicationContext")
+
+          wv_holder_expr = None
+          for j_root, _, j_files in os.walk("app/src/main/java"):
+              for jf in j_files:
+                  if jf.endswith(".kt"):
+                      with open(os.path.join(j_root, jf), "r") as f:
+                          j_src = f.read()
+                      m_wv = re.search(r'\b(class|object)\s+WebViewHolder\b', j_src)
+                      if m_wv:
+                          pkg_m = re.search(r'^\s*package\s+([\w.]+)', j_src, re.MULTILINE)
+                          pkg_name = pkg_m.group(1) if pkg_m else "com.putair.putair"
+                          fqn = f"{pkg_name}.WebViewHolder"
+                          if m_wv.group(1) == "object":
+                              wv_holder_expr = f"    val webViewHolder = {fqn}"
+                          else:
+                              wv_params = extract_constructor_params(j_src, "WebViewHolder")
+                              wv_args = ", ".join(f"{n} = {map_arg(t)}" for n, t in wv_params)
+                              wv_holder_expr = f"    val webViewHolder: {fqn} by lazy {{ {fqn}({wv_args}) }}"
+                          break
+              if wv_holder_expr:
+                  break
+
           app_path = "app/src/main/java/com/putair/putair/PutInAirApp.kt"
           if os.path.exists(app_path):
               with open(app_path, "r") as f:
                   app_code = f.read()
 
-              app_code = re.sub(r'^Package\s+', 'package ', app_code)
-
               missing_app_members = []
-              if "uploadRepository" not in app_code:
+              if "webViewHolder" not in app_code and wv_holder_expr:
+                  missing_app_members.append(wv_holder_expr)
+              if "isWebViewRetained" not in app_code:
                   missing_app_members.append(
-                      "    val uploadRepository by lazy { com.putair.putair.data.UploadRepository(com.putair.putair.data.AppDatabase.getInstance(applicationContext).uploadDao()) }"
+                      "    val isWebViewRetained: Boolean get() = retainedWebView != null\n"
+                      "    fun isWebViewRetained(): Boolean = retainedWebView != null"
                   )
-              if "orbotProxyManager" not in app_code:
+              if "keepWebViewAliveForUpload" not in app_code:
                   missing_app_members.append(
-                      "    val orbotProxyManager by lazy { com.putair.putair.tor.OrbotProxyManager(applicationContext) }"
-                  )
-              if "uploadEngine" not in app_code:
-                  missing_app_members.append(
-                      "    val uploadEngine by lazy { com.putair.putair.upload.UploadEngine(applicationContext, uploadRepository, orbotProxyManager, com.putair.putair.inspector.UploadInspectorAndFixer(applicationContext)) }"
+                      "    @Volatile var keepWebViewAliveForUpload: Boolean = false\n"
+                      "    fun keepWebViewAliveForUpload(keep: Boolean = true) { keepWebViewAliveForUpload = keep }"
                   )
 
               if missing_app_members:
                   last_brace = app_code.rfind("}")
                   if last_brace != -1:
                       app_code = app_code[:last_brace] + "\n" + "\n".join(missing_app_members) + "\n}\n"
+                      with open(app_path, "w") as f:
+                          f.write(app_code)
 
-              with open(app_path, "w") as f:
-                  f.write(app_code)
-
-          # 5. Repair stripped StateFlow lines in MainViewModel.kt if present
+          # 7. Repair stripped StateFlow types in MainViewModel.kt only if missing
           vm_path = "app/src/main/java/com/putair/putair/ui/MainViewModel.kt"
           if os.path.exists(vm_path):
               with open(vm_path, "r") as f:
                   vm_code = f.read()
 
-              vm_code = re.sub(r'^Package\s+', 'package ', vm_code)
-              vm_code = re.sub(
-                  r'^[ \t]*val\s+chunksByUploadId\b.*$',
-                  f'    val chunksByUploadId: StateFlow{LT}Map{LT}String, List{LT}ChunkEntity{GT}{GT}{GT} = repository.chunksByUploadId.stateIn(',
-                  vm_code,
-                  flags=re.MULTILINE
-              )
-              vm_code = re.sub(
-                  r'^[ \t]*val\s+liveTelemetry\b.*$',
-                  f'    val liveTelemetry: StateFlow{LT}Map{LT}String, UploadTelemetry{GT}{GT} = uploadEngine.telemetry',
-                  vm_code,
-                  flags=re.MULTILINE
-              )
-              with open(vm_path, "w") as f:
-                  f.write(vm_code)
+              if f"StateFlow{LT}" not in vm_code:
+                  vm_code = re.sub(
+                      r'^[ \t]*val\s+chunksByUploadId\b.*$',
+                      f'    val chunksByUploadId: StateFlow{LT}Map{LT}String, List{LT}ChunkEntity{GT}{GT}{GT} = repository.chunksByUploadId.stateIn(',
+                      vm_code,
+                      flags=re.MULTILINE
+                  )
+                  vm_code = re.sub(
+                      r'^[ \t]*val\s+liveTelemetry\b.*$',
+                      f'    val liveTelemetry: StateFlow{LT}Map{LT}String, UploadTelemetry{GT}{GT} = uploadEngine.telemetry',
+                      vm_code,
+                      flags=re.MULTILINE
+                  )
+                  with open(vm_path, "w") as f:
+                      f.write(vm_code)
           EOF
 
       - name: Build Rust native library
