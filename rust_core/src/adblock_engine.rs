@@ -105,17 +105,17 @@ impl AdblockEngine {
         for name in &list_files {
             let path = dir.join(name);
             if let Ok(contents) = fs::read_to_string(&path) {
-                let lines: Vec<String> = contents
+                let rule_count = contents
                     .lines()
-                    .map(|l| l.trim().to_string())
+                    .map(str::trim)
                     .filter(|l| !l.is_empty() && !l.starts_with('!'))
-                    .collect();
-                total_lines += lines.len();
-                filter_set.add_filters(&lines, ParseOptions::default());
+                    .count();
+                total_lines += rule_count;
+                filter_set.add_filter_list(&contents, ParseOptions::default());
             }
         }
 
-        let mut engine = Engine::from_filter_set(filter_set, true);
+        let mut engine = Engine::new_with_filter_set(filter_set);
 
         let resources_path = dir.join("resources.json");
         if let Ok(res_json) = fs::read_to_string(&resources_path) {
@@ -234,7 +234,7 @@ impl AdblockEngine {
             };
         }
 
-        let req = match Request::new(url, source_url, request_type) {
+        let req = match Request::new(url, source_url, request_type, "GET") {
             Ok(r) => r,
             Err(_) => {
                 return AdblockCheckResult {
@@ -250,9 +250,9 @@ impl AdblockEngine {
         let guard = self.engine.read();
         let res = guard.check_network_request(&req);
         AdblockCheckResult {
-            matched: res.matched,
+            matched: res.filter.is_some() && (res.exception.is_none() || res.important),
             important: res.important,
-            exception: res.exception,
+            exception: res.exception.map(|e| format!("{:?}", e)),
             redirect: res.redirect,
             allowlisted_reason: None,
         }
@@ -315,7 +315,11 @@ impl AdblockEngine {
             if resp.status().is_success() {
                 if let Ok(html) = resp.text().await {
                     let head_slice = if html.len() > 65_536 {
-                        &html[..65_536]
+                        let mut cut = 65_536;
+                        while cut > 0 && !html.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        &html[..cut]
                     } else {
                         &html
                     };
