@@ -38,23 +38,16 @@ extern "C" fn fallback_fd_read(fd: i32, offset: u64, dst: *mut u8, len: u64) -> 
     if fd < 0 || dst.is_null() || len == 0 {
         return -1;
     }
+    let clamped_len = len.min(usize::MAX as u64) as usize;
     #[cfg(target_os = "android")]
     unsafe {
-        libc::pread64(
-            fd,
-            dst as *mut libc::c_void,
-            len as usize,
-            offset as libc::off64_t,
-        ) as i64
+        let clamped_off = offset.min(i64::MAX as u64) as libc::off64_t;
+        libc::pread64(fd, dst as *mut libc::c_void, clamped_len, clamped_off) as i64
     }
     #[cfg(not(target_os = "android"))]
     unsafe {
-        libc::pread(
-            fd,
-            dst as *mut libc::c_void,
-            len as usize,
-            offset as libc::off_t,
-        ) as i64
+        let clamped_off = offset.min(libc::off_t::MAX as u64) as libc::off_t;
+        libc::pread(fd, dst as *mut libc::c_void, clamped_len, clamped_off) as i64
     }
 }
 

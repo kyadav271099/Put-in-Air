@@ -17,6 +17,7 @@ pub struct PutAirCore {
     pub db: Arc<HistoryDb>,
     pub adblock: Arc<AdblockEngine>,
     pub tor_cfg: Arc<RwLock<TorConfig>>,
+    pub emit_event: EventEmitFn,
     pub uploader: Arc<UploadEngine>,
 }
 
@@ -53,7 +54,7 @@ impl PutAirCore {
         let db = Arc::new(
             HistoryDb::open(db_path).map_err(|e| format!("SQLite WAL init failed: {}", e))?,
         );
-        let adblock = Arc::new(AdblockEngine::load_from_dir(adblock_dir));
+        let adblock = Arc::new(AdblockEngine::load_from_dir(adblock_dir, Arc::clone(&db)));
         let tor_cfg = Arc::new(RwLock::new(TorConfig {
             enabled: false,
             socks_host: "127.0.0.1".to_string(),
@@ -64,7 +65,7 @@ impl PutAirCore {
             Arc::clone(&db),
             Arc::clone(&adblock),
             Arc::clone(&tor_cfg),
-            emit_event,
+            Arc::clone(&emit_event),
             fd_read,
             fd_close,
         ));
@@ -74,6 +75,7 @@ impl PutAirCore {
             db,
             adblock,
             tor_cfg,
+            emit_event,
             uploader,
         });
 
