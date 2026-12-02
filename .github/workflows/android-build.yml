@@ -15,26 +15,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          java-version: "17"
+          java-version: "21"
           distribution: "temurin"
-
-      - name: Set up Android SDK, NDK 27, and CMake
-        uses: android-actions/setup-android@v3
 
       - name: Install Android SDK platforms, NDK 27, and CMake 3.22.1
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install \
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "build-tools;36.0.0" \
             "platforms;android-36" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
           # Also install Android 17 (API 37) platform when published in SDK channel
-          sdkmanager --install "platforms;android-37" || true
+          "$SDKMANAGER" --install "platforms;android-37" || true
           NDK_PATH="$ANDROID_HOME/ndk/27.2.12479018"
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
