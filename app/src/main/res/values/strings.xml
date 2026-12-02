@@ -32,6 +32,9 @@
     <string name="browser_desktop_mode_cd">Toggle desktop site mode</string>
     <string name="browser_intercept_active">Native Upload Relay Active</string>
     <string name="browser_direct_upload_action">Direct Upload</string>
+    <string name="browser_bg_upload_singular">1 upload running in background</string>
+    <string name="browser_bg_upload_plural">%1$d uploads running in background</string>
+    <string name="browser_bg_upload_cd">View active background uploads</string>
     <string name="shields_title">Brave Shields (Rust Adblock)</string>
     <string name="shields_update_lists">Update Filter Lists</string>
 

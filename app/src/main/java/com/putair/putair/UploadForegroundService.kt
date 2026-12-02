@@ -13,26 +13,40 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Minimal Android OS ForegroundService (`dataSync`) keeping native Rust uploads alive
- * with bounded PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY locks while active,
- * live progress notifications (Pause/Cancel), and high-priority CAPTCHA action alerts.
+ * Minimal Android 17 `dataSync` ForegroundService keeping native Rust uploads AND
+ * parked background upload `WebView` JS/WebWorker chunking loops alive across navigation,
+ * tab switches, app minimization, and screen-off background execution.
+ *
+ * - Holds `PowerManager.PARTIAL_WAKE_LOCK` + `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`)
+ *   while ANY Rust upload OR parked WebView session is running
+ * - Calls `WebViewHolder.ensureActiveForBackgroundUpload()` periodically while active
+ * - Displays the single unified file name, total progress %, and live speed
+ * - Automatically releases WakeLock/WifiLock and stops foreground once all sessions finish
  */
 class UploadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var webKeepAliveJob: Job? = null
+    private var isInForeground = false
 
     override fun onCreate() {
         super.onCreate()
@@ -53,7 +67,8 @@ class UploadForegroundService : Service() {
                 intent.getStringExtra(EXTRA_UPLOAD_ID)?.let { NativeBridge.cancelUpload(it) }
             }
             else -> {
-                promoteToForeground(buildProgressNotification(NativeBridge.uploads.value))
+                val active = NativeBridge.uploads.value.filter { it.status == "ACTIVE" }
+                promoteToForeground(buildProgressNotification(active))
             }
         }
         return START_STICKY
@@ -61,24 +76,54 @@ class UploadForegroundService : Service() {
 
     private fun observeNativeTelemetry() {
         serviceScope.launch {
-            NativeBridge.uploads.collectLatest { list ->
-                val app = application as? PutInAirApp
+            val app = application as? PutInAirApp
+            val parkedFlow = app?.webViewHolder?.parkedWebViews ?: flowOf(emptyList())
+
+            combine(
+                NativeBridge.uploads,
+                NativeBridge.webUploadActiveCount,
+                parkedFlow
+            ) { list, webActiveCount, parked ->
+                Triple(list, webActiveCount, parked.size)
+            }.collectLatest { (list, webActiveCount, parkedCount) ->
                 val active = list.filter { it.status == "ACTIVE" }
-                if (active.isNotEmpty()) {
+                val hasActiveWork = active.isNotEmpty() || webActiveCount > 0 || parkedCount > 0
+
+                if (hasActiveWork) {
                     acquireTransferLocks()
-                    app?.keepWebViewAliveForUpload(true)
+                    startWebViewKeepAliveLoop(app)
                     promoteToForeground(buildProgressNotification(active))
                 } else {
+                    stopWebViewKeepAliveLoop()
                     releaseTransferLocks()
                     app?.keepWebViewAliveForUpload(false)
                     val pausedCaptcha = list.any { it.status == "CAPTCHA_REQUIRED" }
                     if (!pausedCaptcha) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        if (isInForeground) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isInForeground = false
+                        }
                         stopSelf()
                     }
                 }
             }
         }
+    }
+
+    private fun startWebViewKeepAliveLoop(app: PutInAirApp?) {
+        app?.keepWebViewAliveForUpload(true)
+        if (webKeepAliveJob?.isActive == true) return
+        webKeepAliveJob = serviceScope.launch {
+            while (isActive) {
+                app?.keepWebViewAliveForUpload(true)
+                delay(WEBVIEW_KEEPALIVE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopWebViewKeepAliveLoop() {
+        webKeepAliveJob?.cancel()
+        webKeepAliveJob = null
     }
 
     private fun observeCaptchaChallenges() {
@@ -92,14 +137,21 @@ class UploadForegroundService : Service() {
     }
 
     private fun promoteToForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_PROGRESS,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+        if (!isInForeground) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID_PROGRESS,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID_PROGRESS, notification)
+            }
+            isInForeground = true
         } else {
-            startForeground(NOTIF_ID_PROGRESS, notification)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_PROGRESS, notification)
         }
     }
 
@@ -112,18 +164,27 @@ class UploadForegroundService : Service() {
         )
 
         val primary = activeList.firstOrNull()
-        val title = if (primary != null) {
-            if (activeList.size == 1) "Uploading ${primary.fileName}"
-            else "Uploading ${activeList.size} files (${primary.fileName})"
-        } else {
-            "put in air background relay active"
+        val totalBytes = activeList.sumOf { it.totalBytes }
+        val uploadedBytes = activeList.sumOf { it.uploadedBytes }.coerceAtMost(totalBytes.coerceAtLeast(0L))
+        val totalSpeed = activeList.sumOf { it.speedBps }
+
+        val title = when {
+            primary == null -> "put in air — preparing encrypted upload…"
+            activeList.size == 1 -> primary.fileName
+            else -> "${primary.fileName} (+${activeList.size - 1} more)"
         }
 
-        val percent = ((primary?.progressFraction ?: 0f) * 100f).toInt().coerceIn(0, 100)
-        val speedText = formatSpeed(primary?.speedBps ?: 0L)
+        val percent = if (totalBytes > 0L) {
+            ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            ((primary?.progressFraction ?: 0f) * 100f).toInt().coerceIn(0, 100)
+        }
+
+        val speedText = formatSpeed(totalSpeed)
         val etaText = primary?.etaSeconds?.takeIf { it > 0L }?.let { " • ETA ${formatEta(it)}" } ?: ""
         val routeText = primary?.routeBadge ?: "Direct"
-        val subtitle = "$percent% • $speedText$etaText • $routeText"
+        val sizeText = if (totalBytes > 0L) "${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)} • " else ""
+        val subtitle = "$percent% • $sizeText$speedText$etaText • $routeText"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_UPLOADS)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -131,8 +192,9 @@ class UploadForegroundService : Service() {
             .setContentText(subtitle)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(contentPi)
-            .setProgress(100, percent, primary == null || primary.totalBytes == 0L)
+            .setProgress(100, percent, primary == null || totalBytes == 0L)
 
         if (primary != null) {
             val pausePi = PendingIntent.getService(
@@ -168,7 +230,7 @@ class UploadForegroundService : Service() {
                     .apply { setReferenceCounted(false) }
             }
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(60 * 60 * 1000L) // Bounded 60m safety timeout
+                wakeLock?.acquire(4 * 60 * 60 * 1000L) // Bounded 4h safety timeout
             }
         }
         runCatching {
@@ -195,7 +257,9 @@ class UploadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        stopWebViewKeepAliveLoop()
         releaseTransferLocks()
+        (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -203,6 +267,8 @@ class UploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 4_000L
+
         const val CHANNEL_UPLOADS = "put_in_air_uploads"
         const val CHANNEL_CAPTCHA = "put_in_air_captcha"
         const val NOTIF_ID_PROGRESS = 1001
@@ -218,10 +284,13 @@ class UploadForegroundService : Service() {
         const val EXTRA_CAPTCHA_UPLOAD_ID = "extra_captcha_upload_id"
 
         fun ensureRunning(context: Context) {
+            ensureNotificationChannels(context)
             val intent = Intent(context, UploadForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun ensureNotificationChannels(context: Context) {

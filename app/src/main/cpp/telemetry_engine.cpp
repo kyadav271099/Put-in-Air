@@ -78,10 +78,18 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     if (rawJson == nullptr) return;
     const std::string_view view(rawJson);
 
-    // Fast path: non-progress lifecycle / CAPTCHA / favicon / complete events dispatch immediately
+    // Fast path: non-progress lifecycle / CAPTCHA / favicon / WEBVIEW_SESSION_DONE / complete events dispatch immediately
     const bool isProgress = (view.find("\"type\":\"progress\"") != std::string_view::npos);
     if (!isProgress) {
-        if (view.find("\"type\":\"complete\"") != std::string_view::npos ||
+        const bool isFinalComplete =
+            (view.find("\"type\":\"complete\"") != std::string_view::npos) &&
+            (view.find("\"session_completed\":false") == std::string_view::npos);
+        const bool isTerminalStatus =
+            (view.find("\"type\":\"status\"") != std::string_view::npos) &&
+            (view.find("\"status\":\"COMPLETED\"") != std::string_view::npos ||
+             view.find("\"status\":\"CANCELLED\"") != std::string_view::npos ||
+             view.find("\"status\":\"FAILED\"") != std::string_view::npos);
+        if (isFinalComplete || isTerminalStatus ||
             view.find("\"type\":\"error\"") != std::string_view::npos) {
             const std::string uid = extractJsonString(view, "upload_id");
             if (!uid.empty()) {
@@ -102,6 +110,7 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     const std::string uploadId = extractJsonString(view, "upload_id");
     if (uploadId.empty()) return;
 
+    const std::string webviewId = extractJsonString(view, "webview_id");
     const std::string requestId = extractJsonString(view, "request_id");
     const uint64_t uploaded = extractJsonUint64(view, "uploaded_bytes");
     const uint64_t total = std::max<uint64_t>(extractJsonUint64(view, "total_bytes"), uploaded);
@@ -156,15 +165,16 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
         ? static_cast<uint64_t>(std::ceil(static_cast<double>(remaining) / smoothedBps))
         : 0;
 
-    char outBuf[640];
+    char outBuf[768];
     const int written = std::snprintf(
         outBuf,
         sizeof(outBuf),
-        "{\"type\":\"progress\",\"upload_id\":\"%s\",\"request_id\":\"%s\","
+        "{\"type\":\"progress\",\"upload_id\":\"%s\",\"webview_id\":\"%s\",\"request_id\":\"%s\","
         "\"uploaded_bytes\":%llu,\"total_bytes\":%llu,"
         "\"chunk_loaded\":%llu,\"chunk_total\":%llu,"
         "\"speed_bps\":%llu,\"percent\":%.2f,\"eta_seconds\":%llu}",
         uploadId.c_str(),
+        webviewId.c_str(),
         requestId.c_str(),
         static_cast<unsigned long long>(uploaded),
         static_cast<unsigned long long>(total),

@@ -5,7 +5,9 @@ import android.webkit.CookieManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,11 +47,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -59,10 +63,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
 import com.putair.putair.BrowserHomeScreen
+import com.putair.putair.NativeBridge
 import com.putair.putair.PutInAirApp
 import com.putair.putair.ui.MainViewModel
 
@@ -72,7 +78,9 @@ fun BrowserScreen(
     pendingUrlToOpen: String? = null,
     onPendingUrlConsumed: () -> Unit = {},
     onOpenDirectUpload: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onOpenUploadsTab: () -> Unit = {},
+    modifier: Modifier = Modifier,
+    isTabVisible: Boolean = true
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as PutInAirApp
@@ -81,12 +89,24 @@ fun BrowserScreen(
     val semanticColors = LocalPutAirColors.current
 
     val browserState by holder.uiState.collectAsStateWithLifecycle()
+    val activeManaged by holder.activeWebView.collectAsStateWithLifecycle()
+    val parkedWebViews by holder.parkedWebViews.collectAsStateWithLifecycle()
+    val uploads by NativeBridge.uploads.collectAsStateWithLifecycle()
     val torEnabled by viewModel.torEnabled.collectAsStateWithLifecycle()
     val activeCaptcha by viewModel.activeCaptcha.collectAsStateWithLifecycle()
     val blockedCount by viewModel.blockedRequestCount.collectAsStateWithLifecycle()
 
+    val currentManaged = activeManaged ?: remember(holder) { holder.getOrCreateManagedWebView() }
+    val activeUploadCount = remember(uploads, parkedWebViews) {
+        maxOf(uploads.count { it.status == "ACTIVE" }, parkedWebViews.size)
+    }
+
     var addressInput by remember { mutableStateOf(browserState.currentUrl) }
     var pendingFileCallback by remember { mutableStateOf<android.webkit.ValueCallback<Array<android.net.Uri>>?>(null) }
+
+    LaunchedEffect(isTabVisible, browserState.isOnHomeScreen, currentManaged.webviewId) {
+        holder.setBrowserTabVisible(isTabVisible && !browserState.isOnHomeScreen)
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -119,7 +139,7 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = !browserState.isOnHomeScreen || browserState.canGoBack) {
+    BackHandler(enabled = isTabVisible && !browserState.isOnHomeScreen && browserState.canGoBack) {
         holder.goBack()
     }
 
@@ -289,6 +309,43 @@ fun BrowserScreen(
             }
         }
 
+        AnimatedVisibility(visible = activeUploadCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Surface(
+                    onClick = onOpenUploadsTab,
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.testTag("browser_bg_upload_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudUpload,
+                            contentDescription = stringResource(R.string.browser_bg_upload_cd),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (activeUploadCount == 1) {
+                                stringResource(R.string.browser_bg_upload_singular)
+                            } else {
+                                stringResource(R.string.browser_bg_upload_plural, activeUploadCount)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+        }
+
         if (browserState.isLoading && !browserState.isOnHomeScreen) {
             LinearProgressIndicator(
                 progress = { (browserState.progress / 100f).coerceIn(0f, 1f) },
@@ -333,22 +390,37 @@ fun BrowserScreen(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (browserState.isOnHomeScreen) {
-                BrowserHomeScreen(
-                    onOpenFavorite = { url -> holder.openUrl(url) },
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
+            key(currentManaged.webviewId) {
+                val webView = currentManaged.webView
                 AndroidView(
                     factory = {
-                        holder.getOrCreateWebView().apply {
-                            (parent as? ViewGroup)?.removeView(this)
-                        }
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        webView.layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        webView
                     },
                     modifier = Modifier
                         .fillMaxSize()
+                        .zIndex(if (browserState.isOnHomeScreen) 0f else 1f)
+                        .graphicsLayer { alpha = if (browserState.isOnHomeScreen) 0f else 1f }
                         .testTag("browser_webview")
                 )
+            }
+
+            if (browserState.isOnHomeScreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(2f)
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    BrowserHomeScreen(
+                        onOpenFavorite = { url -> holder.openUrl(url) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

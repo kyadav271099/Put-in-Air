@@ -43,6 +43,8 @@ data class NativeBridgeStatus(
 data class UploadRecord(
     val id: String,
     val requestId: String = "",
+    val webviewId: String = "",
+    val parentSessionId: String = "",
     val fileName: String,
     val targetUrl: String,
     val httpMethod: String = "POST",
@@ -55,9 +57,11 @@ data class UploadRecord(
     val etaSeconds: Long = 0L,
     val chunkIndex: Int = 1,
     val totalChunks: Int = 1,
+    val chunkCount: Int = 1,
     val sha256Hex: String = "",
     val sha256Verified: Boolean = false,
     val lastError: String = "",
+    val finalResponse: String = "",
     val autofixLog: List<String> = emptyList(),
     val updatedAtMs: Long = 0L
 ) {
@@ -98,6 +102,7 @@ data class CosmeticPayload(
 
 @Immutable
 data class JsReplayEvent(
+    val webviewId: String,
     val requestId: String,
     val rawJson: String
 )
@@ -112,6 +117,7 @@ object NativeBridge {
     private const val PREFS_PREVIEW_FALLBACK = "putair_preview_store"
     private const val KEY_SITE_ADBLOCK_JSON = "site_adblock_json"
     private const val KEY_FAVORITES_JSON = "favorites_json"
+    private const val JS_HEARTBEAT_TTL_MS = 20_000L
 
     const val ACTION_PAUSE = 0
     const val ACTION_RESUME = 1
@@ -144,11 +150,20 @@ object NativeBridge {
     // Instant lock-free read cache for per-site AdBlock toggles (strictly persisted in SQLite)
     private val siteAdblockCache = ConcurrentHashMap<String, Boolean>()
 
+    // Tracks per-WebView JS chunk heartbeat counts -> (activeCount, timestampMs)
+    private val webviewJsHeartbeats = ConcurrentHashMap<String, Pair<Int, Long>>()
+
     private val _siteAdblockVersion = MutableStateFlow(0)
     val siteAdblockVersion: StateFlow<Int> = _siteAdblockVersion.asStateFlow()
 
     private val _uploads = MutableStateFlow<List<UploadRecord>>(emptyList())
     val uploads: StateFlow<List<UploadRecord>> = _uploads.asStateFlow()
+
+    private val _webUploadActiveCount = MutableStateFlow(0)
+    val webUploadActiveCount: StateFlow<Int> = _webUploadActiveCount.asStateFlow()
+
+    private val _webviewSessionDoneEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val webviewSessionDoneEvents: SharedFlow<String> = _webviewSessionDoneEvents.asSharedFlow()
 
     private val _favorites = MutableStateFlow<List<FavoriteSite>>(emptyList())
     val favorites: StateFlow<List<FavoriteSite>> = _favorites.asStateFlow()
@@ -159,7 +174,7 @@ object NativeBridge {
     private val _activeCaptcha = MutableStateFlow<CaptchaChallenge?>(null)
     val activeCaptcha: StateFlow<CaptchaChallenge?> = _activeCaptcha.asStateFlow()
 
-    private val _jsReplayEvents = MutableSharedFlow<JsReplayEvent>(extraBufferCapacity = 64)
+    private val _jsReplayEvents = MutableSharedFlow<JsReplayEvent>(extraBufferCapacity = 128)
     val jsReplayEvents: SharedFlow<JsReplayEvent> = _jsReplayEvents.asSharedFlow()
 
     private val _blockedRequestCount = MutableStateFlow(0)
@@ -182,6 +197,12 @@ object NativeBridge {
     private external fun nativePing(): String
     private external fun putair_init(dbPath: String, adblockDir: String): Int
     private external fun putair_start_upload(requestJson: String, detachedFd: Int): String
+    private external fun putair_notify_session_heartbeat(
+        webviewId: String,
+        sessionId: String,
+        activeCount: Int
+    ): Int
+    external fun hasActiveJsSession(webviewId: String): Boolean
     private external fun putair_pause_resume_cancel(uploadId: String, action: Int): Int
     private external fun putair_resume_after_captcha(uploadId: String, freshCookies: String): Int
     private external fun putair_set_tor_mode(enabled: Boolean, socksHost: String, socksPort: Int): Int
@@ -225,6 +246,81 @@ object NativeBridge {
     }
 
     /**
+     * Returns true when any Rust upload is ACTIVE or any WebView JS chunk session
+     * heartbeat reports in-flight chunk work.
+     */
+    fun hasActiveUploadsOrSessions(): Boolean {
+        return _webUploadActiveCount.value > 0 ||
+            _uploads.value.any { it.status == "ACTIVE" }
+    }
+
+    /**
+     * Safe Kotlin query checking whether `webviewId` currently has an active JS-chunked
+     * upload session requiring the WebView to be parked on navigation.
+     * Delegates directly to Rust `putair_has_active_js_session` when native libs are loaded.
+     */
+    fun isJsSessionActive(webviewId: String): Boolean {
+        val clean = webviewId.trim()
+        if (clean.isEmpty()) return false
+        if (isNativeLoaded) {
+            return runCatching { hasActiveJsSession(clean) }.getOrDefault(false)
+        }
+        val hb = webviewJsHeartbeats[clean]
+        val now = System.currentTimeMillis()
+        if (hb != null && hb.first > 0 && (now - hb.second) <= JS_HEARTBEAT_TTL_MS) {
+            return true
+        }
+        return _uploads.value.any {
+            it.webviewId == clean && it.status == "ACTIVE" && it.chunkCount > 1
+        }
+    }
+
+    /**
+     * Forwards JS chunk session heartbeat from `universal_upload_hook.js` to both
+     * the reactive foreground-service state and Rust `UploadEngine::notify_web_heartbeat`.
+     */
+    fun onWebUploadHeartbeat(webviewId: String, sessionId: String, activeCount: Int) {
+        val cleanWvid = webviewId.trim()
+        val clamped = activeCount.coerceAtLeast(0)
+        if (cleanWvid.isNotEmpty()) {
+            if (clamped > 0) {
+                webviewJsHeartbeats[cleanWvid] = clamped to System.currentTimeMillis()
+            } else {
+                webviewJsHeartbeats.remove(cleanWvid)
+            }
+        }
+        recomputeTotalWebActiveCount()
+
+        if (isNativeLoaded) {
+            scope.launch {
+                runCatching { putair_notify_session_heartbeat(cleanWvid, sessionId, clamped) }
+            }
+        } else if (clamped == 0 && cleanWvid.isNotEmpty()) {
+            val hasRemaining = _uploads.value.any {
+                it.webviewId == cleanWvid && it.status == "ACTIVE"
+            }
+            if (!hasRemaining) {
+                _webviewSessionDoneEvents.tryEmit(cleanWvid)
+            }
+        }
+    }
+
+    private fun recomputeTotalWebActiveCount() {
+        val now = System.currentTimeMillis()
+        var total = 0
+        val iter = webviewJsHeartbeats.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (now - entry.value.second > JS_HEARTBEAT_TTL_MS) {
+                iter.remove()
+            } else {
+                total += entry.value.first
+            }
+        }
+        _webUploadActiveCount.value = total
+    }
+
+    /**
      * Loads `libputair_rust.so` strictly before `libputair_cpp.so`, invokes the real
      * JNI `nativePing()` handshake to verify symbol binding, and initializes the Rust core.
      * Any `UnsatisfiedLinkError` or other `Throwable` is preserved verbatim in `lastLoadError`.
@@ -244,8 +340,6 @@ object NativeBridge {
 
             initAttempted = true
 
-            // Inspect APK / nativeLibraryDir first so cloud-preview APKs built without cargo-ndk
-            // report exact missing-ABI diagnostics without triggering a fatal Log.e stack trace.
             val missingReason = detectMissingNativeLibraryReason(context, "libputair_rust.so")
             if (missingReason != null) {
                 isNativeLoaded = false
@@ -261,7 +355,6 @@ object NativeBridge {
                 System.loadLibrary("putair_rust")
                 System.loadLibrary("putair_cpp")
 
-                // Real JNI handshake proving the symbol table is actually bound across Kotlin -> C++20 -> Rust
                 val pingResponse = nativePing()
                 if (pingResponse.isBlank() || pingResponse.startsWith("ERROR:")) {
                     isNativeLoaded = false
@@ -302,11 +395,6 @@ object NativeBridge {
         }
     }
 
-    /**
-     * Checks both extracted `nativeLibraryDir` and uncompressed APK entries (`useLegacyPackaging = false`)
-     * to determine whether `libName` is packaged for any ABI supported by the running device.
-     * Returns `null` when present (safe to call `System.loadLibrary`), or a precise diagnostic string when absent.
-     */
     private fun detectMissingNativeLibraryReason(context: Context, libName: String): String? {
         val appInfo = context.applicationInfo
         val nativeDir = appInfo.nativeLibraryDir
@@ -346,11 +434,6 @@ object NativeBridge {
         }
     }
 
-    /**
-     * Performs a live verification of the Rust + C++20 JNI bridge for Diagnostics.
-     * Never fakes PASS; executes `nativePing()` against the loaded `.so` symbol table
-     * and returns the exact linker/binding error if loading failed.
-     */
     fun verifyNativeBridge(context: Context? = null): NativeBridgeStatus {
         val ctx = context ?: appContext
         if (!isNativeLoaded && ctx != null) {
@@ -547,6 +630,29 @@ object NativeBridge {
         if (!isNativeLoaded) {
             runCatching { pfd.close() }
             val parsed = runCatching { JSONObject(requestJson) }.getOrNull() ?: return null
+            val wvid = parsed.optString("webview_id")
+            val sessionKey = parsed.optString("parent_session_id")
+                .ifEmpty { parsed.optString("aggregation_key") }
+            val existing = if (sessionKey.isNotEmpty()) {
+                _uploads.value.firstOrNull {
+                    it.parentSessionId == sessionKey && (wvid.isEmpty() || it.webviewId == wvid)
+                }
+            } else null
+
+            val total = parsed.optLong(
+                "expected_total_bytes",
+                parsed.optLong("parent_total_bytes", parsed.optLong("file_size_bytes", 0L))
+            )
+            if (existing != null) {
+                val merged = existing.copy(
+                    chunkCount = existing.chunkCount + 1,
+                    totalBytes = maxOf(existing.totalBytes, total),
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                _uploads.update { list -> list.map { if (it.id == existing.id) merged else it } }
+                return existing.id
+            }
+
             val previewId = "preview_${System.currentTimeMillis()}"
             val route = if (parsed.optString("target_url").contains(".onion", ignoreCase = true)) {
                 "Tor .onion"
@@ -555,16 +661,20 @@ object NativeBridge {
             } else {
                 "Direct"
             }
+            val displayName = parsed.optString("real_file_name")
+                .ifEmpty { parsed.optString("file_name", "upload.bin") }
             val reason = lastLoadError ?: "Native libputair_rust.so / libputair_cpp.so not loaded."
             val rec = UploadRecord(
                 id = previewId,
                 requestId = parsed.optString("request_id"),
-                fileName = parsed.optString("file_name", "upload.bin"),
+                webviewId = wvid,
+                parentSessionId = sessionKey,
+                fileName = displayName,
                 targetUrl = parsed.optString("target_url"),
                 httpMethod = parsed.optString("method", "POST"),
                 status = "PAUSED",
                 routeBadge = route,
-                totalBytes = parsed.optLong("parent_total_bytes", parsed.optLong("file_size_bytes", 0L)),
+                totalBytes = total,
                 lastError = reason,
                 autofixLog = listOf("Native upload unavailable: $reason"),
                 updatedAtMs = System.currentTimeMillis()
@@ -606,7 +716,11 @@ object NativeBridge {
             putair_pause_resume_cancel(uploadId, ACTION_CANCEL)
             scope.launch { refreshHistoryFromNative() }
         } else {
+            val targetWvid = _uploads.value.firstOrNull { it.id == uploadId }?.webviewId.orEmpty()
             updateLocalStatus(uploadId, "CANCELLED")
+            if (targetWvid.isNotEmpty() && !isJsSessionActive(targetWvid)) {
+                _webviewSessionDoneEvents.tryEmit(targetWvid)
+            }
         }
     }
 
@@ -649,7 +763,6 @@ object NativeBridge {
     }
 
     fun adblockCheck(url: String, sourceUrl: String, requestType: String): AdblockDecision {
-        // Check persistent per-site OFF override FIRST on both source page and target URL
         if ((sourceUrl.isNotEmpty() && !isSiteAdblockEnabled(sourceUrl)) || !isSiteAdblockEnabled(url)) {
             return AdblockDecision(matched = false, allowlistedReason = "site_adblock_disabled_by_user")
         }
@@ -715,6 +828,8 @@ object NativeBridge {
     }
 
     fun shutdown() {
+        webviewJsHeartbeats.clear()
+        _webUploadActiveCount.value = 0
         if (isNativeLoaded) {
             putair_shutdown()
         }
@@ -726,6 +841,7 @@ object NativeBridge {
         when (obj.optString("type")) {
             "progress" -> {
                 val id = obj.optString("upload_id")
+                val wvid = obj.optString("webview_id")
                 val reqId = obj.optString("request_id")
                 val uploaded = obj.optLong("uploaded_bytes", 0L)
                 val total = obj.optLong("total_bytes", 0L)
@@ -737,8 +853,8 @@ object NativeBridge {
                         if (rec.id == id) {
                             rec.copy(
                                 status = "ACTIVE",
-                                uploadedBytes = uploaded,
-                                totalBytes = maxOf(rec.totalBytes, total),
+                                uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
+                                totalBytes = maxOf(rec.totalBytes, total, uploaded),
                                 speedBps = speed,
                                 etaSeconds = eta,
                                 updatedAtMs = System.currentTimeMillis()
@@ -756,7 +872,7 @@ object NativeBridge {
                         .put("chunkLoaded", obj.optLong("chunk_loaded", uploaded))
                         .put("chunkTotal", obj.optLong("chunk_total", total))
                         .toString()
-                    _jsReplayEvents.tryEmit(JsReplayEvent(reqId, jsMsg))
+                    _jsReplayEvents.tryEmit(JsReplayEvent(wvid, reqId, jsMsg))
                 }
             }
 
@@ -772,7 +888,28 @@ object NativeBridge {
             }
 
             "complete" -> {
+                val id = obj.optString("upload_id")
+                val wvid = obj.optString("webview_id")
                 val reqId = obj.optString("request_id")
+                val sessionCompleted = obj.optBoolean("session_completed", true)
+                val uploaded = obj.optLong("uploaded_bytes", -1L)
+                val total = obj.optLong("total_bytes", -1L)
+
+                if (!sessionCompleted && id.isNotEmpty() && uploaded >= 0L) {
+                    _uploads.update { list ->
+                        list.map { rec ->
+                            if (rec.id == id) {
+                                rec.copy(
+                                    status = "ACTIVE",
+                                    uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
+                                    totalBytes = maxOf(rec.totalBytes, total, uploaded),
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                            } else rec
+                        }
+                    }
+                }
+
                 if (reqId.isNotEmpty()) {
                     val jsMsg = JSONObject()
                         .put("requestId", reqId)
@@ -783,12 +920,15 @@ object NativeBridge {
                         .put("headers", obj.optJSONObject("headers") ?: JSONObject())
                         .put("body", obj.optString("body", ""))
                         .toString()
-                    _jsReplayEvents.tryEmit(JsReplayEvent(reqId, jsMsg))
+                    _jsReplayEvents.tryEmit(JsReplayEvent(wvid, reqId, jsMsg))
                 }
-                scope.launch { refreshHistoryFromNative() }
+                if (sessionCompleted) {
+                    scope.launch { refreshHistoryFromNative() }
+                }
             }
 
             "error" -> {
+                val wvid = obj.optString("webview_id")
                 val reqId = obj.optString("request_id")
                 if (reqId.isNotEmpty()) {
                     val jsMsg = JSONObject()
@@ -796,9 +936,18 @@ object NativeBridge {
                         .put("event", "error")
                         .put("error", obj.optString("error", "Upload failed"))
                         .toString()
-                    _jsReplayEvents.tryEmit(JsReplayEvent(reqId, jsMsg))
+                    _jsReplayEvents.tryEmit(JsReplayEvent(wvid, reqId, jsMsg))
                 }
                 scope.launch { refreshHistoryFromNative() }
+            }
+
+            "WEBVIEW_SESSION_DONE" -> {
+                val wvid = obj.optString("webview_id")
+                if (wvid.isNotEmpty()) {
+                    webviewJsHeartbeats.remove(wvid)
+                    recomputeTotalWebActiveCount()
+                    _webviewSessionDoneEvents.tryEmit(wvid)
+                }
             }
 
             "favicon_ready" -> {
@@ -911,6 +1060,8 @@ object NativeBridge {
                 UploadRecord(
                     id = o.optString("id"),
                     requestId = o.optString("request_id"),
+                    webviewId = o.optString("webview_id"),
+                    parentSessionId = o.optString("parent_session_id"),
                     fileName = o.optString("file_name", "upload.bin"),
                     targetUrl = o.optString("target_url"),
                     httpMethod = o.optString("http_method", "POST"),
@@ -923,9 +1074,11 @@ object NativeBridge {
                     etaSeconds = o.optLong("eta_seconds", 0L),
                     chunkIndex = o.optInt("chunk_index", 1),
                     totalChunks = o.optInt("total_chunks", 1),
+                    chunkCount = o.optInt("chunk_count", 1),
                     sha256Hex = o.optString("sha256_hex"),
                     sha256Verified = o.optBoolean("sha256_verified", false),
                     lastError = o.optString("last_error"),
+                    finalResponse = o.optString("final_response"),
                     autofixLog = logs,
                     updatedAtMs = o.optLong("updated_at_ms", 0L)
                 )

@@ -10,7 +10,13 @@ use uuid::Uuid;
 pub struct UploadHistoryRecord {
     pub id: String,
     pub request_id: String,
+    #[serde(default)]
+    pub webview_id: String,
+    #[serde(default)]
+    pub parent_session_id: String,
     pub aggregation_key: String,
+    #[serde(default)]
+    pub root_domain: String,
     pub file_name: String,
     pub target_url: String,
     pub http_method: String,
@@ -24,12 +30,20 @@ pub struct UploadHistoryRecord {
     pub eta_seconds: u64,
     pub chunk_index: u32,
     pub total_chunks: u32,
+    #[serde(default = "default_chunk_count")]
+    pub chunk_count: u32,
     pub sha256_hex: String,
     pub sha256_verified: bool,
     pub last_error: String,
+    #[serde(default)]
+    pub final_response: String,
     pub autofix_log: Vec<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+fn default_chunk_count() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +55,14 @@ pub struct FavoriteRecord {
     pub position: i32,
     pub updated_at_ms: i64,
 }
+
+const UPLOAD_SELECT_COLS: &str = "
+    id, request_id, webview_id, parent_session_id, aggregation_key, root_domain,
+    file_name, target_url, http_method, mime_type, status, route_badge,
+    total_bytes, uploaded_bytes, speed_bps, avg_speed_bps, eta_seconds,
+    chunk_index, total_chunks, chunk_count, sha256_hex, sha256_verified,
+    last_error, final_response, autofix_log_json, created_at_ms, updated_at_ms
+";
 
 /// Normalizes a hostname or full URL consistently across Rust and Kotlin:
 /// lowercase, strip scheme/path/port, and strip leading `www.`.
@@ -71,6 +93,50 @@ pub fn normalize_host(raw: &str) -> String {
     lower.strip_prefix("www.").unwrap_or(&lower).to_string()
 }
 
+/// Extracts the registrable root domain (eTLD+1) from a hostname or full URL.
+/// Example: `https://zrh-storage.proton.me/storage/blocks` -> `proton.me`.
+pub fn extract_root_domain(raw: &str) -> String {
+    let host = normalize_host(raw);
+    if host.is_empty() || host == "localhost" || host.contains(':') {
+        return host;
+    }
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return host;
+    }
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return host;
+    }
+    let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    let is_multi_part_tld = matches!(
+        last_two.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "gov.uk"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.br"
+            | "com.mx"
+            | "co.in"
+            | "com.sg"
+            | "co.nz"
+            | "co.za"
+            | "com.cn"
+            | "com.tw"
+            | "com.hk"
+    );
+    if is_multi_part_tld && parts.len() >= 3 {
+        format!("{}.{}", parts[parts.len() - 3], last_two)
+    } else {
+        last_two
+    }
+}
+
 pub struct HistoryDb {
     conn: Mutex<Connection>,
 }
@@ -91,7 +157,10 @@ impl HistoryDb {
             CREATE TABLE IF NOT EXISTS upload_history (
                 id TEXT PRIMARY KEY NOT NULL,
                 request_id TEXT NOT NULL DEFAULT '',
+                webview_id TEXT NOT NULL DEFAULT '',
+                parent_session_id TEXT NOT NULL DEFAULT '',
                 aggregation_key TEXT NOT NULL DEFAULT '',
+                root_domain TEXT NOT NULL DEFAULT '',
                 file_name TEXT NOT NULL,
                 target_url TEXT NOT NULL,
                 http_method TEXT NOT NULL DEFAULT 'POST',
@@ -103,20 +172,17 @@ impl HistoryDb {
                 speed_bps INTEGER NOT NULL DEFAULT 0,
                 avg_speed_bps INTEGER NOT NULL DEFAULT 0,
                 eta_seconds INTEGER NOT NULL DEFAULT 0,
-                chunk_index INTEGER NOT NULL DEFAULT 0,
+                chunk_index INTEGER NOT NULL DEFAULT 1,
                 total_chunks INTEGER NOT NULL DEFAULT 1,
+                chunk_count INTEGER NOT NULL DEFAULT 1,
                 sha256_hex TEXT NOT NULL DEFAULT '',
                 sha256_verified INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
+                final_response TEXT NOT NULL DEFAULT '',
                 autofix_log_json TEXT NOT NULL DEFAULT '[]',
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
-
-            CREATE INDEX IF NOT EXISTS idx_upload_status_updated
-                ON upload_history(status, updated_at_ms DESC);
-            CREATE INDEX IF NOT EXISTS idx_upload_agg_key
-                ON upload_history(aggregation_key);
 
             CREATE TABLE IF NOT EXISTS site_adblock_settings (
                 host TEXT PRIMARY KEY NOT NULL,
@@ -135,6 +201,41 @@ impl HistoryDb {
 
             CREATE INDEX IF NOT EXISTS idx_favorites_position
                 ON favorites(position ASC, updated_at_ms DESC);
+            ",
+        )?;
+
+        // Idempotent schema migrations for pre-existing WAL SQLite databases
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN webview_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN root_domain TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN final_response TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_upload_status_updated
+                ON upload_history(status, updated_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_upload_agg_key
+                ON upload_history(aggregation_key);
+            CREATE INDEX IF NOT EXISTS idx_upload_webview_session
+                ON upload_history(webview_id, parent_session_id, updated_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_upload_root_domain
+                ON upload_history(webview_id, root_domain, updated_at_ms DESC);
             ",
         )?;
 
@@ -328,7 +429,7 @@ impl HistoryDb {
     }
 
     // -------------------------------------------------------------------------
-    // Upload History Persistence
+    // Upload History Persistence & Isolated (webview_id, parent_session_id) Queries
     // -------------------------------------------------------------------------
     pub fn upsert(&self, rec: &UploadHistoryRecord) -> rusqlite::Result<()> {
         let log_json = serde_json::to_string(&rec.autofix_log).unwrap_or_else(|_| "[]".into());
@@ -336,39 +437,64 @@ impl HistoryDb {
         conn.execute(
             "
             INSERT INTO upload_history (
-                id, request_id, aggregation_key, file_name, target_url, http_method,
-                mime_type, status, route_badge, total_bytes, uploaded_bytes,
-                speed_bps, avg_speed_bps, eta_seconds, chunk_index, total_chunks,
-                sha256_hex, sha256_verified, last_error, autofix_log_json,
-                created_at_ms, updated_at_ms
+                id, request_id, webview_id, parent_session_id, aggregation_key, root_domain,
+                file_name, target_url, http_method, mime_type, status, route_badge,
+                total_bytes, uploaded_bytes, speed_bps, avg_speed_bps, eta_seconds,
+                chunk_index, total_chunks, chunk_count, sha256_hex, sha256_verified,
+                last_error, final_response, autofix_log_json, created_at_ms, updated_at_ms
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20,
-                ?21, ?22
+                ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27
             )
             ON CONFLICT(id) DO UPDATE SET
                 request_id = excluded.request_id,
+                webview_id = CASE
+                    WHEN excluded.webview_id != '' THEN excluded.webview_id
+                    ELSE upload_history.webview_id
+                END,
+                parent_session_id = CASE
+                    WHEN excluded.parent_session_id != '' THEN excluded.parent_session_id
+                    ELSE upload_history.parent_session_id
+                END,
+                aggregation_key = CASE
+                    WHEN excluded.aggregation_key != '' THEN excluded.aggregation_key
+                    ELSE upload_history.aggregation_key
+                END,
+                root_domain = CASE
+                    WHEN excluded.root_domain != '' THEN excluded.root_domain
+                    ELSE upload_history.root_domain
+                END,
+                file_name = excluded.file_name,
                 status = excluded.status,
                 route_badge = excluded.route_badge,
-                total_bytes = excluded.total_bytes,
+                total_bytes = MAX(upload_history.total_bytes, excluded.total_bytes),
                 uploaded_bytes = excluded.uploaded_bytes,
                 speed_bps = excluded.speed_bps,
                 avg_speed_bps = excluded.avg_speed_bps,
                 eta_seconds = excluded.eta_seconds,
                 chunk_index = excluded.chunk_index,
                 total_chunks = excluded.total_chunks,
+                chunk_count = excluded.chunk_count,
                 sha256_hex = excluded.sha256_hex,
                 sha256_verified = excluded.sha256_verified,
                 last_error = excluded.last_error,
+                final_response = CASE
+                    WHEN excluded.final_response != '' THEN excluded.final_response
+                    ELSE upload_history.final_response
+                END,
                 autofix_log_json = excluded.autofix_log_json,
                 updated_at_ms = excluded.updated_at_ms
             ",
             params![
                 rec.id,
                 rec.request_id,
+                rec.webview_id,
+                rec.parent_session_id,
                 rec.aggregation_key,
+                rec.root_domain,
                 rec.file_name,
                 rec.target_url,
                 rec.http_method,
@@ -382,9 +508,11 @@ impl HistoryDb {
                 rec.eta_seconds as i64,
                 rec.chunk_index as i64,
                 rec.total_chunks as i64,
+                rec.chunk_count as i64,
                 rec.sha256_hex,
                 if rec.sha256_verified { 1i64 } else { 0i64 },
                 rec.last_error,
+                rec.final_response,
                 log_json,
                 rec.created_at_ms,
                 rec.updated_at_ms,
@@ -393,29 +521,71 @@ impl HistoryDb {
         Ok(())
     }
 
-    pub fn find_active_by_aggregation_key(
+    /// Finds an active or recently updated parent upload record isolated by
+    /// `(webview_id, parent_session_id)` so a parked WebView and a foreground
+    /// WebView never collide.
+    pub fn find_by_parent_session(
         &self,
-        aggregation_key: &str,
+        webview_id: &str,
+        parent_session_id: &str,
+        window_ms: i64,
     ) -> rusqlite::Result<Option<UploadHistoryRecord>> {
-        if aggregation_key.is_empty() {
+        if parent_session_id.is_empty() {
             return Ok(None);
         }
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let cutoff = Self::now_ms().saturating_sub(window_ms);
+        let sql = format!(
             "
-            SELECT id, request_id, aggregation_key, file_name, target_url, http_method,
-                   mime_type, status, route_badge, total_bytes, uploaded_bytes,
-                   speed_bps, avg_speed_bps, eta_seconds, chunk_index, total_chunks,
-                   sha256_hex, sha256_verified, last_error, autofix_log_json,
-                   created_at_ms, updated_at_ms
+            SELECT {}
             FROM upload_history
-            WHERE aggregation_key = ?1
-              AND status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED')
+            WHERE (parent_session_id = ?1 OR aggregation_key = ?1)
+              AND (?2 = '' OR webview_id = ?2)
+              AND status != 'CANCELLED'
+              AND (status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED') OR updated_at_ms >= ?3)
             ORDER BY updated_at_ms DESC
             LIMIT 1
             ",
-        )?;
-        let mut rows = stmt.query(params![aggregation_key])?;
+            UPLOAD_SELECT_COLS
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![parent_session_id, webview_id, cutoff])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(Self::row_to_record(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Finds an active or recent chunked upload on the same `(webview_id, root_domain)`
+    /// within `window_ms` (default 120s) to collapse synthetic `blob` bursts while keeping
+    /// distinct WebViews strictly isolated.
+    pub fn find_recent_blob_burst(
+        &self,
+        webview_id: &str,
+        root_domain: &str,
+        window_ms: i64,
+    ) -> rusqlite::Result<Option<UploadHistoryRecord>> {
+        if root_domain.is_empty() {
+            return Ok(None);
+        }
+        let cutoff = Self::now_ms().saturating_sub(window_ms);
+        let sql = format!(
+            "
+            SELECT {}
+            FROM upload_history
+            WHERE root_domain = ?1
+              AND (?2 = '' OR webview_id = ?2)
+              AND status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED')
+              AND updated_at_ms >= ?3
+            ORDER BY updated_at_ms DESC
+            LIMIT 1
+            ",
+            UPLOAD_SELECT_COLS
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![root_domain, webview_id, cutoff])?;
         if let Some(row) = rows.next()? {
             Ok(Some(Self::row_to_record(row)?))
         } else {
@@ -453,6 +623,19 @@ impl HistoryDb {
                 eta_seconds as i64,
                 Self::now_ms()
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_final_response(&self, id: &str, final_response: &str) -> rusqlite::Result<()> {
+        if final_response.is_empty() {
+            return Ok(());
+        }
+        let clipped: String = final_response.chars().take(4096).collect();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE upload_history SET final_response = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, clipped, Self::now_ms()],
         )?;
         Ok(())
     }
@@ -495,18 +678,12 @@ impl HistoryDb {
     }
 
     pub fn get_by_id(&self, id: &str) -> rusqlite::Result<Option<UploadHistoryRecord>> {
+        let sql = format!(
+            "SELECT {} FROM upload_history WHERE id = ?1",
+            UPLOAD_SELECT_COLS
+        );
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "
-            SELECT id, request_id, aggregation_key, file_name, target_url, http_method,
-                   mime_type, status, route_badge, total_bytes, uploaded_bytes,
-                   speed_bps, avg_speed_bps, eta_seconds, chunk_index, total_chunks,
-                   sha256_hex, sha256_verified, last_error, autofix_log_json,
-                   created_at_ms, updated_at_ms
-            FROM upload_history
-            WHERE id = ?1
-            ",
-        )?;
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params![id])?;
         if let Some(row) = rows.next()? {
             Ok(Some(Self::row_to_record(row)?))
@@ -530,17 +707,13 @@ impl HistoryDb {
 
         let sql = format!(
             "
-            SELECT id, request_id, aggregation_key, file_name, target_url, http_method,
-                   mime_type, status, route_badge, total_bytes, uploaded_bytes,
-                   speed_bps, avg_speed_bps, eta_seconds, chunk_index, total_chunks,
-                   sha256_hex, sha256_verified, last_error, autofix_log_json,
-                   created_at_ms, updated_at_ms
+            SELECT {}
             FROM upload_history
             {}
             ORDER BY updated_at_ms DESC
             LIMIT 250
             ",
-            where_clause
+            UPLOAD_SELECT_COLS, where_clause
         );
 
         let conn = self.conn.lock();
@@ -561,31 +734,39 @@ impl HistoryDb {
     }
 
     fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UploadHistoryRecord> {
-        let log_json: String = row.get(19)?;
+        let log_json: String = row.get(24)?;
         let autofix_log: Vec<String> = serde_json::from_str(&log_json).unwrap_or_default();
+        let chunk_idx = row.get::<_, i64>(17)?.max(1) as u32;
+        let total_chunks = row.get::<_, i64>(18)?.max(1) as u32;
+        let chunk_count = row.get::<_, i64>(19)?.max(1) as u32;
         Ok(UploadHistoryRecord {
             id: row.get(0)?,
             request_id: row.get(1)?,
-            aggregation_key: row.get(2)?,
-            file_name: row.get(3)?,
-            target_url: row.get(4)?,
-            http_method: row.get(5)?,
-            mime_type: row.get(6)?,
-            status: row.get(7)?,
-            route_badge: row.get(8)?,
-            total_bytes: row.get::<_, i64>(9)?.max(0) as u64,
-            uploaded_bytes: row.get::<_, i64>(10)?.max(0) as u64,
-            speed_bps: row.get::<_, i64>(11)?.max(0) as u64,
-            avg_speed_bps: row.get::<_, i64>(12)?.max(0) as u64,
-            eta_seconds: row.get::<_, i64>(13)?.max(0) as u64,
-            chunk_index: row.get::<_, i64>(14)?.max(0) as u32,
-            total_chunks: row.get::<_, i64>(15)?.max(1) as u32,
-            sha256_hex: row.get(16)?,
-            sha256_verified: row.get::<_, i64>(17)? != 0,
-            last_error: row.get(18)?,
+            webview_id: row.get(2)?,
+            parent_session_id: row.get(3)?,
+            aggregation_key: row.get(4)?,
+            root_domain: row.get(5)?,
+            file_name: row.get(6)?,
+            target_url: row.get(7)?,
+            http_method: row.get(8)?,
+            mime_type: row.get(9)?,
+            status: row.get(10)?,
+            route_badge: row.get(11)?,
+            total_bytes: row.get::<_, i64>(12)?.max(0) as u64,
+            uploaded_bytes: row.get::<_, i64>(13)?.max(0) as u64,
+            speed_bps: row.get::<_, i64>(14)?.max(0) as u64,
+            avg_speed_bps: row.get::<_, i64>(15)?.max(0) as u64,
+            eta_seconds: row.get::<_, i64>(16)?.max(0) as u64,
+            chunk_index: chunk_idx,
+            total_chunks,
+            chunk_count,
+            sha256_hex: row.get(20)?,
+            sha256_verified: row.get::<_, i64>(21)? != 0,
+            last_error: row.get(22)?,
+            final_response: row.get(23)?,
             autofix_log,
-            created_at_ms: row.get(20)?,
-            updated_at_ms: row.get(21)?,
+            created_at_ms: row.get(25)?,
+            updated_at_ms: row.get(26)?,
         })
     }
 }

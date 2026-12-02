@@ -1,6 +1,7 @@
 #ifndef PUTAIR_RUST_H
 #define PUTAIR_RUST_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -9,7 +10,8 @@ extern "C" {
 
 /**
  * Callback invoked by Rust to emit compact JSON events (telemetry ticks,
- * status transitions, CAPTCHA challenges, favicon updates, and JS response replays) to C++20.
+ * status transitions, CAPTCHA challenges, favicon updates, WEBVIEW_SESSION_DONE,
+ * and JS response replays) to C++20.
  */
 typedef void (*PutAirEventCallback)(const char* event_json);
 
@@ -55,6 +57,12 @@ int32_t putair_init(
 );
 
 char* putair_start_upload(const char* request_json, int32_t fd);
+int32_t putair_notify_session_heartbeat(
+    const char* webview_id,
+    const char* session_id,
+    int32_t active_count
+);
+bool putair_has_active_js_session(const char* webview_id);
 int32_t putair_control_upload(const char* upload_id, int32_t action);
 int32_t putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);
 int32_t putair_set_tor_mode(int32_t enabled, const char* socks_host, uint16_t socks_port);

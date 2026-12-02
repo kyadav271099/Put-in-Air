@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
@@ -58,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,16 +70,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
@@ -85,9 +91,10 @@ import kotlinx.coroutines.launch
 
 /**
  * Minimal Chromium Browser UI shell backed by [WebViewHolder]:
- * - Real-time focus-safe address bar synced across onPageStarted/onPageFinished/doUpdateVisitedHistory
- * - Working Back/Forward toolbar buttons + system BackHandler + clean Home Screen return
- * - Persistent per-site Brave AdBlock toggle (stored in Rust SQLite — stays OFF until turned ON)
+ * - Seamless WebView swapping via `key(activeManaged.webviewId)` when an active JS chunker is
+ *   parked into `BackgroundUploadWebViewPool` on cross-host navigation or Home navigation
+ * - Compact non-intrusive background upload status chip jumping straight to the Uploads tab
+ * - Real-time focus-safe address bar + working Back/Forward + persistent per-site Brave AdBlock
  * - Speed Dial BrowserHomeScreen with Favorites + cached auto-fetched icons
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -95,7 +102,9 @@ import kotlinx.coroutines.launch
 fun BrowserScreen(
     pendingUrlToOpen: String?,
     onPendingUrlConsumed: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenUploadsTab: () -> Unit = {},
+    isTabVisible: Boolean = true
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as PutInAirApp
@@ -105,15 +114,32 @@ fun BrowserScreen(
     val scope = rememberCoroutineScope()
 
     val browserState by holder.uiState.collectAsStateWithLifecycle()
+    val activeManaged by holder.activeWebView.collectAsStateWithLifecycle()
+    val parkedWebViews by holder.parkedWebViews.collectAsStateWithLifecycle()
+    val poolNotice by holder.poolNotice.collectAsStateWithLifecycle()
+    val uploads by NativeBridge.uploads.collectAsStateWithLifecycle()
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
     val blockedCount by NativeBridge.blockedRequestCount.collectAsStateWithLifecycle()
     val activeCaptcha by NativeBridge.activeCaptcha.collectAsStateWithLifecycle()
     val favorites by NativeBridge.favorites.collectAsStateWithLifecycle()
 
+    val activeUploadCount = remember(uploads, parkedWebViews) {
+        val activeNative = uploads.count { it.status == "ACTIVE" }
+        maxOf(activeNative, parkedWebViews.size)
+    }
+
     var addressField by remember { mutableStateOf(TextFieldValue("")) }
     var isAddressBarFocused by remember { mutableStateOf(false) }
     var showShieldsSheet by remember { mutableStateOf(false) }
     var filePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    // Ensure at least one active foreground ManagedWebView exists
+    val currentManaged = activeManaged ?: remember(holder) { holder.getOrCreateManagedWebView() }
+
+    // Keep the foreground WebView touch-gated when hidden behind another tab or Home screen
+    LaunchedEffect(isTabVisible, browserState.isOnHomeScreen, currentManaged.webviewId) {
+        holder.setBrowserTabVisible(isTabVisible && !browserState.isOnHomeScreen)
+    }
 
     // Focus-safe address bar sync: NEVER overwrite while user is typing
     LaunchedEffect(browserState.currentUrl, browserState.isOnHomeScreen, isAddressBarFocused) {
@@ -162,8 +188,8 @@ fun BrowserScreen(
         }
     }
 
-    // System Back button / predictive back gesture navigates inside WebView or returns to Home Screen
-    BackHandler(enabled = !browserState.isOnHomeScreen && browserState.canGoBack) {
+    // System Back button navigates inside WebView ONLY when Browser tab is visible
+    BackHandler(enabled = isTabVisible && !browserState.isOnHomeScreen && browserState.canGoBack) {
         holder.goBack()
     }
 
@@ -237,7 +263,7 @@ fun BrowserScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Home,
-                            contentDescription = "Browser Home",
+                            contentDescription = stringResource(R.string.browser_home_cd),
                             tint = if (browserState.isOnHomeScreen) {
                                 MaterialTheme.colorScheme.primary
                             } else {
@@ -288,7 +314,6 @@ fun BrowserScreen(
                                 .onFocusChanged { focusState ->
                                     val focused = focusState.isFocused
                                     if (focused && !isAddressBarFocused) {
-                                        // Select all on tap for effortless URL replacement
                                         addressField = addressField.copy(
                                             selection = TextRange(0, addressField.text.length)
                                         )
@@ -409,6 +434,88 @@ fun BrowserScreen(
             }
         }
 
+        // Compact non-intrusive background upload status chip (taps straight to Uploads tab)
+        AnimatedVisibility(visible = activeUploadCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Start
+            ) {
+                Surface(
+                    onClick = onOpenUploadsTab,
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.testTag("browser_bg_upload_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudUpload,
+                            contentDescription = stringResource(R.string.browser_bg_upload_cd),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (activeUploadCount == 1) {
+                                stringResource(R.string.browser_bg_upload_singular)
+                            } else {
+                                stringResource(R.string.browser_bg_upload_plural, activeUploadCount)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pool cap notice when recycling oldest idle parked WebView (max 2 concurrent)
+        AnimatedVisibility(visible = poolNotice != null) {
+            poolNotice?.let { notice ->
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { holder.dismissPoolNotice() },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("browser_pool_notice_dismiss")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = stringResource(R.string.action_dismiss),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // CAPTCHA Verification Banner inside Browser
         AnimatedVisibility(visible = activeCaptcha != null) {
             activeCaptcha?.let { ch ->
@@ -454,25 +561,14 @@ fun BrowserScreen(
             }
         }
 
-        // Main Content Canvas: Speed Dial Home Screen OR Retained Chromium WebView
+        // Main Content Canvas: Keyed active foreground WebView + overlayable Speed Dial Home Screen
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            if (browserState.isOnHomeScreen) {
-                BrowserHomeScreen(
-                    onOpenFavorite = { url -> holder.openUrl(url) },
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                val webView = remember(holder) { holder.getOrCreateWebView() }
-                DisposableEffect(webView) {
-                    onDispose {
-                        // Detach without destroying so active JS upload loops & scroll state survive
-                        (webView.parent as? ViewGroup)?.removeView(webView)
-                    }
-                }
+            key(currentManaged.webviewId) {
+                val webView = currentManaged.webView
                 AndroidView(
                     factory = {
                         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -484,8 +580,24 @@ fun BrowserScreen(
                     },
                     modifier = Modifier
                         .fillMaxSize()
+                        .zIndex(if (browserState.isOnHomeScreen) 0f else 1f)
+                        .graphicsLayer { alpha = if (browserState.isOnHomeScreen) 0f else 1f }
                         .testTag("chromium_webview")
                 )
+            }
+
+            if (browserState.isOnHomeScreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(2f)
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    BrowserHomeScreen(
+                        onOpenFavorite = { url -> holder.openUrl(url) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

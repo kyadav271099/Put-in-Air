@@ -6,13 +6,62 @@
   var BRIDGE_NAME = 'PutAirBridge';
   var BINARY_THRESHOLD_BYTES = 64 * 1024; // 64 KiB threshold for raw binary blobs/buffers
   var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (fallback only)
-  var CHUNK_BURST_WINDOW_MS = 12000;
+  var CHUNK_BURST_WINDOW_MS = 120000; // 120s window for multi-chunk / encrypted block bursts
+  var FILE_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes max retention for active file sessions
+  var HEARTBEAT_INTERVAL_MS = 4000;
 
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
+  var sessionSeq = 0;
   var sliceMetaMap = typeof WeakMap === 'function' ? new WeakMap() : null;
   var xhrStateMap = typeof WeakMap === 'function' ? new WeakMap() : null;
   var hostBurstHistory = Object.create(null);
+  var domainFallbackSessions = Object.create(null);
+  var fileSessions = []; // ordered newest-first
+  var activeInFlightBySession = Object.create(null);
+  var heartbeatTimerId = null;
+
+  var GENERIC_BLOB_NAMES = {
+    '': true,
+    'blob': true,
+    'blob.bin': true,
+    'upload': true,
+    'upload.bin': true,
+    'binary_chunk': true,
+    'binary_chunk.bin': true,
+    'chunk': true,
+    'chunk.bin': true,
+    'file': true,
+    'file.bin': true,
+    'data': true,
+    'data.bin': true,
+    'part': true,
+    'part.bin': true,
+    'block': true,
+    'block.bin': true
+  };
+
+  var MULTI_PART_TLDS = {
+    'co.uk': true,
+    'org.uk': true,
+    'ac.uk': true,
+    'gov.uk': true,
+    'com.au': true,
+    'net.au': true,
+    'org.au': true,
+    'co.jp': true,
+    'ne.jp': true,
+    'or.jp': true,
+    'com.br': true,
+    'com.mx': true,
+    'co.in': true,
+    'com.sg': true,
+    'co.nz': true,
+    'co.za': true,
+    'com.cn': true,
+    'com.tw': true,
+    'com.hk': true
+  };
 
   function defineSafeMethod(target, propName, wrapperFn) {
     try {
@@ -37,9 +86,22 @@
     }
   }
 
+  function getWebViewId() {
+    try {
+      return typeof window.__putairWebViewId === 'string' ? window.__putairWebViewId : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function nextRequestId() {
     requestSeq += 1;
     return 'req_' + Date.now() + '_' + requestSeq + '_' + Math.floor(Math.random() * 100000);
+  }
+
+  function nextSessionId(prefix) {
+    sessionSeq += 1;
+    return (prefix || 'sess') + '_' + Date.now() + '_' + sessionSeq + '_' + Math.floor(Math.random() * 100000);
   }
 
   function resolveAbsoluteUrl(rawUrl) {
@@ -52,10 +114,31 @@
 
   function extractHost(absUrl) {
     try {
-      return new URL(absUrl).host || 'unknown';
+      return (new URL(absUrl).hostname || 'unknown').toLowerCase().replace(/^www\./, '');
     } catch (e) {
       return 'unknown';
     }
+  }
+
+  function extractRootDomain(host) {
+    var clean = String(host || '').toLowerCase().trim().replace(/^www\./, '');
+    if (!clean || clean === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(clean) || clean.indexOf(':') >= 0) {
+      return clean || 'unknown';
+    }
+    var parts = clean.split('.').filter(Boolean);
+    if (parts.length <= 2) return clean;
+    var lastTwo = parts[parts.length - 2] + '.' + parts[parts.length - 1];
+    if (MULTI_PART_TLDS[lastTwo] && parts.length >= 3) {
+      return parts[parts.length - 3] + '.' + lastTwo;
+    }
+    return lastTwo;
+  }
+
+  function isGenericBlobName(name) {
+    var clean = String(name || '').trim().toLowerCase();
+    if (GENERIC_BLOB_NAMES[clean]) return true;
+    if (/^(blob|chunk|part|block|slice|file|data)[-_.]?\d*(\.bin)?$/.test(clean)) return true;
+    return false;
   }
 
   function isHttpUrl(absUrl) {
@@ -92,17 +175,260 @@
     return false;
   }
 
-  function recordHostBurst(host, sizeBytes, hasRangeOrSlice) {
+  // ---------------------------------------------------------------------------
+  // 0A. File Selection & Drag-and-Drop Session Tracker + Heartbeat Reporter
+  // ---------------------------------------------------------------------------
+  function pruneExpiredFileSessions() {
     var now = Date.now();
-    var arr = hostBurstHistory[host] || [];
+    fileSessions = fileSessions.filter(function (s) {
+      var active = (activeInFlightBySession[s.sessionId] || 0) > 0;
+      return active || (now - s.lastUsedAt) <= FILE_SESSION_TTL_MS;
+    });
+    if (fileSessions.length > 24) {
+      fileSessions.length = 24;
+    }
+  }
+
+  function registerSelectedFileList(fileList) {
+    if (!fileList || !fileList.length) return;
+    var now = Date.now();
+    var pageHost = extractHost(window.location.href);
+    var rootDomain = extractRootDomain(pageHost);
+    for (var i = 0; i < fileList.length; i++) {
+      var f = fileList[i];
+      if (!f || typeof f.name !== 'string') continue;
+      var cleanName = f.name.trim();
+      if (!cleanName || isGenericBlobName(cleanName)) continue;
+
+      // Avoid duplicating identical file entry selected milliseconds ago
+      var existing = null;
+      for (var j = 0; j < fileSessions.length; j++) {
+        var s = fileSessions[j];
+        if (s.realFileName === cleanName &&
+            s.totalSizeBytes === (f.size || 0) &&
+            s.pageHost === pageHost &&
+            (now - s.startedAt) < 15000) {
+          existing = s;
+          break;
+        }
+      }
+      if (existing) {
+        existing.lastUsedAt = now;
+        continue;
+      }
+
+      fileSessions.unshift({
+        sessionId: nextSessionId('file'),
+        realFileName: cleanName,
+        totalSizeBytes: f.size || 0,
+        mimeType: f.type || 'application/octet-stream',
+        lastModified: f.lastModified || 0,
+        pageHost: pageHost,
+        rootDomain: rootDomain,
+        startedAt: now,
+        lastUsedAt: now,
+        chunkCount: 0,
+        bytesDispatched: 0
+      });
+    }
+    pruneExpiredFileSessions();
+  }
+
+  document.addEventListener('change', function (ev) {
+    try {
+      var target = ev && ev.target;
+      if (target && target.tagName === 'INPUT' && target.type === 'file' && target.files && target.files.length > 0) {
+        registerSelectedFileList(target.files);
+      }
+    } catch (e) {}
+  }, true);
+
+  document.addEventListener('drop', function (ev) {
+    try {
+      var dt = ev && ev.dataTransfer;
+      if (dt && dt.files && dt.files.length > 0) {
+        registerSelectedFileList(dt.files);
+      }
+    } catch (e) {}
+  }, true);
+
+  // Also observe File System Access API (showOpenFilePicker) when used by modern cloud drives
+  try {
+    if (typeof window.showOpenFilePicker === 'function') {
+      var origShowOpenFilePicker = window.showOpenFilePicker;
+      defineSafeMethod(window, 'showOpenFilePicker', function showOpenFilePicker() {
+        return Reflect.apply(origShowOpenFilePicker, this, arguments).then(function (handles) {
+          try {
+            if (Array.isArray(handles)) {
+              Promise.all(handles.map(function (h) {
+                return (h && typeof h.getFile === 'function') ? h.getFile().catch(function () { return null; }) : null;
+              })).then(function (files) {
+                var valid = files.filter(Boolean);
+                if (valid.length > 0) registerSelectedFileList(valid);
+              });
+            }
+          } catch (e) {}
+          return handles;
+        });
+      });
+    }
+  } catch (e) {}
+
+  function computeTotalActiveCount() {
+    var total = 0;
+    var keys = Object.keys(activeInFlightBySession);
+    for (var i = 0; i < keys.length; i++) {
+      total += Math.max(0, activeInFlightBySession[keys[i]] || 0);
+    }
+    return total;
+  }
+
+  function emitHeartbeat(sessionId) {
+    var bridge = getBridge();
+    if (!bridge || typeof bridge.onWebUploadHeartbeat !== 'function') return;
+    var totalActive = computeTotalActiveCount();
+    try {
+      bridge.onWebUploadHeartbeat(getWebViewId(), String(sessionId || ''), totalActive);
+    } catch (e) {}
+  }
+
+  function ensureHeartbeatLoop(sessionId) {
+    emitHeartbeat(sessionId);
+    if (heartbeatTimerId === null && computeTotalActiveCount() > 0) {
+      heartbeatTimerId = window.setInterval(function () {
+        var count = computeTotalActiveCount();
+        if (count <= 0) {
+          window.clearInterval(heartbeatTimerId);
+          heartbeatTimerId = null;
+          emitHeartbeat('');
+          return;
+        }
+        var activeKeys = Object.keys(activeInFlightBySession);
+        var primarySid = '';
+        for (var i = 0; i < activeKeys.length; i++) {
+          if ((activeInFlightBySession[activeKeys[i]] || 0) > 0) {
+            primarySid = activeKeys[i];
+            break;
+          }
+        }
+        emitHeartbeat(primarySid);
+      }, HEARTBEAT_INTERVAL_MS);
+    }
+  }
+
+  function markChunkStarted(sessionId, isChunk) {
+    if (!sessionId || !isChunk) return;
+    activeInFlightBySession[sessionId] = (activeInFlightBySession[sessionId] || 0) + 1;
+    ensureHeartbeatLoop(sessionId);
+  }
+
+  function markChunkFinished(sessionId, isChunk) {
+    if (!sessionId || !isChunk) return;
+    var prev = activeInFlightBySession[sessionId] || 0;
+    if (prev <= 1) {
+      delete activeInFlightBySession[sessionId];
+    } else {
+      activeInFlightBySession[sessionId] = prev - 1;
+    }
+    emitHeartbeat(sessionId);
+    if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
+      window.clearInterval(heartbeatTimerId);
+      heartbeatTimerId = null;
+    }
+  }
+
+  function findMatchingFileSession(targetAbsUrl, explicitName, explicitSize, sliceMeta) {
+    pruneExpiredFileSessions();
+    if (!fileSessions.length) return null;
+
+    var now = Date.now();
+    var targetHost = extractHost(targetAbsUrl);
+    var targetRoot = extractRootDomain(targetHost);
+    var pageHost = extractHost(window.location.href);
+    var pageRoot = extractRootDomain(pageHost);
+
+    // 1. Deterministic match via File.prototype.slice() metadata
+    if (sliceMeta && sliceMeta.parentName && !isGenericBlobName(sliceMeta.parentName)) {
+      for (var i = 0; i < fileSessions.length; i++) {
+        var s1 = fileSessions[i];
+        if (s1.realFileName === sliceMeta.parentName &&
+            (sliceMeta.parentSize <= 0 || s1.totalSizeBytes === sliceMeta.parentSize)) {
+          s1.lastUsedAt = now;
+          return s1;
+        }
+      }
+    }
+
+    // 2. Direct filename match when a real File name is supplied
+    if (explicitName && !isGenericBlobName(explicitName)) {
+      for (var j = 0; j < fileSessions.length; j++) {
+        var s2 = fileSessions[j];
+        if (s2.realFileName === explicitName &&
+            (explicitSize <= 0 || s2.totalSizeBytes === explicitSize || explicitSize < s2.totalSizeBytes)) {
+          s2.lastUsedAt = now;
+          return s2;
+        }
+      }
+    }
+
+    // 3. Same pageHost or same rootDomain (e.g. drive.proton.me -> zrh-storage.proton.me)
+    var bestDomainMatch = null;
+    for (var k = 0; k < fileSessions.length; k++) {
+      var s3 = fileSessions[k];
+      var hostMatches = (s3.pageHost === targetHost || s3.rootDomain === targetRoot || s3.rootDomain === pageRoot);
+      if (hostMatches) {
+        // Prefer a session whose file isn't already completely surpassed by dispatched bytes
+        var overheadAllowance = Math.max(256 * 1024, Math.ceil(s3.totalSizeBytes * 1.15));
+        if (s3.totalSizeBytes <= 0 || s3.bytesDispatched < overheadAllowance) {
+          s3.lastUsedAt = now;
+          return s3;
+        }
+        if (!bestDomainMatch) bestDomainMatch = s3;
+      }
+    }
+    if (bestDomainMatch && (now - bestDomainMatch.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
+      bestDomainMatch.lastUsedAt = now;
+      return bestDomainMatch;
+    }
+
+    // 4. Presigned external storage URL (S3/R2/GCS/CDN) triggered right after picking a file on current page
+    var latest = fileSessions[0];
+    if (latest && latest.pageHost === pageHost && (now - latest.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
+      latest.lastUsedAt = now;
+      return latest;
+    }
+
+    return null;
+  }
+
+  function recordDomainBurst(rootDomain, sizeBytes, hasRangeOrSlice) {
+    var now = Date.now();
+    var arr = hostBurstHistory[rootDomain] || [];
     arr = arr.filter(function (entry) { return now - entry.ts <= CHUNK_BURST_WINDOW_MS; });
     arr.push({ ts: now, size: sizeBytes, range: !!hasRangeOrSlice });
-    hostBurstHistory[host] = arr;
+    hostBurstHistory[rootDomain] = arr;
     return arr.length >= 2 || !!hasRangeOrSlice;
   }
 
+  function getOrCreateDomainFallbackSession(targetHost, rootDomain) {
+    var now = Date.now();
+    var existing = domainFallbackSessions[rootDomain];
+    if (existing && (now - existing.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
+      existing.lastUsedAt = now;
+      return existing;
+    }
+    var created = {
+      sessionId: nextSessionId('blobburst'),
+      realFileName: targetHost + '_upload_' + Math.floor(now / 1000) + '.bin',
+      totalSizeBytes: 0,
+      lastUsedAt: now
+    };
+    domainFallbackSessions[rootDomain] = created;
+    return created;
+  }
+
   // ---------------------------------------------------------------------------
-  // 0. Track File.prototype.slice() / Blob.prototype.slice() via Reflect.apply
+  // 0B. Track File.prototype.slice() / Blob.prototype.slice() via Reflect.apply
   // ---------------------------------------------------------------------------
   try {
     if (sliceMetaMap && typeof Blob !== 'undefined' && Blob.prototype && typeof Blob.prototype.slice === 'function') {
@@ -113,6 +439,9 @@
           var parentMeta = sliceMetaMap.get(this);
           var isFile = typeof File !== 'undefined' && this instanceof File;
           if (isFile || parentMeta) {
+            if (isFile && this.name && !isGenericBlobName(this.name)) {
+              registerSelectedFileList([this]);
+            }
             var baseStart = parentMeta ? parentMeta.sliceStart : 0;
             var totalParentSize = parentMeta ? parentMeta.parentSize : (this.size || 0);
             var s = typeof start === 'number'
@@ -123,7 +452,7 @@
               : this.size;
             var len = Math.max(0, e - s);
             sliceMetaMap.set(sliced, {
-              parentName: parentMeta ? parentMeta.parentName : (this.name || 'upload.bin'),
+              parentName: parentMeta ? parentMeta.parentName : (this.name || ''),
               parentSize: totalParentSize,
               parentType: parentMeta ? parentMeta.parentType : (this.type || 'application/octet-stream'),
               parentLastModified: parentMeta ? parentMeta.parentLastModified : (this.lastModified || 0),
@@ -171,7 +500,7 @@
     }
     var totalSize = blob.size || 0;
     var blobToken = bridge.beginBlobTransfer(
-      fileName || 'blob.bin',
+      fileName || 'upload.bin',
       mimeType || blob.type || 'application/octet-stream',
       totalSize,
       parentKey || '',
@@ -205,40 +534,54 @@
     return pumpNext();
   }
 
-  function resolveFileOrBlobToNativeToken(fileOrBlob, fallbackName, host) {
+  function resolveFileOrBlobToNativeToken(fileOrBlob, fallbackName, absUrl) {
     var bridge = getBridge();
     if (!bridge) return Promise.resolve(null);
 
+    var host = extractHost(absUrl);
     var isFile = typeof File !== 'undefined' && fileOrBlob instanceof File;
     var sliceMeta = sliceMetaMap ? sliceMetaMap.get(fileOrBlob) : null;
-    var name = isFile ? (fileOrBlob.name || fallbackName || 'upload.bin') :
-      (sliceMeta ? sliceMeta.parentName : (fallbackName || 'blob.bin'));
+    var rawName = isFile ? (fileOrBlob.name || '') : (sliceMeta ? (sliceMeta.parentName || '') : '');
     var size = fileOrBlob.size || 0;
-    var type = fileOrBlob.type || (sliceMeta ? sliceMeta.parentType : 'application/octet-stream');
+    var matchedSession = findMatchingFileSession(absUrl, rawName, size, sliceMeta);
+
+    var resolvedDisplayName = !isGenericBlobName(rawName)
+      ? rawName
+      : (matchedSession
+          ? matchedSession.realFileName
+          : (!isGenericBlobName(fallbackName) ? fallbackName : (host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin')));
+
+    var type = fileOrBlob.type ||
+      (sliceMeta && sliceMeta.parentType) ||
+      (matchedSession && matchedSession.mimeType) ||
+      'application/octet-stream';
     var lastMod = isFile ? (fileOrBlob.lastModified || 0) : (sliceMeta ? sliceMeta.parentLastModified : 0);
 
-    // 1. Full File -> O(1) zero-copy native FD match
-    if (isFile && !sliceMeta) {
+    // 1. Full real File -> O(1) zero-copy native FD match
+    if (isFile && !sliceMeta && !isGenericBlobName(rawName)) {
       try {
-        var matchedToken = bridge.matchSelectedFile(name, size, type, lastMod);
+        var matchedToken = bridge.matchSelectedFile(rawName, size, type, lastMod);
         if (matchedToken) {
           return Promise.resolve({
             token: matchedToken,
-            fileName: name,
+            fileName: resolvedDisplayName,
+            wireFileName: rawName,
             sizeBytes: size,
             mimeType: type,
             sliceStart: 0,
             sliceLength: size,
-            parentTotalBytes: size,
+            parentTotalBytes: matchedSession ? Math.max(matchedSession.totalSizeBytes, size) : size,
             isSliceOfParentFd: false,
-            sliceMeta: null
+            isGenericBlob: false,
+            sliceMeta: null,
+            fileSession: matchedSession
           });
         }
       } catch (e) {}
     }
 
     // 2. File.prototype.slice() chunk -> stream [sliceStart..sliceStart+sliceLength) from native FD
-    if (sliceMeta) {
+    if (sliceMeta && sliceMeta.parentName && !isGenericBlobName(sliceMeta.parentName)) {
       try {
         var parentToken = bridge.matchSelectedFile(
           sliceMeta.parentName,
@@ -249,27 +592,32 @@
         if (parentToken) {
           return Promise.resolve({
             token: parentToken,
-            fileName: sliceMeta.parentName,
+            fileName: resolvedDisplayName,
+            wireFileName: sliceMeta.parentName,
             sizeBytes: size,
             mimeType: sliceMeta.parentType || type,
             sliceStart: sliceMeta.sliceStart,
             sliceLength: size,
-            parentTotalBytes: sliceMeta.parentSize,
+            parentTotalBytes: Math.max(sliceMeta.parentSize || 0, matchedSession ? matchedSession.totalSizeBytes : 0, size),
             isSliceOfParentFd: true,
-            sliceMeta: sliceMeta
+            isGenericBlob: false,
+            sliceMeta: sliceMeta,
+            fileSession: matchedSession
           });
         }
       } catch (e) {}
     }
 
-    // 3. Dynamically generated / WebCrypto-encrypted Blob -> stream cleanly to native cache FD
-    var parentKey = sliceMeta
-      ? (host + '::' + sliceMeta.parentName + '::' + sliceMeta.parentSize)
-      : (host + '::' + name + '::' + size);
+    // 3. Dynamically generated / WebCrypto-encrypted Blob (e.g. Proton Drive 4 MB blocks)
+    var isGeneric = isGenericBlobName(rawName);
+    var wireName = (isFile && fileOrBlob.name) ? fileOrBlob.name : (isGeneric ? 'blob' : resolvedDisplayName);
+    var parentKey = matchedSession
+      ? matchedSession.sessionId
+      : (extractRootDomain(host) + '::' + resolvedDisplayName + '::' + (sliceMeta ? sliceMeta.parentSize : size));
 
     return streamBlobToNative(
       fileOrBlob,
-      name,
+      resolvedDisplayName,
       type,
       parentKey,
       0,
@@ -278,14 +626,21 @@
       if (!blobToken) return null;
       return {
         token: blobToken,
-        fileName: name,
+        fileName: resolvedDisplayName,
+        wireFileName: wireName,
         sizeBytes: size,
         mimeType: type,
         sliceStart: 0,
         sliceLength: size,
-        parentTotalBytes: sliceMeta ? sliceMeta.parentSize : size,
+        parentTotalBytes: Math.max(
+          matchedSession ? matchedSession.totalSizeBytes : 0,
+          sliceMeta ? sliceMeta.parentSize : 0,
+          size
+        ),
         isSliceOfParentFd: false,
-        sliceMeta: sliceMeta
+        isGenericBlob: isGeneric,
+        sliceMeta: sliceMeta,
+        fileSession: matchedSession
       };
     });
   }
@@ -315,17 +670,24 @@
     var keys = Object.keys(headersMap || {});
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i].toLowerCase();
-      if (k === 'content-range' || k === 'tus-resumable' || k === 'upload-offset' || k === 'x-chunk-index') {
+      if (k === 'content-range' ||
+          k === 'tus-resumable' ||
+          k === 'upload-offset' ||
+          k === 'upload-length' ||
+          k === 'x-chunk-index' ||
+          k === 'x-upload-content-length') {
         return true;
       }
     }
     return false;
   }
 
-  function detectContentRangeTotal(headersMap) {
+  function detectContentRangeOrTusTotal(headersMap) {
     var keys = Object.keys(headersMap || {});
+    var tusLength = 0;
     for (var i = 0; i < keys.length; i++) {
-      if (keys[i].toLowerCase() === 'content-range') {
+      var lk = keys[i].toLowerCase();
+      if (lk === 'content-range') {
         var val = headersMap[keys[i]];
         var match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(val);
         if (match) {
@@ -335,7 +697,12 @@
             total: match[3] === '*' ? 0 : (parseInt(match[3], 10) || 0)
           };
         }
+      } else if (lk === 'upload-length' || lk === 'x-upload-content-length') {
+        tusLength = parseInt(headersMap[keys[i]], 10) || 0;
       }
+    }
+    if (tusLength > 0) {
+      return { start: 0, end: 0, total: tusLength };
     }
     return null;
   }
@@ -350,14 +717,12 @@
       return Promise.resolve(null);
     }
 
-    var host = extractHost(absUrl);
-
     // Case A: FormData (captures metadata text fields + substantial File/Blob entries in order)
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       var entries = [];
       var fileCount = 0;
       var totalBinaryBytes = 0;
-      var hasExplicitFile = false;
+      var hasExplicitRealFile = false;
       if (typeof body.forEach === 'function') {
         body.forEach(function (value, key) {
           var isFileObj = typeof File !== 'undefined' && value instanceof File;
@@ -365,7 +730,7 @@
           if (isFileObj || isBlobObj) {
             fileCount += 1;
             totalBinaryBytes += (value.size || 0);
-            if (isFileObj) hasExplicitFile = true;
+            if (isFileObj && !isGenericBlobName(value.name)) hasExplicitRealFile = true;
             entries.push({ isFile: true, key: key, value: value });
           } else {
             entries.push({ isFile: false, key: key, value: String(value) });
@@ -373,8 +738,8 @@
         });
       }
       if (fileCount === 0) return Promise.resolve(null);
-      // Pass through small FormData encryption-key/metadata blobs (e.g., Proton key packets) untouched
-      if (!hasExplicitFile && totalBinaryBytes < BINARY_THRESHOLD_BYTES && !hasChunkedHeaders(headersMap)) {
+      // Pass through small FormData encryption-key/metadata blobs untouched
+      if (!hasExplicitRealFile && totalBinaryBytes < BINARY_THRESHOLD_BYTES && !hasChunkedHeaders(headersMap)) {
         return Promise.resolve(null);
       }
 
@@ -387,7 +752,7 @@
             orderedParts.push({ kind: 'text', name: entry.key, value: entry.value });
             return;
           }
-          return resolveFileOrBlobToNativeToken(entry.value, entry.key + '.bin', host).then(function (resolved) {
+          return resolveFileOrBlobToNativeToken(entry.value, entry.key, absUrl).then(function (resolved) {
             if (resolved) {
               if (!primaryFileInfo) primaryFileInfo = resolved;
               orderedParts.push({
@@ -395,6 +760,7 @@
                 name: entry.key,
                 token: resolved.token,
                 fileName: resolved.fileName,
+                wireFileName: resolved.wireFileName,
                 mimeType: resolved.mimeType,
                 sizeBytes: resolved.sizeBytes
               });
@@ -424,7 +790,7 @@
           ((body.size || 0) < BINARY_THRESHOLD_BYTES || ct.indexOf('application/json') >= 0 || isSmallAuthOrApiEndpoint(absUrl, headersMap))) {
         return Promise.resolve(null);
       }
-      return resolveFileOrBlobToNativeToken(body, 'upload.bin', host).then(function (resolved) {
+      return resolveFileOrBlobToNativeToken(body, '', absUrl).then(function (resolved) {
         if (!resolved) return null;
         return {
           bodyKind: 'raw_binary',
@@ -443,7 +809,7 @@
           !isSmallAuthOrApiEndpoint(absUrl, headersMap)) {
         var contentType = headersMap['Content-Type'] || headersMap['content-type'] || 'application/octet-stream';
         var wrappedBlob = new Blob([body], { type: contentType });
-        return resolveFileOrBlobToNativeToken(wrappedBlob, 'binary_chunk.bin', host).then(function (resolved) {
+        return resolveFileOrBlobToNativeToken(wrappedBlob, '', absUrl).then(function (resolved) {
           if (!resolved) return null;
           return {
             bodyKind: 'raw_binary',
@@ -459,40 +825,83 @@
 
   function buildDispatchPayload(requestId, absUrl, method, headersMap, analyzed) {
     var host = extractHost(absUrl);
-    var rangeInfo = detectContentRangeTotal(headersMap);
+    var rootDomain = extractRootDomain(host);
+    var rangeInfo = detectContentRangeOrTusTotal(headersMap);
     var primary = analyzed.primaryFile;
     var sliceMeta = primary.sliceMeta;
-    var isChunked = recordHostBurst(
-      host,
-      primary.sizeBytes,
-      hasChunkedHeaders(headersMap) || !!sliceMeta || primary.isSliceOfParentFd
-    );
+    var fileSession = primary.fileSession;
 
-    var parentFileName = sliceMeta ? sliceMeta.parentName : primary.fileName;
-    var parentTotalBytes = (rangeInfo && rangeInfo.total > 0)
+    var hasExplicitChunkCue =
+      hasChunkedHeaders(headersMap) ||
+      !!sliceMeta ||
+      primary.isSliceOfParentFd ||
+      primary.isGenericBlob ||
+      (fileSession && fileSession.totalSizeBytes > primary.sizeBytes);
+
+    var isBurst = recordDomainBurst(rootDomain, primary.sizeBytes, hasExplicitChunkCue);
+
+    var realFileName = primary.fileName;
+    var expectedTotalBytes = (rangeInfo && rangeInfo.total > 0)
       ? rangeInfo.total
-      : (primary.parentTotalBytes > 0 ? primary.parentTotalBytes : primary.sizeBytes);
+      : Math.max(
+          fileSession ? (fileSession.totalSizeBytes || 0) : 0,
+          primary.parentTotalBytes || 0,
+          primary.sizeBytes || 0
+        );
 
-    var aggregationKey = isChunked
-      ? (host + '::' + parentFileName + '::' + parentTotalBytes)
-      : '';
+    var isChunk = hasExplicitChunkCue || isBurst || (expectedTotalBytes > primary.sizeBytes);
+    var uploadSessionId = '';
+
+    if (fileSession) {
+      uploadSessionId = fileSession.sessionId;
+      realFileName = fileSession.realFileName;
+      fileSession.chunkCount += 1;
+      fileSession.bytesDispatched += (primary.sizeBytes || 0);
+      fileSession.lastUsedAt = Date.now();
+    } else if (sliceMeta && sliceMeta.parentName && !isGenericBlobName(sliceMeta.parentName)) {
+      uploadSessionId = 'slice_' + rootDomain + '::' + sliceMeta.parentName + '::' + (sliceMeta.parentSize || expectedTotalBytes);
+      realFileName = sliceMeta.parentName;
+    } else if (isChunk || primary.isGenericBlob) {
+      var fallbackSess = getOrCreateDomainFallbackSession(host, rootDomain);
+      uploadSessionId = fallbackSess.sessionId;
+      if (isGenericBlobName(realFileName)) {
+        realFileName = fallbackSess.realFileName;
+      }
+      fallbackSess.totalSizeBytes += (primary.sizeBytes || 0);
+      expectedTotalBytes = Math.max(expectedTotalBytes, fallbackSess.totalSizeBytes);
+    } else {
+      uploadSessionId = nextSessionId('single');
+    }
+
+    // Never allow raw "blob" as display filename
+    if (isGenericBlobName(realFileName)) {
+      realFileName = host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin';
+    }
 
     return {
       requestId: requestId,
+      webviewId: getWebViewId(),
+      uploadSessionId: uploadSessionId,
+      parentSessionId: uploadSessionId,
+      aggregationKey: isChunk ? uploadSessionId : '',
+      rootDomain: rootDomain,
       targetUrl: absUrl,
       method: (method || 'POST').toUpperCase(),
       bodyKind: analyzed.bodyKind,
       headers: headersMap,
       orderedParts: analyzed.orderedParts,
       fileToken: primary.token,
-      fileName: parentFileName,
+      fileName: realFileName,
+      realFileName: realFileName,
+      wireFileName: primary.wireFileName || realFileName,
       mimeType: primary.mimeType,
       chunkSizeBytes: primary.sizeBytes,
-      parentTotalBytes: parentTotalBytes,
+      parentTotalBytes: expectedTotalBytes,
+      expectedTotalBytes: expectedTotalBytes,
       sliceStart: primary.isSliceOfParentFd ? primary.sliceStart : 0,
       sliceLength: primary.sliceLength || primary.sizeBytes,
-      isChunkedSession: isChunked,
-      aggregationKey: aggregationKey,
+      isChunk: isChunk,
+      isChunkedSession: isChunk,
       origin: window.location.origin || '',
       referer: window.location.href || '',
       userAgent: navigator.userAgent || ''
@@ -581,63 +990,68 @@
   }
 
   defineSafeMethod(window, '__putAirNativeCallback', function (msg) {
-    if (!msg || !msg.requestId) return;
-    var entry = pendingRequests[msg.requestId];
-    if (!entry) return;
+    try {
+      if (!msg || !msg.requestId) return;
+      var entry = pendingRequests[msg.requestId];
+      if (!entry) return;
 
-    if (msg.event === 'progress') {
-      if (entry.type === 'xhr' && entry.xhr) {
-        var loaded = typeof msg.chunkLoaded === 'number' ? msg.chunkLoaded : (msg.loaded || 0);
-        var total = typeof msg.chunkTotal === 'number' && msg.chunkTotal > 0 ? msg.chunkTotal : (msg.total || entry.totalBytes || 0);
-        dispatchSyntheticProgress(entry.xhr, loaded, total);
-      }
-      return;
-    }
-
-    delete pendingRequests[msg.requestId];
-
-    if (msg.event === 'complete') {
-      if (entry.type === 'fetch') {
+      if (msg.event === 'progress') {
         try {
-          var status = typeof msg.status === 'number' ? msg.status : 200;
-          var respHeaders = new Headers();
-          var map = msg.headers || {};
-          Object.keys(map).forEach(function (k) {
-            try { respHeaders.append(k, String(map[k])); } catch (e) {}
-          });
-          var bodyInit = (status === 204 || status === 205 || status === 304) ? null : (msg.body || '');
-          var resp = new Response(bodyInit, {
-            status: status,
-            statusText: msg.statusText || 'OK',
-            headers: respHeaders
-          });
-          entry.resolve(resp);
-        } catch (err) {
-          entry.reject(err);
-        }
-      } else if (entry.type === 'xhr' && entry.xhr) {
-        applySyntheticXhrResponse(entry.xhr, msg);
-      }
-      return;
-    }
-
-    if (msg.event === 'error') {
-      if (entry.type === 'fetch') {
-        entry.reject(new TypeError(msg.error || 'Background upload failed'));
-      } else if (entry.type === 'xhr' && entry.xhr) {
-        try {
-          Object.defineProperty(entry.xhr, 'readyState', { configurable: true, get: function () { return 4; } });
-          Object.defineProperty(entry.xhr, 'status', { configurable: true, get: function () { return 0; } });
-          if (entry.xhr.upload) {
-            try { entry.xhr.upload.dispatchEvent(new Event('error')); } catch (e) {}
-            try { entry.xhr.upload.dispatchEvent(new Event('loadend')); } catch (e) {}
+          if (entry.type === 'xhr' && entry.xhr) {
+            var loaded = typeof msg.chunkLoaded === 'number' ? msg.chunkLoaded : (msg.loaded || 0);
+            var total = typeof msg.chunkTotal === 'number' && msg.chunkTotal > 0 ? msg.chunkTotal : (msg.total || entry.totalBytes || 0);
+            dispatchSyntheticProgress(entry.xhr, loaded, total);
           }
-          entry.xhr.dispatchEvent(new Event('readystatechange'));
-          entry.xhr.dispatchEvent(new Event('error'));
-          entry.xhr.dispatchEvent(new Event('loadend'));
         } catch (e) {}
+        return;
       }
-    }
+
+      delete pendingRequests[msg.requestId];
+      markChunkFinished(entry.sessionId, entry.isChunk);
+
+      if (msg.event === 'complete') {
+        if (entry.type === 'fetch') {
+          try {
+            var status = typeof msg.status === 'number' ? msg.status : 200;
+            var respHeaders = new Headers();
+            var map = msg.headers || {};
+            Object.keys(map).forEach(function (k) {
+              try { respHeaders.append(k, String(map[k])); } catch (e) {}
+            });
+            var bodyInit = (status === 204 || status === 205 || status === 304) ? null : (msg.body || '');
+            var resp = new Response(bodyInit, {
+              status: status,
+              statusText: msg.statusText || 'OK',
+              headers: respHeaders
+            });
+            entry.resolve(resp);
+          } catch (err) {
+            try { entry.reject(err); } catch (e2) {}
+          }
+        } else if (entry.type === 'xhr' && entry.xhr) {
+          applySyntheticXhrResponse(entry.xhr, msg);
+        }
+        return;
+      }
+
+      if (msg.event === 'error') {
+        if (entry.type === 'fetch') {
+          try { entry.reject(new TypeError(msg.error || 'Background upload failed')); } catch (e) {}
+        } else if (entry.type === 'xhr' && entry.xhr) {
+          try {
+            Object.defineProperty(entry.xhr, 'readyState', { configurable: true, get: function () { return 4; } });
+            Object.defineProperty(entry.xhr, 'status', { configurable: true, get: function () { return 0; } });
+            if (entry.xhr.upload) {
+              try { entry.xhr.upload.dispatchEvent(new Event('error')); } catch (e) {}
+              try { entry.xhr.upload.dispatchEvent(new Event('loadend')); } catch (e) {}
+            }
+            entry.xhr.dispatchEvent(new Event('readystatechange'));
+            entry.xhr.dispatchEvent(new Event('error'));
+            entry.xhr.dispatchEvent(new Event('loadend'));
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
   });
 
   // ---------------------------------------------------------------------------
@@ -656,8 +1070,8 @@
     var hasFiles = false;
     for (var i = 0; i < fileInputs.length; i++) {
       if (fileInputs[i].files && fileInputs[i].files.length > 0) {
+        registerSelectedFileList(fileInputs[i].files);
         hasFiles = true;
-        break;
       }
     }
     if (!hasFiles) return false;
@@ -675,9 +1089,11 @@
       }
       var reqId = nextRequestId();
       var payload = buildDispatchPayload(reqId, absUrl, method, {}, analyzed);
+      markChunkStarted(payload.uploadSessionId, payload.isChunk);
       var started = bridge.startUniversalUpload(JSON.stringify(payload));
-      if (!started && origFormSubmit) {
-        Reflect.apply(origFormSubmit, form, []);
+      if (!started) {
+        markChunkFinished(payload.uploadSessionId, payload.isChunk);
+        if (origFormSubmit) Reflect.apply(origFormSubmit, form, []);
       }
     }).catch(function () {
       try { if (origFormSubmit) Reflect.apply(origFormSubmit, form, []); } catch (e) {}
@@ -718,7 +1134,7 @@
       if (!xhrStateMap) return null;
       var st = xhrStateMap.get(xhr);
       if (!st) {
-        st = { method: 'POST', url: window.location.href, headers: {}, requestId: null };
+        st = { method: 'POST', url: window.location.href, headers: {}, requestId: null, sessionId: null, isChunk: false };
         xhrStateMap.set(xhr, st);
       }
       return st;
@@ -731,6 +1147,8 @@
         st.url = resolveAbsoluteUrl(url);
         st.headers = {};
         st.requestId = null;
+        st.sessionId = null;
+        st.isChunk = false;
       }
       return Reflect.apply(origXhrOpen, this, arguments);
     });
@@ -751,7 +1169,10 @@
         var bridge = getBridge();
         try { bridge && bridge.cancelInterceptedUpload(st.requestId); } catch (e) {}
         delete pendingRequests[st.requestId];
+        if (st.sessionId) markChunkFinished(st.sessionId, st.isChunk);
         st.requestId = null;
+        st.sessionId = null;
+        st.isChunk = false;
         return;
       }
       return Reflect.apply(origXhrAbort, this, arguments);
@@ -786,18 +1207,30 @@
           return;
         }
         var reqId = nextRequestId();
-        if (st) st.requestId = reqId;
+        var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
+        if (st) {
+          st.requestId = reqId;
+          st.sessionId = payload.uploadSessionId;
+          st.isChunk = !!payload.isChunk;
+        }
         pendingRequests[reqId] = {
           type: 'xhr',
           xhr: xhr,
+          sessionId: payload.uploadSessionId,
+          isChunk: !!payload.isChunk,
           totalBytes: analyzed.primaryFile.sizeBytes
         };
 
-        var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
+        markChunkStarted(payload.uploadSessionId, payload.isChunk);
         var started = bridge.startUniversalUpload(JSON.stringify(payload));
         if (!started) {
           delete pendingRequests[reqId];
-          if (st) st.requestId = null;
+          markChunkFinished(payload.uploadSessionId, payload.isChunk);
+          if (st) {
+            st.requestId = null;
+            st.sessionId = null;
+            st.isChunk = false;
+          }
           Reflect.apply(origXhrSend, xhr, args);
         }
       }).catch(function () {
@@ -860,10 +1293,13 @@
       }
       return new Promise(function (resolve, reject) {
         var reqId = nextRequestId();
+        var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
         pendingRequests[reqId] = {
           type: 'fetch',
           resolve: resolve,
           reject: reject,
+          sessionId: payload.uploadSessionId,
+          isChunk: !!payload.isChunk,
           totalBytes: analyzed.primaryFile.sizeBytes
         };
 
@@ -871,14 +1307,16 @@
           init.signal.addEventListener('abort', function () {
             try { bridge.cancelInterceptedUpload(reqId); } catch (e) {}
             delete pendingRequests[reqId];
+            markChunkFinished(payload.uploadSessionId, payload.isChunk);
             reject(new DOMException('The user aborted a request.', 'AbortError'));
           }, { once: true });
         }
 
-        var payload = buildDispatchPayload(reqId, absUrl, method, headersMap, analyzed);
+        markChunkStarted(payload.uploadSessionId, payload.isChunk);
         var started = bridge.startUniversalUpload(JSON.stringify(payload));
         if (!started) {
           delete pendingRequests[reqId];
+          markChunkFinished(payload.uploadSessionId, payload.isChunk);
           Reflect.apply(origFetch, window, [input, init]).then(resolve, reject);
         }
       });

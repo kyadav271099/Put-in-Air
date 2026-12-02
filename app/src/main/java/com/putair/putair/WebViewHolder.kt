@@ -11,6 +11,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ServiceWorkerController
@@ -31,10 +33,12 @@ import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -49,6 +53,7 @@ data class BrowserUiState(
     val currentUrl: String = "",
     val pageTitle: String = "",
     val currentHost: String = "",
+    val activeWebViewId: String = "",
     val isOnHomeScreen: Boolean = true,
     val isLoading: Boolean = false,
     val progress: Int = 100,
@@ -56,6 +61,20 @@ data class BrowserUiState(
     val canGoForward: Boolean = false,
     val siteAdblockEnabled: Boolean = true,
     val desktopMode: Boolean = false
+)
+
+/**
+ * Represents a single Chromium [WebView] tracked by [WebViewHolder] and
+ * [BackgroundUploadWebViewPool], tagged with a unique `webviewId` injected into JS as
+ * `window.__putairWebViewId`.
+ */
+class ManagedWebView(
+    val webviewId: String,
+    val webView: WebView,
+    @Volatile var currentHost: String = "",
+    @Volatile var lastObservedUrl: String = "",
+    @Volatile var parkedAtMs: Long = 0L,
+    @Volatile var lastActivityMs: Long = System.currentTimeMillis()
 )
 
 private data class RegisteredFile(
@@ -75,14 +94,16 @@ private data class BlobTempSession(
 )
 
 /**
- * Retains a single Chromium WebView instance across Compose tab switches and owns:
- * - Standard Chrome Mobile / Desktop identity (zero `; wv`, zero `Version/4.0`, clean `Sec-CH-UA`
- *   Client Hints, suppressed `X-Requested-With`, full Service Worker + WebCrypto + IndexedDB support)
- * - Real-time URL / Back / Forward state synced in onPageStarted, onPageFinished, and doUpdateVisitedHistory
- * - Clean Home Screen <-> WebView back-stack navigation (handling about:blank cleanly)
- * - Persistent per-site AdBlock enforcement in both shouldInterceptRequest and cosmetic injection
- * - Zero-copy ParcelFileDescriptor + slice offset handoff for spacebyte.in and every modern upload site
- * - Background JS keep-alive (onResume/resumeTimers) while UploadForegroundService is active
+ * Retains the foreground Chromium [WebView] AND manages `BackgroundUploadWebViewPool`:
+ * - Every `WebView` gets a unique `webviewId` injected at `DOCUMENT_START` (`window.__putairWebViewId`).
+ * - When navigating to a new host (or Home/Favorite) while `NativeBridge.isJsSessionActive(activeWebViewId)`
+ *   is true, the active `WebView` is parked into `parkedWebViews` (capped at 2 concurrent instances,
+ *   mounted in a hidden zero-alpha non-interactive `Box` in `MainActivity.kt` with `onResume()` and
+ *   `resumeTimers()` active) and a fresh foreground `WebView` is swapped in immediately.
+ * - Full-file native Rust `fd` uploads run decoupled in Rust, so navigating away without an active
+ *   JS chunker simply reuses the current `WebView` without parking.
+ * - Automatically destroys parked `WebView` instances on `WEBVIEW_SESSION_DONE(webviewId)` from Rust
+ *   or after a 5-minute idle safety timeout so zero memory leaks remain on Android 17.
  */
 class WebViewHolder(private val appContext: Context) {
 
@@ -92,9 +113,17 @@ class WebViewHolder(private val appContext: Context) {
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
-    @Volatile
-    var webViewInstance: WebView? = null
-        private set
+    private val _activeWebView = MutableStateFlow<ManagedWebView?>(null)
+    val activeWebView: StateFlow<ManagedWebView?> = _activeWebView.asStateFlow()
+
+    private val _parkedWebViews = MutableStateFlow<List<ManagedWebView>>(emptyList())
+    val parkedWebViews: StateFlow<List<ManagedWebView>> = _parkedWebViews.asStateFlow()
+
+    private val _poolNotice = MutableStateFlow<String?>(null)
+    val poolNotice: StateFlow<String?> = _poolNotice.asStateFlow()
+
+    val webViewInstance: WebView?
+        get() = _activeWebView.value?.webView
 
     @Volatile
     var currentFaviconBitmap: Bitmap? = null
@@ -110,7 +139,7 @@ class WebViewHolder(private val appContext: Context) {
     private var captchaBaselineCookieHash: Int? = null
 
     @Volatile
-    private var lastObservedPageUrl: String = ""
+    private var isBrowserTabVisible: Boolean = false
 
     private val selectedFiles = ConcurrentHashMap<String, RegisteredFile>()
     private val blobTempFiles = ConcurrentHashMap<String, File>()
@@ -123,12 +152,28 @@ class WebViewHolder(private val appContext: Context) {
                 applyProxyOverride(enabled)
             }
         }
-        // Replay Rust/C++20 upload progress & real HTTP responses back into webpage fetch/XHR
+        // Replay Rust/C++20 upload progress & real HTTP responses to the EXACT originating WebView
         scope.launch {
             NativeBridge.jsReplayEvents.collect { ev ->
-                val wv = webViewInstance ?: return@collect
+                val target = findManagedWebViewById(ev.webviewId) ?: _activeWebView.value ?: return@collect
+                target.lastActivityMs = System.currentTimeMillis()
                 val js = "window.__putAirNativeCallback && window.__putAirNativeCallback(${ev.rawJson});"
-                wv.post { wv.evaluateJavascript(js, null) }
+                target.webView.post {
+                    runCatching { target.webView.evaluateJavascript(js, null) }
+                }
+            }
+        }
+        // Immediately destroy parked background WebViews once Rust reports WEBVIEW_SESSION_DONE
+        scope.launch {
+            NativeBridge.webviewSessionDoneEvents.collect { doneWebViewId ->
+                reclaimParkedWebView(doneWebViewId)
+            }
+        }
+        // 5-minute idle safety janitor guaranteeing parked WebViews never leak RAM
+        scope.launch {
+            while (isActive) {
+                delay(JANITOR_SWEEP_INTERVAL_MS)
+                sweepIdleParkedWebViews()
             }
         }
         // Snapshot cookie fingerprint whenever a CAPTCHA challenge pauses an upload
@@ -151,10 +196,27 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    fun isCreated(): Boolean = webViewInstance != null
+    fun isCreated(): Boolean = _activeWebView.value != null
+
+    fun hasParkedSessions(): Boolean = _parkedWebViews.value.isNotEmpty()
+
+    fun dismissPoolNotice() {
+        _poolNotice.value = null
+    }
 
     fun setFileChooserDelegate(delegate: ((ValueCallback<Array<Uri>>) -> Boolean)?) {
         fileChooserDelegate = delegate
+    }
+
+    /**
+     * Tracks whether the foreground Browser WebView surface is visible so it stays
+     * `View.VISIBLE` (never throttled by Chromium) while ignoring touches when obscured.
+     */
+    fun setBrowserTabVisible(visible: Boolean) {
+        isBrowserTabVisible = visible
+        if (visible) {
+            ensureActiveForBackgroundUpload()
+        }
     }
 
     fun registerPickedUris(uris: List<Uri>) {
@@ -170,43 +232,80 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    fun getOrCreateWebView(): WebView {
-        webViewInstance?.let { return it }
-        return createWebView().also { created ->
-            webViewInstance = created
-            applyProxyOverride(NativeBridge.torEnabled.value)
-        }
+    fun getOrCreateManagedWebView(): ManagedWebView {
+        _activeWebView.value?.let { return it }
+        return createAndActivateFreshWebView()
     }
 
+    fun getOrCreateWebView(): WebView = getOrCreateManagedWebView().webView
+
+    /**
+     * Zero-interruption navigation:
+     * - Checks `NativeBridge.isJsSessionActive(activeWebViewId)` before leaving the current host.
+     * - If true, parks the active WebView into `BackgroundUploadWebViewPool` (kept alive in a
+     *   hidden non-interactive Box in `MainActivity.kt`) and immediately swaps in a fresh
+     *   foreground WebView for the new website.
+     * - If false (including full-file Rust `fd` uploads already decoupled from JS), reuses the
+     *   current WebView seamlessly.
+     */
     fun openUrl(rawUrl: String) {
         val clean = sanitizeBrowserUrl(rawUrl)
-        val wv = getOrCreateWebView()
+        val targetHost = NativeBridge.normalizeHost(clean)
+        val current = _activeWebView.value
+
+        val shouldParkForNewHost = current != null &&
+            current.currentHost.isNotEmpty() &&
+            !current.currentHost.equals(targetHost, ignoreCase = true) &&
+            NativeBridge.isJsSessionActive(current.webviewId)
+
+        val targetManaged = if (shouldParkForNewHost && current != null) {
+            parkAndSwapForegroundWebView(current)
+        } else {
+            getOrCreateManagedWebView()
+        }
+
+        val wv = targetManaged.webView
         if (_uiState.value.isOnHomeScreen) {
             cameFromHome = true
         }
-        val host = NativeBridge.normalizeHost(clean)
-        lastObservedPageUrl = clean
+        targetManaged.currentHost = targetHost
+        targetManaged.lastObservedUrl = clean
+        targetManaged.lastActivityMs = System.currentTimeMillis()
         currentFaviconBitmap = null
+
         _uiState.update {
             it.copy(
                 currentUrl = clean,
-                currentHost = host,
+                currentHost = targetHost,
+                activeWebViewId = targetManaged.webviewId,
                 isOnHomeScreen = false,
                 isLoading = true,
                 progress = 10,
                 canGoBack = wv.canGoBack() || cameFromHome,
                 canGoForward = wv.canGoForward(),
-                siteAdblockEnabled = NativeBridge.isSiteAdblockEnabled(host)
+                siteAdblockEnabled = NativeBridge.isSiteAdblockEnabled(targetHost)
             )
         }
         wv.loadUrl(clean)
     }
 
+    /**
+     * Navigates to the Speed Dial Home Screen. If the current WebView has an active JS-chunked
+     * upload, parks it immediately into `BackgroundUploadWebViewPool` and prepares a clean
+     * foreground WebView so opening any favorite starts cleanly with zero upload interruption.
+     */
     fun openHome() {
-        val wv = webViewInstance
+        val current = _activeWebView.value
+        val activeAfter = if (current != null && NativeBridge.isJsSessionActive(current.webviewId)) {
+            parkAndSwapForegroundWebView(current)
+        } else {
+            current
+        }
+        val wv = activeAfter?.webView
         currentFaviconBitmap = null
         _uiState.update {
             it.copy(
+                activeWebViewId = activeAfter?.webviewId.orEmpty(),
                 isOnHomeScreen = true,
                 isLoading = false,
                 progress = 100,
@@ -220,10 +319,23 @@ class WebViewHolder(private val appContext: Context) {
         val state = _uiState.value
         if (state.isOnHomeScreen) return false
 
-        val wv = webViewInstance
+        val managed = _activeWebView.value
+        val wv = managed?.webView
         if (wv != null && canGoBackToRealPage(wv)) {
+            if (NativeBridge.isJsSessionActive(managed.webviewId)) {
+                val list = wv.copyBackForwardList()
+                val prevUrl = list.getItemAtIndex(list.currentIndex - 1)?.url.orEmpty()
+                val prevHost = NativeBridge.normalizeHost(prevUrl)
+                if (prevUrl.startsWith("http") &&
+                    prevHost.isNotEmpty() &&
+                    !prevHost.equals(managed.currentHost, ignoreCase = true)
+                ) {
+                    openUrl(prevUrl)
+                    return true
+                }
+            }
             wv.goBack()
-            syncNavigationState(wv, wv.url)
+            syncNavigationState(managed, wv.url)
             return true
         }
 
@@ -236,16 +348,20 @@ class WebViewHolder(private val appContext: Context) {
 
     fun goForward(): Boolean {
         val state = _uiState.value
-        val wv = webViewInstance ?: return false
+        val managed = _activeWebView.value ?: return false
+        val wv = managed.webView
 
         if (state.isOnHomeScreen && hasRealCurrentPage(wv)) {
             val url = wv.url.orEmpty()
             val host = NativeBridge.normalizeHost(url)
+            managed.currentHost = host
+            managed.lastObservedUrl = url
             _uiState.update {
                 it.copy(
                     isOnHomeScreen = false,
                     currentUrl = url,
                     currentHost = host,
+                    activeWebViewId = managed.webviewId,
                     canGoBack = canGoBackToRealPage(wv) || cameFromHome,
                     canGoForward = wv.canGoForward(),
                     siteAdblockEnabled = NativeBridge.isSiteAdblockEnabled(host)
@@ -256,7 +372,7 @@ class WebViewHolder(private val appContext: Context) {
 
         if (wv.canGoForward()) {
             wv.goForward()
-            syncNavigationState(wv, wv.url)
+            syncNavigationState(managed, wv.url)
             return true
         }
         return false
@@ -273,10 +389,6 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    /**
-     * Switches between standard Chrome Mobile and Chrome Desktop identity (both User-Agent
-     * and Sec-CH-UA Client Hints) and reloads the active page cleanly.
-     */
     fun setDesktopMode(enabled: Boolean) {
         if (_uiState.value.desktopMode == enabled) return
         _uiState.update { it.copy(desktopMode = enabled) }
@@ -289,10 +401,6 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    /**
-     * Toggles per-site AdBlock persistently in Rust SQLite and immediately reloads
-     * the page. Never auto-resets on reload, redirect, or app restart.
-     */
     fun toggleCurrentSiteAdblock(enabled: Boolean) {
         val host = _uiState.value.currentHost
         if (host.isEmpty()) return
@@ -304,17 +412,117 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     /**
-     * Tier-3 Keep-Alive invoked by UploadForegroundService while uploads are active
-     * so JS chunk upload loops (like spacebyte.in) do not freeze when app is backgrounded.
+     * Keeps BOTH the active foreground WebView AND every parked background upload WebView
+     * resumed (`View.VISIBLE`, `onResume()`, `resumeTimers()`) so Chromium never throttles
+     * active JS/WebWorker chunking loops across tab switches, navigation, or screen-off.
      */
-    fun setBackgroundKeepAlive(active: Boolean) {
-        if (!active) return
+    fun ensureActiveForBackgroundUpload() {
         mainHandler.post {
-            val wv = webViewInstance ?: return@post
-            runCatching {
-                wv.onResume()
-                wv.resumeTimers()
+            _activeWebView.value?.webView?.let { resumeWebViewSafe(it) }
+            _parkedWebViews.value.forEach { parked ->
+                resumeWebViewSafe(parked.webView)
             }
+        }
+    }
+
+    fun setBackgroundKeepAlive(active: Boolean) {
+        if (active) {
+            ensureActiveForBackgroundUpload()
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun parkAndSwapForegroundWebView(toPark: ManagedWebView): ManagedWebView {
+        val now = System.currentTimeMillis()
+        toPark.parkedAtMs = now
+        toPark.lastActivityMs = now
+
+        // Permanently block touch events on parked WebViews while keeping their renderer active
+        toPark.webView.setOnTouchListener { _, _ -> true }
+        resumeWebViewSafe(toPark.webView)
+
+        val currentParked = _parkedWebViews.value.toMutableList()
+        if (currentParked.size >= MAX_PARKED_WEBVIEWS) {
+            // Prefer recycling an idle parked WebView first; otherwise recycle the oldest one
+            val idleIdx = currentParked.indexOfFirst { !NativeBridge.isJsSessionActive(it.webviewId) }
+            val evictIdx = if (idleIdx >= 0) idleIdx else 0
+            val evicted = currentParked.removeAt(evictIdx)
+            val hostLabel = evicted.currentHost.ifBlank { "previous site" }
+            _poolNotice.value = if (idleIdx >= 0) {
+                "Background upload pool full (max $MAX_PARKED_WEBVIEWS). Freed finished session from $hostLabel."
+            } else {
+                "Background upload pool limit ($MAX_PARKED_WEBVIEWS) reached. Recycled oldest session from $hostLabel."
+            }
+            destroyWebViewOnMain(evicted.webView)
+        }
+
+        if (currentParked.none { it.webviewId == toPark.webviewId }) {
+            currentParked.add(toPark)
+        }
+        _parkedWebViews.value = currentParked
+
+        UploadForegroundService.ensureRunning(appContext)
+        return createAndActivateFreshWebView()
+    }
+
+    private fun createAndActivateFreshWebView(): ManagedWebView {
+        val created = createManagedWebView()
+        _activeWebView.value = created
+        _uiState.update { it.copy(activeWebViewId = created.webviewId) }
+        applyProxyOverride(NativeBridge.torEnabled.value)
+        return created
+    }
+
+    private fun findManagedWebViewById(webviewId: String): ManagedWebView? {
+        if (webviewId.isBlank()) return null
+        _activeWebView.value?.takeIf { it.webviewId == webviewId }?.let { return it }
+        return _parkedWebViews.value.firstOrNull { it.webviewId == webviewId }
+    }
+
+    private fun reclaimParkedWebView(webviewId: String) {
+        if (webviewId.isBlank()) return
+        val current = _parkedWebViews.value
+        val target = current.firstOrNull { it.webviewId == webviewId } ?: return
+        _parkedWebViews.value = current.filterNot { it.webviewId == webviewId }
+        destroyWebViewOnMain(target.webView)
+    }
+
+    private fun sweepIdleParkedWebViews() {
+        val now = System.currentTimeMillis()
+        val current = _parkedWebViews.value
+        if (current.isEmpty()) return
+
+        val toReclaim = current.filter { parked ->
+            val idleMs = now - parked.lastActivityMs
+            val isJsActive = NativeBridge.isJsSessionActive(parked.webviewId)
+            (!isJsActive && idleMs >= IDLE_RECLAIM_GRACE_MS) || idleMs >= PARKED_IDLE_TIMEOUT_MS
+        }
+        if (toReclaim.isEmpty()) return
+
+        val reclaimIds = toReclaim.map { it.webviewId }.toSet()
+        _parkedWebViews.value = current.filterNot { it.webviewId in reclaimIds }
+        toReclaim.forEach { destroyWebViewOnMain(it.webView) }
+    }
+
+    private fun destroyWebViewOnMain(webView: WebView) {
+        mainHandler.post {
+            runCatching {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                webView.removeAllViews()
+                webView.destroy()
+            }
+        }
+    }
+
+    private fun resumeWebViewSafe(webView: WebView) {
+        runCatching {
+            if (webView.visibility != View.VISIBLE) {
+                webView.visibility = View.VISIBLE
+            }
+            webView.onResume()
+            webView.resumeTimers()
         }
     }
 
@@ -333,7 +541,7 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     private fun syncNavigationState(
-        view: WebView?,
+        managed: ManagedWebView,
         url: String?,
         isLoading: Boolean? = null,
         progress: Int? = null,
@@ -341,16 +549,25 @@ class WebViewHolder(private val appContext: Context) {
     ) {
         val safeUrl = url?.takeIf { it.isNotBlank() && it != "about:blank" } ?: return
         val host = NativeBridge.normalizeHost(safeUrl)
-        lastObservedPageUrl = safeUrl
-        // Read persisted site setting — NEVER overwrite or auto-reset it!
+        managed.currentHost = host
+        managed.lastObservedUrl = safeUrl
+        managed.lastActivityMs = System.currentTimeMillis()
+
+        // Only mutate foreground Browser toolbar state if this WebView is currently active
+        if (_activeWebView.value?.webviewId != managed.webviewId) {
+            return
+        }
+
+        val view = managed.webView
         val siteEnabled = NativeBridge.isSiteAdblockEnabled(host)
-        val backAvailable = (view != null && canGoBackToRealPage(view)) || cameFromHome
-        val forwardAvailable = view?.canGoForward() == true
+        val backAvailable = canGoBackToRealPage(view) || cameFromHome
+        val forwardAvailable = view.canGoForward()
 
         _uiState.update { prev ->
             prev.copy(
                 currentUrl = safeUrl,
                 currentHost = host,
+                activeWebViewId = managed.webviewId,
                 pageTitle = title?.takeIf { it.isNotBlank() } ?: prev.pageTitle,
                 isOnHomeScreen = false,
                 isLoading = isLoading ?: prev.isLoading,
@@ -392,7 +609,6 @@ class WebViewHolder(private val appContext: Context) {
 
     private fun injectCosmeticsIfSiteEnabled(view: WebView?, pageUrl: String) {
         if (!pageUrl.startsWith("http")) return
-        // Respect persisted per-site OFF setting strictly!
         if (!NativeBridge.isSiteAdblockEnabled(pageUrl)) return
         val cosmetic = NativeBridge.adblockCosmetic(pageUrl)
         if (cosmetic.hideSelectors.isNotEmpty() || cosmetic.injectedScript.isNotEmpty()) {
@@ -405,12 +621,6 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    /**
-     * Strips Android WebView fingerprints (`; wv`, `Version/4.0`) from the system Chromium
-     * User-Agent, aligns `Sec-CH-UA` Client Hints to standard Google Chrome / Chromium brands,
-     * and suppresses `X-Requested-With` so modern web apps (Proton Drive, Mega, Google Drive)
-     * never reject the browser as an unsupported WebView.
-     */
     private fun applyChromeIdentity(settings: WebSettings, desktopMode: Boolean) {
         val defaultUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }
             .getOrDefault("Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36")
@@ -484,11 +694,21 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(): WebView {
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun createManagedWebView(): ManagedWebView {
         configureServiceWorkers()
 
+        val webviewId = "wv_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val webView = WebView(appContext)
+        val managed = ManagedWebView(webviewId = webviewId, webView = webView)
+        webView.visibility = View.VISIBLE
+
+        // Prevent touches from leaking into obscured or parked WebViews
+        webView.setOnTouchListener { _, _ ->
+            val isActive = _activeWebView.value?.webviewId == webviewId
+            !isActive || !isBrowserTabVisible
+        }
+
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -508,13 +728,15 @@ class WebViewHolder(private val appContext: Context) {
 
         applyChromeIdentity(settings, desktopMode = _uiState.value.desktopMode)
 
-        // Enable cookies + cross-subdomain SSO cookies (e.g., account.proton.me <-> drive.proton.me)
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, true)
 
-        // Inject Brave Shields shim + Universal Upload Hook at DOCUMENT_START on main frame + all iframes
+        // Inject unique window.__putairWebViewId BEFORE Brave Shields & Universal Upload Hook
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            val idBootstrapJs = "window.__putairWebViewId = ${JSONObject.quote(webviewId)};"
+            WebViewCompat.addDocumentStartJavaScript(webView, idBootstrapJs, setOf("*"))
+
             val shieldsJs = readAssetText("brave_shields_shim.js")
             val uploadHookJs = readAssetText("universal_upload_hook.js")
             if (shieldsJs.isNotEmpty()) {
@@ -525,9 +747,20 @@ class WebViewHolder(private val appContext: Context) {
             }
         }
 
-        // Thin JS Bridge handing chosen files & dynamic blobs directly to C++20/Rust
+        // Thin JS Bridge forwarding uploads & heartbeats tagged with this WebView's unique ID
         webView.addJavascriptInterface(
             object {
+                @JavascriptInterface
+                fun onWebUploadHeartbeat(jsWebViewId: String, sessionId: String, activeCount: Int) {
+                    val resolvedWvid = jsWebViewId.ifBlank { webviewId }
+                    managed.lastActivityMs = System.currentTimeMillis()
+                    NativeBridge.onWebUploadHeartbeat(resolvedWvid, sessionId, activeCount)
+                    if (activeCount > 0) {
+                        ensureActiveForBackgroundUpload()
+                        UploadForegroundService.ensureRunning(appContext)
+                    }
+                }
+
                 @JavascriptInterface
                 fun matchSelectedFile(name: String, size: Long, mime: String, lastModified: Long): String {
                     val exact = selectedFiles.values.firstOrNull {
@@ -546,6 +779,7 @@ class WebViewHolder(private val appContext: Context) {
                     sliceStart: Long,
                     sliceEnd: Long
                 ): String {
+                    managed.lastActivityMs = System.currentTimeMillis()
                     return runCatching {
                         val token = "blob_${UUID.randomUUID()}"
                         val dir = File(appContext.cacheDir, "putair_blobs").apply { mkdirs() }
@@ -581,6 +815,7 @@ class WebViewHolder(private val appContext: Context) {
 
                 @JavascriptInterface
                 fun startUniversalUpload(payloadJson: String): Boolean {
+                    managed.lastActivityMs = System.currentTimeMillis()
                     val payload = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
                     val targetUrl = payload.optString("targetUrl")
                     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return false
@@ -642,18 +877,42 @@ class WebViewHolder(private val appContext: Context) {
                         headersObj.put("Referer", referer)
                     }
 
+                    val resolvedWebViewId = payload.optString("webviewId").ifBlank { webviewId }
+                    val parentSessionId = payload.optString("uploadSessionId")
+                        .ifBlank { payload.optString("parentSessionId") }
+                        .ifBlank { payload.optString("aggregationKey") }
+                    val realFileName = payload.optString("realFileName")
+                        .ifBlank { payload.optString("fileName", "upload.bin") }
+                    val wireFileName = payload.optString("wireFileName")
+                        .ifBlank { realFileName }
+                    val expectedTotal = payload.optLong(
+                        "expectedTotalBytes",
+                        payload.optLong("parentTotalBytes", fullFileSize)
+                    )
+                    val isChunk = payload.optBoolean(
+                        "isChunk",
+                        payload.optBoolean("isChunkedSession", false)
+                    )
+
                     val nativeReq = JSONObject()
                         .put("request_id", payload.optString("requestId"))
-                        .put("aggregation_key", payload.optString("aggregationKey"))
+                        .put("webview_id", resolvedWebViewId)
+                        .put("parent_session_id", parentSessionId)
+                        .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
+                        .put("root_domain", payload.optString("rootDomain"))
                         .put("target_url", targetUrl)
                         .put("method", payload.optString("method", "POST"))
                         .put("body_kind", payload.optString("bodyKind", "multipart"))
                         .put("file_field_name", fileFieldName)
-                        .put("file_name", payload.optString("fileName", "upload.bin"))
+                        .put("file_name", realFileName)
+                        .put("real_file_name", realFileName)
+                        .put("wire_file_name", wireFileName)
                         .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
                         .put("file_size_bytes", sliceLength)
-                        .put("parent_total_bytes", payload.optLong("parentTotalBytes", fullFileSize))
+                        .put("parent_total_bytes", expectedTotal)
+                        .put("expected_total_bytes", expectedTotal)
                         .put("slice_start", sliceStart)
+                        .put("is_chunk", isChunk)
                         .put("headers", headersObj)
                         .put("text_parts", textParts)
                         .put("cookies", cookies)
@@ -661,6 +920,7 @@ class WebViewHolder(private val appContext: Context) {
 
                     val uploadId = NativeBridge.startUpload(nativeReq, pfd)
                     if (uploadId != null) {
+                        ensureActiveForBackgroundUpload()
                         UploadForegroundService.ensureRunning(appContext)
                         return true
                     }
@@ -682,24 +942,29 @@ class WebViewHolder(private val appContext: Context) {
                 val u = view?.url
                 if (!u.isNullOrBlank() && u != "about:blank") {
                     syncNavigationState(
-                        view = view,
+                        managed = managed,
                         url = u,
                         isLoading = newProgress < 100,
                         progress = newProgress,
-                        title = view?.title
+                        title = view.title
                     )
                 }
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
-                if (!title.isNullOrBlank() && !_uiState.value.isOnHomeScreen) {
+                if (_activeWebView.value?.webviewId == managed.webviewId &&
+                    !title.isNullOrBlank() &&
+                    !_uiState.value.isOnHomeScreen
+                ) {
                     _uiState.update { it.copy(pageTitle = title) }
                 }
             }
 
             override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
                 if (icon != null) {
-                    currentFaviconBitmap = icon
+                    if (_activeWebView.value?.webviewId == managed.webviewId) {
+                        currentFaviconBitmap = icon
+                    }
                     val pageUrl = view?.url.orEmpty()
                     if (pageUrl.startsWith("http")) {
                         val host = NativeBridge.normalizeHost(pageUrl)
@@ -731,8 +996,14 @@ class WebViewHolder(private val appContext: Context) {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                if (favicon != null) currentFaviconBitmap = favicon
-                syncNavigationState(view = view, url = url, isLoading = true, progress = 15)
+                view?.evaluateJavascript(
+                    "window.__putairWebViewId = ${JSONObject.quote(webviewId)};",
+                    null
+                )
+                if (favicon != null && _activeWebView.value?.webviewId == managed.webviewId) {
+                    currentFaviconBitmap = favicon
+                }
+                syncNavigationState(managed = managed, url = url, isLoading = true, progress = 15)
                 if (!url.isNullOrBlank()) {
                     injectCosmeticsIfSiteEnabled(view, url)
                 }
@@ -741,7 +1012,7 @@ class WebViewHolder(private val appContext: Context) {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 syncNavigationState(
-                    view = view,
+                    managed = managed,
                     url = url,
                     isLoading = false,
                     progress = 100,
@@ -754,7 +1025,7 @@ class WebViewHolder(private val appContext: Context) {
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                syncNavigationState(view = view, url = url)
+                syncNavigationState(managed = managed, url = url)
             }
 
             override fun shouldInterceptRequest(
@@ -766,9 +1037,8 @@ class WebViewHolder(private val appContext: Context) {
                 }
                 val url = request.url?.toString() ?: return null
                 val sourceUrl = request.requestHeaders["Referer"]?.takeIf { it.isNotBlank() }
-                    ?: lastObservedPageUrl
+                    ?: managed.lastObservedUrl
 
-                // Strictly honor persistent per-site AdBlock OFF setting
                 if (sourceUrl.isNotBlank() && !NativeBridge.isSiteAdblockEnabled(sourceUrl)) {
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -789,7 +1059,7 @@ class WebViewHolder(private val appContext: Context) {
             }
         }
 
-        return webView
+        return managed
     }
 
     private fun openTokenPfd(token: String): Pair<ParcelFileDescriptor, Long>? {
@@ -862,6 +1132,11 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     companion object {
+        const val MAX_PARKED_WEBVIEWS = 2
+        private const val PARKED_IDLE_TIMEOUT_MS = 5 * 60 * 1000L // 5-minute safety timeout
+        private const val IDLE_RECLAIM_GRACE_MS = 15_000L
+        private const val JANITOR_SWEEP_INTERVAL_MS = 30_000L
+
         private val CHROME_VERSION_REGEX = Regex("Chrome/(\\d+)(?:\\.\\d+){0,3}")
         private val WV_TOKEN_AFTER_SEMI_REGEX = Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE)
         private val WV_TOKEN_BEFORE_SEMI_REGEX = Regex("\\bwv\\s*;\\s*", RegexOption.IGNORE_CASE)

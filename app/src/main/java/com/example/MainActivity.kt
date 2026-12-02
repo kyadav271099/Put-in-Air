@@ -3,9 +3,12 @@ package com.example
 import android.content.Intent
 import android.os.Bundle
 import android.view.Choreographer
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -21,24 +25,27 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
-import androidx.navigation.NavHostController
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.PutInAirTheme
 import com.putair.putair.BrowserScreen
 import com.putair.putair.CompactBottomBar
 import com.putair.putair.DiagnosticsScreen
-import com.putair.putair.MotionSpecs
+import com.putair.putair.ManagedWebView
 import com.putair.putair.NativeBridge
 import com.putair.putair.PutAirNavRoutes
 import com.putair.putair.PutInAirApp
@@ -79,9 +86,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val app = application as? PutInAirApp
+        if (app?.isWebViewRetained() == true) {
+            app.webViewHolder.ensureActiveForBackgroundUpload()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        keepUploadsAliveIfBackgrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        keepUploadsAliveIfBackgrounded()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun keepUploadsAliveIfBackgrounded() {
+        val app = application as? PutInAirApp ?: return
+        if (NativeBridge.hasActiveUploadsOrSessions() || app.webViewHolder.hasParkedSessions()) {
+            UploadForegroundService.ensureRunning(applicationContext)
+            app.webViewHolder.ensureActiveForBackgroundUpload()
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -100,9 +133,7 @@ private fun PutInAirRoot(
     onPendingUrlConsumed: () -> Unit,
     onRequestOpenUrl: (String) -> Unit
 ) {
-    val navController = rememberNavController()
-    val backStack by navController.currentBackStackEntryAsState()
-    val currentRoute = backStack?.destination?.route ?: PutAirNavRoutes.UPLOADS
+    var currentRoute by rememberSaveable { mutableStateOf(PutAirNavRoutes.UPLOADS) }
     val tabs = PutAirNavRoutes.defaultTabs
 
     val activeUploadCountFlow = remember {
@@ -112,24 +143,18 @@ private fun PutInAirRoot(
     }
 
     LaunchedEffect(pendingUrl) {
-        if (!pendingUrl.isNullOrBlank() && currentRoute != PutAirNavRoutes.BROWSER) {
-            navController.navigate(PutAirNavRoutes.BROWSER) {
-                launchSingleTop = true
-                restoreState = true
-            }
+        if (!pendingUrl.isNullOrBlank()) {
+            currentRoute = PutAirNavRoutes.BROWSER
         }
     }
 
-    val navigateTo: (String) -> Unit = remember(navController, currentRoute) {
-        { route ->
-            if (currentRoute != route) {
-                navController.navigate(route) {
-                    popUpTo(PutAirNavRoutes.UPLOADS) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
-                }
-            }
-        }
+    // Back from secondary tabs (Diagnostics or Browser Home) returns cleanly to Uploads
+    BackHandler(enabled = currentRoute != PutAirNavRoutes.UPLOADS) {
+        currentRoute = PutAirNavRoutes.UPLOADS
+    }
+
+    val navigateTo: (String) -> Unit = remember {
+        { route -> currentRoute = route }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -156,17 +181,17 @@ private fun PutInAirRoot(
                     }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    PutInAirNavHost(
-                        navController = navController,
+                    PersistentTabCanvas(
+                        currentRoute = currentRoute,
                         pendingUrl = pendingUrl,
                         onPendingUrlConsumed = onPendingUrlConsumed,
-                        onOpenUrlInBrowser = onRequestOpenUrl
+                        onOpenUrlInBrowser = onRequestOpenUrl,
+                        onOpenUploadsTab = { currentRoute = PutAirNavRoutes.UPLOADS }
                     )
                 }
             }
         } else {
             Scaffold(
-                // Bottom bar handles navigationBarsPadding() directly for crisp flush edge-to-edge fit
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 bottomBar = {
                     CompactBottomBar(
@@ -182,11 +207,12 @@ private fun PutInAirRoot(
                         .fillMaxSize()
                         .padding(innerPadding)
                 ) {
-                    PutInAirNavHost(
-                        navController = navController,
+                    PersistentTabCanvas(
+                        currentRoute = currentRoute,
                         pendingUrl = pendingUrl,
                         onPendingUrlConsumed = onPendingUrlConsumed,
-                        onOpenUrlInBrowser = onRequestOpenUrl
+                        onOpenUrlInBrowser = onRequestOpenUrl,
+                        onOpenUploadsTab = { currentRoute = PutAirNavRoutes.UPLOADS }
                     )
                 }
             }
@@ -194,32 +220,108 @@ private fun PutInAirRoot(
     }
 }
 
+/**
+ * Keeps:
+ * 1. `ParkedWebViewsHost` (hidden zero-alpha, non-interactive `Box` layer) permanently hosting
+ *    parked background upload `WebView` instances so Chromium never freezes their JS/WebWorkers
+ *    when the user navigates to another website, opens a favorite, or switches tabs.
+ * 2. [BrowserScreen] (and its active foreground `WebView`) permanently mounted across tab switches.
+ */
 @Composable
-private fun PutInAirNavHost(
-    navController: NavHostController,
+private fun PersistentTabCanvas(
+    currentRoute: String,
     pendingUrl: String?,
     onPendingUrlConsumed: () -> Unit,
-    onOpenUrlInBrowser: (String) -> Unit
+    onOpenUrlInBrowser: (String) -> Unit,
+    onOpenUploadsTab: () -> Unit
 ) {
-    NavHost(
-        navController = navController,
-        startDestination = PutAirNavRoutes.UPLOADS,
-        enterTransition = { MotionSpecs.navEnterTransition },
-        exitTransition = { MotionSpecs.navExitTransition },
-        popEnterTransition = { MotionSpecs.navEnterTransition },
-        popExitTransition = { MotionSpecs.navExitTransition }
-    ) {
-        composable(PutAirNavRoutes.BROWSER) {
+    val context = LocalContext.current
+    val app = context.applicationContext as PutInAirApp
+    val parkedWebViews by app.webViewHolder.parkedWebViews.collectAsStateWithLifecycle()
+
+    val isBrowserTab = currentRoute == PutAirNavRoutes.BROWSER
+    val isUploadsTab = currentRoute == PutAirNavRoutes.UPLOADS
+    val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Persistent zero-alpha non-interactive layer hosting parked background upload WebViews
+        ParkedWebViewsHost(
+            parkedWebViews = parkedWebViews,
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(-1f)
+                .graphicsLayer { alpha = 0f }
+        )
+
+        // Permanently mounted foreground Browser layer — NEVER unmounted on tab switch
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(if (isBrowserTab) 2f else 0f)
+                .graphicsLayer { alpha = if (isBrowserTab) 1f else 0f }
+        ) {
             BrowserScreen(
                 pendingUrlToOpen = pendingUrl,
-                onPendingUrlConsumed = onPendingUrlConsumed
+                onPendingUrlConsumed = onPendingUrlConsumed,
+                onOpenUploadsTab = onOpenUploadsTab,
+                isTabVisible = isBrowserTab,
+                modifier = Modifier.fillMaxSize()
             )
         }
-        composable(PutAirNavRoutes.UPLOADS) {
-            UploadScreen(onOpenUrlInBrowser = onOpenUrlInBrowser)
+
+        if (isUploadsTab) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f)
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                UploadScreen(
+                    onOpenUrlInBrowser = onOpenUrlInBrowser,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
-        composable(PutAirNavRoutes.DIAGNOSTICS) {
-            DiagnosticsScreen()
+
+        if (isDiagnosticsTab) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f)
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                DiagnosticsScreen(modifier = Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParkedWebViewsHost(
+    parkedWebViews: List<ManagedWebView>,
+    modifier: Modifier = Modifier
+) {
+    if (parkedWebViews.isEmpty()) return
+    Box(modifier = modifier) {
+        parkedWebViews.forEach { managed ->
+            key(managed.webviewId) {
+                AndroidView(
+                    factory = {
+                        val wv = managed.webView
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        wv.layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        wv.onResume()
+                        wv.resumeTimers()
+                        wv
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("parked_webview_${managed.webviewId}")
+                )
+            }
         }
     }
 }

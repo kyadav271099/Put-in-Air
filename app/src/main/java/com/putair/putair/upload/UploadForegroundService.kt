@@ -20,22 +20,32 @@ import com.example.R
 import com.putair.putair.NativeBridge
 import com.putair.putair.PutInAirApp
 import com.putair.putair.UploadRecord
+import com.putair.putair.formatBytes
+import com.putair.putair.formatEta
+import com.putair.putair.formatSpeed
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
  * Thin Android 17 `dataSync` foreground service wired strictly to [NativeBridge].
- * Holds `PARTIAL_WAKE_LOCK` and `WifiLock` while Rust background uploads are active.
+ * Holds `PARTIAL_WAKE_LOCK` and `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`) while Rust
+ * background uploads, JS chunk heartbeats, OR parked background WebView sessions are active.
  */
 class UploadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var webKeepAliveJob: Job? = null
     private var isInForeground = false
 
     override fun onCreate() {
@@ -69,6 +79,7 @@ class UploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        stopWebViewKeepAliveLoop()
         releaseTransferLocks()
         (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
         serviceScope.cancel()
@@ -77,24 +88,54 @@ class UploadForegroundService : Service() {
 
     private fun observeNativeUploads() {
         serviceScope.launch {
-            NativeBridge.uploads.collectLatest { list ->
-                val app = application as? PutInAirApp
+            val app = application as? PutInAirApp
+            val parkedFlow = app?.webViewHolder?.parkedWebViews ?: flowOf(emptyList())
+
+            combine(
+                NativeBridge.uploads,
+                NativeBridge.webUploadActiveCount,
+                parkedFlow
+            ) { list, webActiveCount, parked ->
+                Triple(list, webActiveCount, parked.size)
+            }.collectLatest { (list, webActiveCount, parkedCount) ->
                 val active = list.filter { it.status == "ACTIVE" }
-                if (active.isNotEmpty()) {
+                val hasActiveWork = active.isNotEmpty() || webActiveCount > 0 || parkedCount > 0
+
+                if (hasActiveWork) {
                     acquireTransferLocks()
-                    app?.keepWebViewAliveForUpload(true)
+                    startWebViewKeepAliveLoop(app)
                     promoteToForeground(buildProgressNotification(active))
                 } else {
+                    stopWebViewKeepAliveLoop()
                     releaseTransferLocks()
                     app?.keepWebViewAliveForUpload(false)
-                    if (isInForeground) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        isInForeground = false
+                    val pausedCaptcha = list.any { it.status == "CAPTCHA_REQUIRED" }
+                    if (!pausedCaptcha) {
+                        if (isInForeground) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isInForeground = false
+                        }
+                        stopSelf()
                     }
-                    stopSelf()
                 }
             }
         }
+    }
+
+    private fun startWebViewKeepAliveLoop(app: PutInAirApp?) {
+        app?.keepWebViewAliveForUpload(true)
+        if (webKeepAliveJob?.isActive == true) return
+        webKeepAliveJob = serviceScope.launch {
+            while (isActive) {
+                app?.keepWebViewAliveForUpload(true)
+                delay(WEBVIEW_KEEPALIVE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopWebViewKeepAliveLoop() {
+        webKeepAliveJob?.cancel()
+        webKeepAliveJob = null
     }
 
     private fun promoteToForeground(notification: Notification) {
@@ -117,38 +158,37 @@ class UploadForegroundService : Service() {
     }
 
     private fun acquireTransferLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "putair:NativeUploadWakeLock")
-                .apply { setReferenceCounted(false) }
-        }
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(4 * 60 * 60 * 1000L)
-        }
-
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "putair:NativeUploadWakeLock")
+                    .apply { setReferenceCounted(false) }
             }
-            wifiLock = wm.createWifiLock(mode, "putair:NativeUploadWifiLock")
-                .apply { setReferenceCounted(false) }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(4 * 60 * 60 * 1000L)
+            }
         }
-        if (wifiLock?.isHeld == false) {
-            wifiLock?.acquire()
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "putair:NativeUploadWifiLock")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
         }
     }
 
     private fun releaseTransferLocks() {
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
-        runCatching {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
     }
 
     private fun buildProgressNotification(active: List<UploadRecord>): Notification {
@@ -163,33 +203,39 @@ class UploadForegroundService : Service() {
         )
 
         val primary = active.firstOrNull()
-        val totalBytes = active.sumOf { it.totalBytes }.coerceAtLeast(1L)
-        val uploadedBytes = active.sumOf { it.uploadedBytes }.coerceIn(0L, totalBytes)
+        val totalBytes = active.sumOf { it.totalBytes }
+        val uploadedBytes = active.sumOf { it.uploadedBytes }.coerceAtMost(totalBytes.coerceAtLeast(0L))
         val totalSpeed = active.sumOf { it.speedBps }
-        val pct = ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-
-        val title = when {
-            active.isEmpty() -> getString(R.string.notif_title_idle)
-            active.size == 1 -> primary?.fileName ?: getString(R.string.notif_title_uploading, 1)
-            else -> getString(R.string.notif_title_uploading, active.size)
+        val pct = if (totalBytes > 0L) {
+            ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            ((primary?.progressFraction ?: 0f) * 100f).toInt().coerceIn(0, 100)
         }
 
+        val title = when {
+            primary == null -> getString(R.string.notif_title_idle)
+            active.size == 1 -> primary.fileName
+            else -> "${primary.fileName} (+${active.size - 1} more)"
+        }
+
+        val sizeText = if (totalBytes > 0L) "${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)} • " else ""
+        val etaText = primary?.etaSeconds?.takeIf { it > 0L }?.let { " • ETA ${formatEta(it)}" } ?: ""
         val detail = if (primary != null) {
-            "${pct}% • ${formatSpeed(totalSpeed)} • ${primary.routeBadge}"
+            "${pct}% • $sizeText${formatSpeed(totalSpeed)}$etaText • ${primary.routeBadge}"
         } else {
             getString(R.string.notif_title_idle)
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_UPLOADS)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(detail)
-            .setOngoing(active.isNotEmpty())
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(contentPi)
-            .setProgress(100, pct, active.isEmpty())
+            .setProgress(100, pct, primary == null || totalBytes == 0L)
 
         if (primary != null) {
             val pauseIntent = Intent(this, UploadForegroundService::class.java).apply {
@@ -219,18 +265,9 @@ class UploadForegroundService : Service() {
         return builder.build()
     }
 
-    private fun formatSpeed(bps: Long): String {
-        if (bps <= 0L) return "0 B/s"
-        val kb = bps / 1024.0
-        val mb = kb / 1024.0
-        return when {
-            mb >= 1.0 -> String.format("%.2f MB/s", mb)
-            kb >= 1.0 -> String.format("%.1f KB/s", kb)
-            else -> "$bps B/s"
-        }
-    }
-
     companion object {
+        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 4_000L
+
         const val CHANNEL_UPLOADS = "putair_uploads"
         const val CHANNEL_CAPTCHA = "putair_captcha"
         const val NOTIF_ID_PROGRESS = 4001

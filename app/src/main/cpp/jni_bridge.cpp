@@ -236,6 +236,39 @@ Java_com_putair_putair_NativeBridge_putair_1start_1upload(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1notify_1session_1heartbeat(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jstring sessionId,
+    jint activeCount
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string sid = jstringToStdString(env, sessionId);
+        return static_cast<jint>(
+            putair_notify_session_heartbeat(wvid.c_str(), sid.c_str(), static_cast<int32_t>(activeCount))
+        );
+    } catch (...) {
+        return -99;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_hasActiveJsSession(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        return putair_has_active_js_session(wvid.c_str()) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jint JNICALL
 Java_com_putair_putair_NativeBridge_putair_1pause_1resume_1cancel(
     JNIEnv* env,
     jobject /*thiz*/,

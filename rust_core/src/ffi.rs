@@ -135,6 +135,42 @@ pub unsafe extern "C" fn putair_start_upload(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_notify_session_heartbeat(
+    webview_id: *const c_char,
+    session_id: *const c_char,
+    active_count: i32,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let wvid = cstr_to_string(webview_id);
+        let sid = cstr_to_string(session_id);
+        if core
+            .uploader
+            .notify_web_heartbeat(core.runtime.handle(), &wvid, &sid, active_count)
+        {
+            0
+        } else {
+            1
+        }
+    })
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_has_active_js_session(webview_id: *const c_char) -> bool {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return false;
+        };
+        let wvid = cstr_to_string(webview_id);
+        core.uploader.has_active_js_session(&wvid)
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_control_upload(upload_id: *const c_char, action: i32) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
