@@ -4,7 +4,7 @@ import android.app.Application
 import android.webkit.WebView
 import com.putair.putair.data.AppDatabase
 import com.putair.putair.data.UploadRepository
-import com.putair.putair.engine.UploadEngine
+import com.putair.putair.upload.UploadEngine
 import com.putair.putair.tor.OrbotProxyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
