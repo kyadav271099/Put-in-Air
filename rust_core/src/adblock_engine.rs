@@ -111,7 +111,7 @@ impl AdblockEngine {
                     .filter(|l| !l.is_empty() && !l.starts_with('!'))
                     .count();
                 total_lines += rule_count;
-                filter_set.add_filter_list(&contents, ParseOptions::default());
+                filter_set.add_filter_list(contents, ParseOptions::default());
             }
         }
 
