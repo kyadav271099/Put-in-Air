@@ -19,6 +19,7 @@ endif()
 add_library(putair_rust SHARED IMPORTED)
 set_target_properties(putair_rust PROPERTIES
     IMPORTED_LOCATION "${RUST_LIB_PATH}"
+    IMPORTED_SONAME "libputair_rust.so"
 )
 
 add_library(putair_cpp SHARED
