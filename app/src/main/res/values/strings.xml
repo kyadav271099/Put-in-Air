@@ -101,4 +101,11 @@
     <!-- Notification permission banner -->
     <string name="permission_notif_banner">Enable notifications for live background upload progress and CAPTCHA resume alerts.</string>
     <string name="permission_notif_grant">Enable</string>
+
+    <!-- Background Upload Proof -->
+    <string name="bg_proof_badge_cd">Background upload active proof</string>
+    <string name="bg_proof_card_title">Background Upload Proof</string>
+    <string name="bg_proof_card_subtitle">Live verified ForegroundService, WakeLock/WifiLock, Parked WebView, and Rust byte telemetry</string>
+    <string name="bg_proof_run_test">Run Background Proof Test</string>
+    <string name="bg_proof_testing">Running Loopback Proof…</string>
 </resources>

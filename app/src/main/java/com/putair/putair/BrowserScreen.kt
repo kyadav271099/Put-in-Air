@@ -116,6 +116,7 @@ fun BrowserScreen(
     val browserState by holder.uiState.collectAsStateWithLifecycle()
     val activeManaged by holder.activeWebView.collectAsStateWithLifecycle()
     val parkedWebViews by holder.parkedWebViews.collectAsStateWithLifecycle()
+    val allLiveWebViews by holder.allLiveWebViews.collectAsStateWithLifecycle()
     val poolNotice by holder.poolNotice.collectAsStateWithLifecycle()
     val uploads by NativeBridge.uploads.collectAsStateWithLifecycle()
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
@@ -561,29 +562,54 @@ fun BrowserScreen(
             }
         }
 
-        // Main Content Canvas: Keyed active foreground WebView + overlayable Speed Dial Home Screen
+        // Main Content Canvas: Single zero-detach deck hosting BOTH parked & active foreground WebViews
+        // so parking an uploading WebView NEVER removes it from its Window parent or fires onDetachedFromWindow().
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            key(currentManaged.webviewId) {
-                val webView = currentManaged.webView
-                AndroidView(
-                    factory = {
-                        (webView.parent as? ViewGroup)?.removeView(webView)
-                        webView.layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        webView
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(if (browserState.isOnHomeScreen) 0f else 1f)
-                        .graphicsLayer { alpha = if (browserState.isOnHomeScreen) 0f else 1f }
-                        .testTag("chromium_webview")
-                )
+            val liveDeck = if (allLiveWebViews.isEmpty()) listOf(currentManaged) else allLiveWebViews
+            liveDeck.forEach { managed ->
+                val isForegroundActive =
+                    managed.webviewId == currentManaged.webviewId && !browserState.isOnHomeScreen
+                key(managed.webviewId) {
+                    val webView = managed.webView
+                    AndroidView(
+                        factory = {
+                            (webView.parent as? ViewGroup)?.removeView(webView)
+                            webView.layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            webView.onResume()
+                            webView.resumeTimers()
+                            webView
+                        },
+                        update = { wv ->
+                            if (isForegroundActive) {
+                                wv.isFocusable = true
+                                wv.isFocusableInTouchMode = true
+                            } else {
+                                wv.isFocusable = false
+                                wv.isFocusableInTouchMode = false
+                                wv.onResume()
+                                wv.resumeTimers()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(if (isForegroundActive) 1f else -1f)
+                            .graphicsLayer { alpha = if (isForegroundActive) 1f else 0f }
+                            .testTag(
+                                if (managed.webviewId == currentManaged.webviewId) {
+                                    "chromium_webview"
+                                } else {
+                                    "parked_webview_${managed.webviewId}"
+                                }
+                            )
+                    )
+                }
             }
 
             if (browserState.isOnHomeScreen) {

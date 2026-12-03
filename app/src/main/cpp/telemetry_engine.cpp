@@ -47,6 +47,17 @@ uint64_t extractJsonUint64(std::string_view json, std::string_view key) {
     return acc;
 }
 
+bool extractJsonBool(std::string_view json, std::string_view key) {
+    std::string needle = "\"";
+    needle.append(key);
+    needle.append("\":");
+    const size_t start = json.find(needle);
+    if (start == std::string_view::npos) return false;
+    size_t pos = start + needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    return json.compare(pos, 4, "true") == 0;
+}
+
 struct AtomicStreamMetrics {
     std::atomic<uint64_t> lastBytes{0};
     std::atomic<int64_t> lastEmitMs{0};
@@ -116,6 +127,9 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
     const uint64_t total = std::max<uint64_t>(extractJsonUint64(view, "total_bytes"), uploaded);
     const uint64_t chunkLoaded = extractJsonUint64(view, "chunk_loaded");
     const uint64_t chunkTotal = extractJsonUint64(view, "chunk_total");
+    const bool isParked = extractJsonBool(view, "is_parked");
+    const uint64_t parkedBytes = extractJsonUint64(view, "bytes_uploaded_while_parked");
+    const uint64_t lastChunkTs = extractJsonUint64(view, "last_chunk_timestamp_ms");
     const int64_t nowMs = steadyNowMs();
 
     std::shared_ptr<AtomicStreamMetrics> slot;
@@ -165,14 +179,15 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
         ? static_cast<uint64_t>(std::ceil(static_cast<double>(remaining) / smoothedBps))
         : 0;
 
-    char outBuf[768];
+    char outBuf[1024];
     const int written = std::snprintf(
         outBuf,
         sizeof(outBuf),
         "{\"type\":\"progress\",\"upload_id\":\"%s\",\"webview_id\":\"%s\",\"request_id\":\"%s\","
         "\"uploaded_bytes\":%llu,\"total_bytes\":%llu,"
         "\"chunk_loaded\":%llu,\"chunk_total\":%llu,"
-        "\"speed_bps\":%llu,\"percent\":%.2f,\"eta_seconds\":%llu}",
+        "\"speed_bps\":%llu,\"percent\":%.2f,\"eta_seconds\":%llu,"
+        "\"is_parked\":%s,\"bytes_uploaded_while_parked\":%llu,\"last_chunk_timestamp_ms\":%llu}",
         uploadId.c_str(),
         webviewId.c_str(),
         requestId.c_str(),
@@ -182,7 +197,10 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
         static_cast<unsigned long long>(chunkTotal > 0 ? chunkTotal : total),
         static_cast<unsigned long long>(smoothedBps),
         percent,
-        static_cast<unsigned long long>(etaSec)
+        static_cast<unsigned long long>(etaSec),
+        isParked ? "true" : "false",
+        static_cast<unsigned long long>(parkedBytes),
+        static_cast<unsigned long long>(lastChunkTs)
     );
 
     if (cb && written > 0) {

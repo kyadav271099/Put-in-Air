@@ -3,7 +3,6 @@ package com.example
 import android.content.Intent
 import android.os.Bundle
 import android.view.Choreographer
-import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -25,27 +24,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.PutInAirTheme
 import com.putair.putair.BrowserScreen
 import com.putair.putair.CompactBottomBar
 import com.putair.putair.DiagnosticsScreen
-import com.putair.putair.ManagedWebView
 import com.putair.putair.NativeBridge
 import com.putair.putair.PutAirNavRoutes
 import com.putair.putair.PutInAirApp
@@ -221,11 +215,10 @@ private fun PutInAirRoot(
 }
 
 /**
- * Keeps:
- * 1. `ParkedWebViewsHost` (hidden zero-alpha, non-interactive `Box` layer) permanently hosting
- *    parked background upload `WebView` instances so Chromium never freezes their JS/WebWorkers
- *    when the user navigates to another website, opens a favorite, or switches tabs.
- * 2. [BrowserScreen] (and its active foreground `WebView`) permanently mounted across tab switches.
+ * Keeps [BrowserScreen] (and its single unified zero-detach deck hosting BOTH the active
+ * foreground `WebView` AND all parked background upload `WebView` instances) permanently
+ * mounted to the Window across tab switches, website switches, and app backgrounding so
+ * `onDetachedFromWindow()` NEVER fires while a JS/WebWorker chunker is uploading.
  */
 @Composable
 private fun PersistentTabCanvas(
@@ -235,25 +228,12 @@ private fun PersistentTabCanvas(
     onOpenUrlInBrowser: (String) -> Unit,
     onOpenUploadsTab: () -> Unit
 ) {
-    val context = LocalContext.current
-    val app = context.applicationContext as PutInAirApp
-    val parkedWebViews by app.webViewHolder.parkedWebViews.collectAsStateWithLifecycle()
-
     val isBrowserTab = currentRoute == PutAirNavRoutes.BROWSER
     val isUploadsTab = currentRoute == PutAirNavRoutes.UPLOADS
     val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Persistent zero-alpha non-interactive layer hosting parked background upload WebViews
-        ParkedWebViewsHost(
-            parkedWebViews = parkedWebViews,
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(-1f)
-                .graphicsLayer { alpha = 0f }
-        )
-
-        // Permanently mounted foreground Browser layer — NEVER unmounted on tab switch
+        // Permanently mounted Browser layer hosting the unified zero-detach WebView deck
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -291,36 +271,6 @@ private fun PersistentTabCanvas(
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 DiagnosticsScreen(modifier = Modifier.fillMaxSize())
-            }
-        }
-    }
-}
-
-@Composable
-private fun ParkedWebViewsHost(
-    parkedWebViews: List<ManagedWebView>,
-    modifier: Modifier = Modifier
-) {
-    if (parkedWebViews.isEmpty()) return
-    Box(modifier = modifier) {
-        parkedWebViews.forEach { managed ->
-            key(managed.webviewId) {
-                AndroidView(
-                    factory = {
-                        val wv = managed.webView
-                        (wv.parent as? ViewGroup)?.removeView(wv)
-                        wv.layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        wv.onResume()
-                        wv.resumeTimers()
-                        wv
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("parked_webview_${managed.webviewId}")
-                )
             }
         }
     }

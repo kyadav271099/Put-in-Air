@@ -63,6 +63,8 @@ int32_t putair_notify_session_heartbeat(
     int32_t active_count
 );
 bool putair_has_active_js_session(const char* webview_id);
+int32_t putair_mark_webview_parked(const char* webview_id, bool is_parked);
+char* putair_get_background_proof_json(void);
 int32_t putair_control_upload(const char* upload_id, int32_t action);
 int32_t putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);
 int32_t putair_set_tor_mode(int32_t enabled, const char* socks_host, uint16_t socks_port);

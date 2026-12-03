@@ -119,6 +119,15 @@ class WebViewHolder(private val appContext: Context) {
     private val _parkedWebViews = MutableStateFlow<List<ManagedWebView>>(emptyList())
     val parkedWebViews: StateFlow<List<ManagedWebView>> = _parkedWebViews.asStateFlow()
 
+    /**
+     * Single unified list of every live WebView (parked + active foreground) rendered inside
+     * ONE persistent window-attached Compose Box keyed by `webviewId`.
+     * Parking a WebView NEVER removes it from its parent ViewGroup and NEVER fires
+     * `onDetachedFromWindow()`, preventing Chromium from suspending JS/WebWorkers.
+     */
+    private val _allLiveWebViews = MutableStateFlow<List<ManagedWebView>>(emptyList())
+    val allLiveWebViews: StateFlow<List<ManagedWebView>> = _allLiveWebViews.asStateFlow()
+
     private val _poolNotice = MutableStateFlow<String?>(null)
     val poolNotice: StateFlow<String?> = _poolNotice.asStateFlow()
 
@@ -200,6 +209,9 @@ class WebViewHolder(private val appContext: Context) {
 
     fun hasParkedSessions(): Boolean = _parkedWebViews.value.isNotEmpty()
 
+    fun attachedParkedWebViewCount(): Int =
+        _parkedWebViews.value.count { it.webView.isAttachedToWindow }
+
     fun dismissPoolNotice() {
         _poolNotice.value = null
     }
@@ -253,12 +265,12 @@ class WebViewHolder(private val appContext: Context) {
         val targetHost = NativeBridge.normalizeHost(clean)
         val current = _activeWebView.value
 
-        val shouldParkForNewHost = current != null &&
-            current.currentHost.isNotEmpty() &&
-            !current.currentHost.equals(targetHost, ignoreCase = true) &&
-            NativeBridge.isJsSessionActive(current.webviewId)
+        // Synchronously check Rust BEFORE calling loadUrl so an active JS upload is NEVER killed
+        val hasActiveJs = current != null && NativeBridge.isJsSessionActive(current.webviewId)
+        val isDifferentHost = current != null &&
+            (current.currentHost.isEmpty() || !current.currentHost.equals(targetHost, ignoreCase = true))
 
-        val targetManaged = if (shouldParkForNewHost && current != null) {
+        val targetManaged = if (hasActiveJs && isDifferentHost && current != null) {
             parkAndSwapForegroundWebView(current)
         } else {
             getOrCreateManagedWebView()
@@ -437,7 +449,13 @@ class WebViewHolder(private val appContext: Context) {
         toPark.parkedAtMs = now
         toPark.lastActivityMs = now
 
-        // Permanently block touch events on parked WebViews while keeping their renderer active
+        // 1. Mark parked synchronously in Rust BEFORE any navigation or swap
+        NativeBridge.markWebViewParked(toPark.webviewId, true)
+
+        // 2. Keep the uploading WebView completely untouched (no loadUrl/stopLoading/onPause/pauseTimers),
+        //    non-focusable, non-touchable, and actively resumed in its existing Window parent.
+        toPark.webView.isFocusable = false
+        toPark.webView.isFocusableInTouchMode = false
         toPark.webView.setOnTouchListener { _, _ -> true }
         resumeWebViewSafe(toPark.webView)
 
@@ -447,6 +465,7 @@ class WebViewHolder(private val appContext: Context) {
             val idleIdx = currentParked.indexOfFirst { !NativeBridge.isJsSessionActive(it.webviewId) }
             val evictIdx = if (idleIdx >= 0) idleIdx else 0
             val evicted = currentParked.removeAt(evictIdx)
+            NativeBridge.markWebViewParked(evicted.webviewId, false)
             val hostLabel = evicted.currentHost.ifBlank { "previous site" }
             _poolNotice.value = if (idleIdx >= 0) {
                 "Background upload pool full (max $MAX_PARKED_WEBVIEWS). Freed finished session from $hostLabel."
@@ -468,9 +487,17 @@ class WebViewHolder(private val appContext: Context) {
     private fun createAndActivateFreshWebView(): ManagedWebView {
         val created = createManagedWebView()
         _activeWebView.value = created
+        syncAllLiveWebViews()
         _uiState.update { it.copy(activeWebViewId = created.webviewId) }
         applyProxyOverride(NativeBridge.torEnabled.value)
         return created
+    }
+
+    private fun syncAllLiveWebViews() {
+        val ordered = LinkedHashMap<String, ManagedWebView>()
+        _parkedWebViews.value.forEach { ordered[it.webviewId] = it }
+        _activeWebView.value?.let { ordered[it.webviewId] = it }
+        _allLiveWebViews.value = ordered.values.toList()
     }
 
     private fun findManagedWebViewById(webviewId: String): ManagedWebView? {
@@ -483,7 +510,9 @@ class WebViewHolder(private val appContext: Context) {
         if (webviewId.isBlank()) return
         val current = _parkedWebViews.value
         val target = current.firstOrNull { it.webviewId == webviewId } ?: return
+        NativeBridge.markWebViewParked(webviewId, false)
         _parkedWebViews.value = current.filterNot { it.webviewId == webviewId }
+        syncAllLiveWebViews()
         destroyWebViewOnMain(target.webView)
     }
 
@@ -492,15 +521,18 @@ class WebViewHolder(private val appContext: Context) {
         val current = _parkedWebViews.value
         if (current.isEmpty()) return
 
+        // Safe teardown: NEVER destroy a parked WebView while Rust reports an active JS session
         val toReclaim = current.filter { parked ->
             val idleMs = now - parked.lastActivityMs
             val isJsActive = NativeBridge.isJsSessionActive(parked.webviewId)
-            (!isJsActive && idleMs >= IDLE_RECLAIM_GRACE_MS) || idleMs >= PARKED_IDLE_TIMEOUT_MS
+            !isJsActive && idleMs >= IDLE_RECLAIM_GRACE_MS
         }
         if (toReclaim.isEmpty()) return
 
         val reclaimIds = toReclaim.map { it.webviewId }.toSet()
+        reclaimIds.forEach { NativeBridge.markWebViewParked(it, false) }
         _parkedWebViews.value = current.filterNot { it.webviewId in reclaimIds }
+        syncAllLiveWebViews()
         toReclaim.forEach { destroyWebViewOnMain(it.webView) }
     }
 
@@ -994,6 +1026,33 @@ class WebViewHolder(private val appContext: Context) {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                if (request == null || !request.isForMainFrame) return false
+                val targetUrl = request.url?.toString().orEmpty()
+                if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+                    return false
+                }
+                val targetHost = NativeBridge.normalizeHost(targetUrl)
+                val isCrossOrigin = managed.currentHost.isNotEmpty() &&
+                    targetHost.isNotEmpty() &&
+                    !managed.currentHost.equals(targetHost, ignoreCase = true)
+
+                if (isCrossOrigin && NativeBridge.isJsSessionActive(managed.webviewId)) {
+                    val isForeground = _activeWebView.value?.webviewId == managed.webviewId
+                    if (isForeground) {
+                        // Intercept cross-origin navigation BEFORE Chromium unloads the uploading page:
+                        // park this WebView synchronously and load the new URL in a fresh foreground WebView.
+                        mainHandler.post { openUrl(targetUrl) }
+                    }
+                    // Block in-place navigation on both foreground (handled by openUrl) and parked WebViews
+                    return true
+                }
+                return false
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view?.evaluateJavascript(

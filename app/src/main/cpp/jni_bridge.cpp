@@ -269,6 +269,42 @@ Java_com_putair_putair_NativeBridge_hasActiveJsSession(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1mark_1webview_1parked(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jboolean isParked
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        return static_cast<jint>(
+            putair_mark_webview_parked(wvid.c_str(), isParked == JNI_TRUE)
+        );
+    } catch (...) {
+        return -99;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1get_1background_1proof_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = putair_get_background_proof_json();
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
+        );
+    } catch (...) {
+        return env->NewStringUTF(
+            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
+        );
+    }
+}
+
+JNIEXPORT jint JNICALL
 Java_com_putair_putair_NativeBridge_putair_1pause_1resume_1cancel(
     JNIEnv* env,
     jobject /*thiz*/,

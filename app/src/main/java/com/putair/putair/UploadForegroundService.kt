@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -23,11 +24,22 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+@Immutable
+data class ForegroundServiceProofState(
+    val serviceActive: Boolean = false,
+    val wakeLockHeld: Boolean = false,
+    val wifiLockHeld: Boolean = false,
+    val keepAliveLoopRunning: Boolean = false
+)
 
 /**
  * Minimal Android 17 `dataSync` ForegroundService keeping native Rust uploads AND
@@ -103,6 +115,7 @@ class UploadForegroundService : Service() {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             isInForeground = false
                         }
+                        publishRuntimeProof()
                         stopSelf()
                     }
                 }
@@ -112,18 +125,24 @@ class UploadForegroundService : Service() {
 
     private fun startWebViewKeepAliveLoop(app: PutInAirApp?) {
         app?.keepWebViewAliveForUpload(true)
-        if (webKeepAliveJob?.isActive == true) return
+        if (webKeepAliveJob?.isActive == true) {
+            publishRuntimeProof()
+            return
+        }
         webKeepAliveJob = serviceScope.launch {
             while (isActive) {
                 app?.keepWebViewAliveForUpload(true)
+                publishRuntimeProof()
                 delay(WEBVIEW_KEEPALIVE_INTERVAL_MS)
             }
         }
+        publishRuntimeProof()
     }
 
     private fun stopWebViewKeepAliveLoop() {
         webKeepAliveJob?.cancel()
         webKeepAliveJob = null
+        publishRuntimeProof()
     }
 
     private fun observeCaptchaChallenges() {
@@ -153,6 +172,7 @@ class UploadForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID_PROGRESS, notification)
         }
+        publishRuntimeProof()
     }
 
     private fun buildProgressNotification(activeList: List<UploadRecord>): Notification {
@@ -249,16 +269,29 @@ class UploadForegroundService : Service() {
                 wifiLock?.acquire()
             }
         }
+        publishRuntimeProof()
     }
 
     private fun releaseTransferLocks() {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        publishRuntimeProof()
+    }
+
+    private fun publishRuntimeProof() {
+        _runtimeState.value = ForegroundServiceProofState(
+            serviceActive = isInForeground,
+            wakeLockHeld = wakeLock?.isHeld == true,
+            wifiLockHeld = wifiLock?.isHeld == true,
+            keepAliveLoopRunning = webKeepAliveJob?.isActive == true
+        )
     }
 
     override fun onDestroy() {
         stopWebViewKeepAliveLoop()
         releaseTransferLocks()
+        isInForeground = false
+        _runtimeState.value = ForegroundServiceProofState()
         (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
         serviceScope.cancel()
         super.onDestroy()
@@ -268,6 +301,9 @@ class UploadForegroundService : Service() {
 
     companion object {
         private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 4_000L
+
+        private val _runtimeState = MutableStateFlow(ForegroundServiceProofState())
+        val runtimeState: StateFlow<ForegroundServiceProofState> = _runtimeState.asStateFlow()
 
         const val CHANNEL_UPLOADS = "put_in_air_uploads"
         const val CHANNEL_CAPTCHA = "put_in_air_captcha"

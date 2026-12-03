@@ -38,6 +38,10 @@ pub struct UploadHistoryRecord {
     #[serde(default)]
     pub final_response: String,
     pub autofix_log: Vec<String>,
+    #[serde(default)]
+    pub bytes_uploaded_while_parked: u64,
+    #[serde(default)]
+    pub last_chunk_timestamp_ms: i64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -61,7 +65,9 @@ const UPLOAD_SELECT_COLS: &str = "
     file_name, target_url, http_method, mime_type, status, route_badge,
     total_bytes, uploaded_bytes, speed_bps, avg_speed_bps, eta_seconds,
     chunk_index, total_chunks, chunk_count, sha256_hex, sha256_verified,
-    last_error, final_response, autofix_log_json, created_at_ms, updated_at_ms
+    last_error, final_response, autofix_log_json,
+    bytes_uploaded_while_parked, last_chunk_timestamp_ms,
+    created_at_ms, updated_at_ms
 ";
 
 /// Normalizes a hostname or full URL consistently across Rust and Kotlin:
@@ -180,6 +186,8 @@ impl HistoryDb {
                 last_error TEXT NOT NULL DEFAULT '',
                 final_response TEXT NOT NULL DEFAULT '',
                 autofix_log_json TEXT NOT NULL DEFAULT '[]',
+                bytes_uploaded_while_parked INTEGER NOT NULL DEFAULT 0,
+                last_chunk_timestamp_ms INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -223,6 +231,14 @@ impl HistoryDb {
         );
         let _ = conn.execute(
             "ALTER TABLE upload_history ADD COLUMN final_response TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN bytes_uploaded_while_parked INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE upload_history ADD COLUMN last_chunk_timestamp_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -441,13 +457,17 @@ impl HistoryDb {
                 file_name, target_url, http_method, mime_type, status, route_badge,
                 total_bytes, uploaded_bytes, speed_bps, avg_speed_bps, eta_seconds,
                 chunk_index, total_chunks, chunk_count, sha256_hex, sha256_verified,
-                last_error, final_response, autofix_log_json, created_at_ms, updated_at_ms
+                last_error, final_response, autofix_log_json,
+                bytes_uploaded_while_parked, last_chunk_timestamp_ms,
+                created_at_ms, updated_at_ms
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26, ?27
+                ?23, ?24, ?25,
+                ?26, ?27,
+                ?28, ?29
             )
             ON CONFLICT(id) DO UPDATE SET
                 request_id = excluded.request_id,
@@ -486,6 +506,8 @@ impl HistoryDb {
                     ELSE upload_history.final_response
                 END,
                 autofix_log_json = excluded.autofix_log_json,
+                bytes_uploaded_while_parked = MAX(upload_history.bytes_uploaded_while_parked, excluded.bytes_uploaded_while_parked),
+                last_chunk_timestamp_ms = MAX(upload_history.last_chunk_timestamp_ms, excluded.last_chunk_timestamp_ms),
                 updated_at_ms = excluded.updated_at_ms
             ",
             params![
@@ -514,6 +536,8 @@ impl HistoryDb {
                 rec.last_error,
                 rec.final_response,
                 log_json,
+                rec.bytes_uploaded_while_parked as i64,
+                rec.last_chunk_timestamp_ms,
                 rec.created_at_ms,
                 rec.updated_at_ms,
             ],
@@ -593,6 +617,7 @@ impl HistoryDb {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_progress(
         &self,
         id: &str,
@@ -601,6 +626,8 @@ impl HistoryDb {
         speed_bps: u64,
         avg_speed_bps: u64,
         eta_seconds: u64,
+        bytes_uploaded_while_parked: u64,
+        last_chunk_timestamp_ms: i64,
     ) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -611,7 +638,9 @@ impl HistoryDb {
                 speed_bps = ?4,
                 avg_speed_bps = ?5,
                 eta_seconds = ?6,
-                updated_at_ms = ?7
+                bytes_uploaded_while_parked = MAX(bytes_uploaded_while_parked, ?7),
+                last_chunk_timestamp_ms = MAX(last_chunk_timestamp_ms, ?8),
+                updated_at_ms = ?9
             WHERE id = ?1
             ",
             params![
@@ -621,10 +650,23 @@ impl HistoryDb {
                 speed_bps as i64,
                 avg_speed_bps as i64,
                 eta_seconds as i64,
+                bytes_uploaded_while_parked as i64,
+                last_chunk_timestamp_ms,
                 Self::now_ms()
             ],
         )?;
         Ok(())
+    }
+
+    pub fn sum_bytes_uploaded_while_parked(&self) -> u64 {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COALESCE(SUM(bytes_uploaded_while_parked), 0) FROM upload_history",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
     }
 
     pub fn update_final_response(&self, id: &str, final_response: &str) -> rusqlite::Result<()> {
@@ -765,8 +807,10 @@ impl HistoryDb {
             last_error: row.get(22)?,
             final_response: row.get(23)?,
             autofix_log,
-            created_at_ms: row.get(25)?,
-            updated_at_ms: row.get(26)?,
+            bytes_uploaded_while_parked: row.get::<_, i64>(25)?.max(0) as u64,
+            last_chunk_timestamp_ms: row.get::<_, i64>(26)?.max(0),
+            created_at_ms: row.get(27)?,
+            updated_at_ms: row.get(28)?,
         })
     }
 }

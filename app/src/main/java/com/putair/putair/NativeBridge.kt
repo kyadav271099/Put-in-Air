@@ -63,11 +63,37 @@ data class UploadRecord(
     val lastError: String = "",
     val finalResponse: String = "",
     val autofixLog: List<String> = emptyList(),
+    val bytesUploadedWhileParked: Long = 0L,
+    val lastChunkTimestampMs: Long = 0L,
+    val isParked: Boolean = false,
     val updatedAtMs: Long = 0L
 ) {
     val progressFraction: Float
         get() = if (totalBytes > 0L) (uploadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
+
+@Immutable
+data class BackgroundSessionProof(
+    val uploadId: String,
+    val webviewId: String,
+    val isParked: Boolean,
+    val uploadedBytes: Long,
+    val totalBytes: Long,
+    val bytesUploadedWhileParked: Long,
+    val lastChunkTimestampMs: Long,
+    val chunkCount: Int
+)
+
+@Immutable
+data class BackgroundProofSnapshot(
+    val parkedWebViewIds: List<String> = emptyList(),
+    val parkedWebViewCount: Int = 0,
+    val activeSessionCount: Int = 0,
+    val activeParkedSessionCount: Int = 0,
+    val totalBytesUploadedWhileParked: Long = 0L,
+    val lastChunkTimestampMs: Long = 0L,
+    val sessions: List<BackgroundSessionProof> = emptyList()
+)
 
 @Immutable
 data class FavoriteSite(
@@ -153,6 +179,9 @@ object NativeBridge {
     // Tracks per-WebView JS chunk heartbeat counts -> (activeCount, timestampMs)
     private val webviewJsHeartbeats = ConcurrentHashMap<String, Pair<Int, Long>>()
 
+    // Tracks locally parked WebView IDs so Compose cards and fallback snapshots stay synchronized
+    private val parkedWebViewIdsLocal = ConcurrentHashMap.newKeySet<String>()
+
     private val _siteAdblockVersion = MutableStateFlow(0)
     val siteAdblockVersion: StateFlow<Int> = _siteAdblockVersion.asStateFlow()
 
@@ -203,6 +232,8 @@ object NativeBridge {
         activeCount: Int
     ): Int
     external fun hasActiveJsSession(webviewId: String): Boolean
+    private external fun putair_mark_webview_parked(webviewId: String, isParked: Boolean): Int
+    private external fun putair_get_background_proof_json(): String
     private external fun putair_pause_resume_cancel(uploadId: String, action: Int): Int
     private external fun putair_resume_after_captcha(uploadId: String, freshCookies: String): Int
     private external fun putair_set_tor_mode(enabled: Boolean, socksHost: String, socksPort: Int): Int
@@ -273,6 +304,70 @@ object NativeBridge {
         return _uploads.value.any {
             it.webviewId == clean && it.status == "ACTIVE" && it.chunkCount > 1
         }
+    }
+
+    /**
+     * Synchronously informs Rust `UploadEngine` that `webviewId` has been parked in
+     * `BackgroundUploadWebViewPool` (user switched websites/tabs) or unparked.
+     * Every subsequent byte transferred for that WebView increments `bytes_uploaded_while_parked`.
+     */
+    fun markWebViewParked(webviewId: String, isParked: Boolean): Boolean {
+        val clean = webviewId.trim()
+        if (clean.isEmpty()) return false
+        if (isParked) {
+            parkedWebViewIdsLocal.add(clean)
+        } else {
+            parkedWebViewIdsLocal.remove(clean)
+        }
+        _uploads.update { list ->
+            list.map { rec ->
+                if (rec.webviewId == clean) rec.copy(isParked = isParked) else rec
+            }
+        }
+        if (isNativeLoaded) {
+            return runCatching { putair_mark_webview_parked(clean, isParked) == 0 }.getOrDefault(false)
+        }
+        return true
+    }
+
+    fun isWebViewMarkedParked(webviewId: String): Boolean {
+        val clean = webviewId.trim()
+        return clean.isNotEmpty() && parkedWebViewIdsLocal.contains(clean)
+    }
+
+    /**
+     * Fetches the live Rust background-transfer proof snapshot (`putair_get_background_proof_json`),
+     * proving parked WebViews and Rust streams continue advancing bytes after switching websites.
+     */
+    fun getBackgroundProofSnapshot(): BackgroundProofSnapshot {
+        if (isNativeLoaded) {
+            val raw = runCatching { putair_get_background_proof_json() }.getOrDefault("")
+            parseBackgroundProofSnapshot(raw)?.let { return it }
+        }
+        val active = _uploads.value.filter { it.status == "ACTIVE" }
+        val parkedIds = parkedWebViewIdsLocal.toList().sorted()
+        val sessions = active.map { rec ->
+            val parked = rec.isParked || (rec.webviewId.isNotEmpty() && parkedWebViewIdsLocal.contains(rec.webviewId))
+            BackgroundSessionProof(
+                uploadId = rec.id,
+                webviewId = rec.webviewId,
+                isParked = parked,
+                uploadedBytes = rec.uploadedBytes,
+                totalBytes = rec.totalBytes,
+                bytesUploadedWhileParked = rec.bytesUploadedWhileParked,
+                lastChunkTimestampMs = rec.lastChunkTimestampMs,
+                chunkCount = rec.chunkCount
+            )
+        }
+        return BackgroundProofSnapshot(
+            parkedWebViewIds = parkedIds,
+            parkedWebViewCount = parkedIds.size,
+            activeSessionCount = active.size,
+            activeParkedSessionCount = sessions.count { it.isParked },
+            totalBytesUploadedWhileParked = _uploads.value.sumOf { it.bytesUploadedWhileParked },
+            lastChunkTimestampMs = _uploads.value.maxOfOrNull { it.lastChunkTimestampMs } ?: 0L,
+            sessions = sessions
+        )
     }
 
     /**
@@ -847,6 +942,9 @@ object NativeBridge {
                 val total = obj.optLong("total_bytes", 0L)
                 val speed = obj.optLong("speed_bps", 0L)
                 val eta = obj.optLong("eta_seconds", 0L)
+                val isParked = obj.optBoolean("is_parked", wvid.isNotEmpty() && parkedWebViewIdsLocal.contains(wvid))
+                val parkedBytes = obj.optLong("bytes_uploaded_while_parked", 0L)
+                val lastChunkTs = obj.optLong("last_chunk_timestamp_ms", System.currentTimeMillis())
 
                 _uploads.update { list ->
                     list.map { rec ->
@@ -857,6 +955,9 @@ object NativeBridge {
                                 totalBytes = maxOf(rec.totalBytes, total, uploaded),
                                 speedBps = speed,
                                 etaSeconds = eta,
+                                isParked = isParked || rec.isParked,
+                                bytesUploadedWhileParked = maxOf(rec.bytesUploadedWhileParked, parkedBytes),
+                                lastChunkTimestampMs = maxOf(rec.lastChunkTimestampMs, lastChunkTs),
                                 updatedAtMs = System.currentTimeMillis()
                             )
                         } else rec
@@ -894,6 +995,9 @@ object NativeBridge {
                 val sessionCompleted = obj.optBoolean("session_completed", true)
                 val uploaded = obj.optLong("uploaded_bytes", -1L)
                 val total = obj.optLong("total_bytes", -1L)
+                val isParked = obj.optBoolean("is_parked", wvid.isNotEmpty() && parkedWebViewIdsLocal.contains(wvid))
+                val parkedBytes = obj.optLong("bytes_uploaded_while_parked", 0L)
+                val lastChunkTs = obj.optLong("last_chunk_timestamp_ms", System.currentTimeMillis())
 
                 if (!sessionCompleted && id.isNotEmpty() && uploaded >= 0L) {
                     _uploads.update { list ->
@@ -903,6 +1007,9 @@ object NativeBridge {
                                     status = "ACTIVE",
                                     uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
                                     totalBytes = maxOf(rec.totalBytes, total, uploaded),
+                                    isParked = isParked || rec.isParked,
+                                    bytesUploadedWhileParked = maxOf(rec.bytesUploadedWhileParked, parkedBytes),
+                                    lastChunkTimestampMs = maxOf(rec.lastChunkTimestampMs, lastChunkTs),
                                     updatedAtMs = System.currentTimeMillis()
                                 )
                             } else rec
@@ -945,6 +1052,7 @@ object NativeBridge {
                 val wvid = obj.optString("webview_id")
                 if (wvid.isNotEmpty()) {
                     webviewJsHeartbeats.remove(wvid)
+                    parkedWebViewIdsLocal.remove(wvid)
                     recomputeTotalWebActiveCount()
                     _webviewSessionDoneEvents.tryEmit(wvid)
                 }
@@ -1056,11 +1164,12 @@ object NativeBridge {
                     logs.add(logArr.optString(j))
                 }
             }
+            val parsedWvid = o.optString("webview_id")
             out.add(
                 UploadRecord(
                     id = o.optString("id"),
                     requestId = o.optString("request_id"),
-                    webviewId = o.optString("webview_id"),
+                    webviewId = parsedWvid,
                     parentSessionId = o.optString("parent_session_id"),
                     fileName = o.optString("file_name", "upload.bin"),
                     targetUrl = o.optString("target_url"),
@@ -1080,10 +1189,54 @@ object NativeBridge {
                     lastError = o.optString("last_error"),
                     finalResponse = o.optString("final_response"),
                     autofixLog = logs,
+                    bytesUploadedWhileParked = o.optLong("bytes_uploaded_while_parked", 0L),
+                    lastChunkTimestampMs = o.optLong("last_chunk_timestamp_ms", 0L),
+                    isParked = parsedWvid.isNotEmpty() && parkedWebViewIdsLocal.contains(parsedWvid),
                     updatedAtMs = o.optLong("updated_at_ms", 0L)
                 )
             )
         }
         return out
+    }
+
+    private fun parseBackgroundProofSnapshot(rawJson: String): BackgroundProofSnapshot? {
+        if (rawJson.isBlank()) return null
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val ids = mutableListOf<String>()
+        val idsArr = obj.optJSONArray("parked_webview_ids")
+        if (idsArr != null) {
+            for (i in 0 until idsArr.length()) {
+                val id = idsArr.optString(i)
+                if (id.isNotEmpty()) ids.add(id)
+            }
+        }
+        val sessions = mutableListOf<BackgroundSessionProof>()
+        val sessArr = obj.optJSONArray("sessions")
+        if (sessArr != null) {
+            for (i in 0 until sessArr.length()) {
+                val s = sessArr.optJSONObject(i) ?: continue
+                sessions.add(
+                    BackgroundSessionProof(
+                        uploadId = s.optString("upload_id"),
+                        webviewId = s.optString("webview_id"),
+                        isParked = s.optBoolean("is_parked", false),
+                        uploadedBytes = s.optLong("uploaded_bytes", 0L),
+                        totalBytes = s.optLong("total_bytes", 0L),
+                        bytesUploadedWhileParked = s.optLong("bytes_uploaded_while_parked", 0L),
+                        lastChunkTimestampMs = s.optLong("last_chunk_timestamp_ms", 0L),
+                        chunkCount = s.optInt("chunk_count", 1)
+                    )
+                )
+            }
+        }
+        return BackgroundProofSnapshot(
+            parkedWebViewIds = ids,
+            parkedWebViewCount = obj.optInt("parked_webview_count", ids.size),
+            activeSessionCount = obj.optInt("active_session_count", sessions.size),
+            activeParkedSessionCount = obj.optInt("active_parked_session_count", sessions.count { it.isParked }),
+            totalBytesUploadedWhileParked = obj.optLong("total_bytes_uploaded_while_parked", 0L),
+            lastChunkTimestampMs = obj.optLong("last_chunk_timestamp_ms", 0L),
+            sessions = sessions
+        )
     }
 }

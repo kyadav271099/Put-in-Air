@@ -8,9 +8,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTEN
 use reqwest::{Body, Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -23,7 +23,8 @@ pub const STREAM_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB zero-spike chunks
 const BLOB_BURST_WINDOW_MS: i64 = 120_000; // 120s aggregation window for chunked bursts
 const JS_HEARTBEAT_FRESH_MS: i64 = 20_000; // 20s freshness window for active JS chunkers
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 4; // Grace wait after reaching expectedTotalBytes
-const GRACE_WINDOW_OPEN_SECS: u64 = 12; // Grace wait when waiting for next encrypted block
+const SESSION_IDLE_TIMEOUT_SECS: u64 = 45; // Incomplete chunk stream idle timeout -> FAILED (NEVER Completed)
+const MAX_COMPLETION_TOLERANCE_BYTES: u64 = 64 * 1024; // Max framing tolerance: min(1%, 64 KiB)
 
 pub type FdReadFn = extern "C" fn(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64;
 pub type FdCloseFn = extern "C" fn(fd: i32);
@@ -72,6 +73,10 @@ pub struct StartUploadRequest {
     pub slice_start: u64,
     #[serde(default)]
     pub is_chunk: bool,
+    #[serde(default)]
+    pub session_complete: bool,
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
@@ -144,6 +149,50 @@ fn sanitize_display_name(file_name: &str, real_file_name: &str, target_url: &str
     format!("{}_upload_{}.bin", prefix, ts_sec)
 }
 
+/// Strict completion guard:
+/// NEVER allows `COMPLETED` if `expected_total_bytes > 0` and `uploaded_bytes` falls short
+/// by more than `min(1% of expected_total_bytes, 64 KiB)` unless the site explicitly sent
+/// `session_complete = true` on its final commit request.
+fn is_byte_complete(
+    uploaded_bytes: u64,
+    expected_total_bytes: u64,
+    explicit_session_complete: bool,
+) -> bool {
+    if explicit_session_complete {
+        return true;
+    }
+    if expected_total_bytes == 0 {
+        return uploaded_bytes > 0;
+    }
+    let tolerance = (expected_total_bytes / 100).min(MAX_COMPLETION_TOLERANCE_BYTES);
+    uploaded_bytes.saturating_add(tolerance) >= expected_total_bytes
+}
+
+fn is_chunked_endpoint_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/storage/blocks")
+        || lower.contains("/blocks")
+        || lower.contains("/chunks")
+        || lower.contains("/parts")
+        || lower.contains("uploadid=")
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 #[derive(Clone)]
 pub struct TorConfig {
     pub enabled: bool,
@@ -180,8 +229,13 @@ struct UploadSessionState {
     parent_session_id: String,
     root_domain: String,
     is_chunked: AtomicBool,
+    explicit_session_complete: AtomicBool,
+    idle_timeout_secs: AtomicU64,
     expected_total_bytes: AtomicU64,
     completed_bytes: AtomicU64,
+    bytes_uploaded_while_parked: AtomicU64,
+    last_chunk_timestamp_ms: AtomicI64,
+    last_accounted_uploaded: AtomicU64,
     in_flight_chunks: AtomicUsize,
     chunk_count: AtomicU32,
     finalize_gen: AtomicU64,
@@ -212,16 +266,29 @@ impl UploadSessionState {
         expected_total_bytes: u64,
         initial_completed_bytes: u64,
         initial_chunk_count: u32,
+        initial_parked_bytes: u64,
+        initial_last_chunk_ms: i64,
+        idle_timeout_secs: u64,
     ) -> Self {
         let now = Instant::now();
+        let resolved_idle = if idle_timeout_secs > 0 {
+            idle_timeout_secs
+        } else {
+            SESSION_IDLE_TIMEOUT_SECS
+        };
         Self {
             upload_id,
             webview_id,
             parent_session_id,
             root_domain,
             is_chunked: AtomicBool::new(is_chunked),
+            explicit_session_complete: AtomicBool::new(false),
+            idle_timeout_secs: AtomicU64::new(resolved_idle),
             expected_total_bytes: AtomicU64::new(expected_total_bytes),
             completed_bytes: AtomicU64::new(initial_completed_bytes),
+            bytes_uploaded_while_parked: AtomicU64::new(initial_parked_bytes),
+            last_chunk_timestamp_ms: AtomicI64::new(initial_last_chunk_ms),
+            last_accounted_uploaded: AtomicU64::new(initial_completed_bytes),
             in_flight_chunks: AtomicUsize::new(0),
             chunk_count: AtomicU32::new(initial_chunk_count.max(1)),
             finalize_gen: AtomicU64::new(1),
@@ -248,6 +315,34 @@ impl UploadSessionState {
 
     fn unified_total_bytes(&self, uploaded: u64) -> u64 {
         self.expected_total_bytes.load(Ordering::Acquire).max(uploaded)
+    }
+
+    /// Atomically advances the high-water uploaded byte counter and credits any new
+    /// bytes transferred while `is_parked == true` to `bytes_uploaded_while_parked`.
+    fn record_progress_delta(&self, aggregate_uploaded: u64, is_parked: bool, now_ms: i64) -> u64 {
+        self.last_chunk_timestamp_ms.store(now_ms, Ordering::Release);
+        let mut prev = self.last_accounted_uploaded.load(Ordering::Acquire);
+        while aggregate_uploaded > prev {
+            match self.last_accounted_uploaded.compare_exchange_weak(
+                prev,
+                aggregate_uploaded,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if is_parked {
+                        let delta = aggregate_uploaded - prev;
+                        return self
+                            .bytes_uploaded_while_parked
+                            .fetch_add(delta, Ordering::AcqRel)
+                            .saturating_add(delta);
+                    }
+                    break;
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+        self.bytes_uploaded_while_parked.load(Ordering::Acquire)
     }
 
     /// Computes smoothed EWMA speed (alpha = 0.25) and ETA across the unified session.
@@ -381,6 +476,8 @@ pub struct UploadEngine {
     domain_to_upload_id: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
     /// Active JS chunker heartbeats per `webview_id` -> `(active_count, last_heartbeat_ms)`
     active_js_heartbeats: Arc<Mutex<HashMap<String, (i32, i64)>>>,
+    /// Currently parked background WebView IDs (authoritative proof of website switching)
+    parked_webviews: Arc<Mutex<HashSet<String>>>,
 }
 
 impl UploadEngine {
@@ -403,7 +500,83 @@ impl UploadEngine {
             session_key_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             domain_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             active_js_heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            parked_webviews: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn mark_webview_parked(&self, webview_id: &str, is_parked: bool) -> bool {
+        let wvid = webview_id.trim();
+        if wvid.is_empty() {
+            return false;
+        }
+        let mut guard = self.parked_webviews.lock();
+        if is_parked {
+            guard.insert(wvid.to_string());
+        } else {
+            guard.remove(wvid);
+        }
+        true
+    }
+
+    pub fn is_webview_parked(&self, webview_id: &str) -> bool {
+        let wvid = webview_id.trim();
+        if wvid.is_empty() {
+            return false;
+        }
+        self.parked_webviews.lock().contains(wvid)
+    }
+
+    pub fn get_background_proof_json(&self) -> String {
+        let mut parked_ids: Vec<String> = self.parked_webviews.lock().iter().cloned().collect();
+        parked_ids.sort();
+        let parked_set: HashSet<String> = parked_ids.iter().cloned().collect();
+
+        let live_sessions: Vec<Arc<UploadSessionState>> =
+            self.sessions.lock().values().cloned().collect();
+
+        let mut active_parked_session_count: usize = 0;
+        let mut live_parked_bytes: u64 = 0;
+        let mut latest_chunk_ts: i64 = 0;
+        let mut session_entries = Vec::with_capacity(live_sessions.len());
+
+        for sess in &live_sessions {
+            let is_parked = !sess.webview_id.is_empty() && parked_set.contains(&sess.webview_id);
+            if is_parked {
+                active_parked_session_count += 1;
+            }
+            let uploaded = sess.total_uploaded_bytes();
+            let total = sess.unified_total_bytes(uploaded);
+            let parked_bytes = sess.bytes_uploaded_while_parked.load(Ordering::Acquire);
+            let last_ts = sess.last_chunk_timestamp_ms.load(Ordering::Acquire);
+            live_parked_bytes = live_parked_bytes.saturating_add(parked_bytes);
+            if last_ts > latest_chunk_ts {
+                latest_chunk_ts = last_ts;
+            }
+            session_entries.push(serde_json::json!({
+                "upload_id": sess.upload_id,
+                "webview_id": sess.webview_id,
+                "is_parked": is_parked,
+                "uploaded_bytes": uploaded,
+                "total_bytes": total,
+                "bytes_uploaded_while_parked": parked_bytes,
+                "last_chunk_timestamp_ms": last_ts,
+                "chunk_count": sess.chunk_count.load(Ordering::Acquire)
+            }));
+        }
+
+        let persisted_parked_bytes = self.db.sum_bytes_uploaded_while_parked();
+        let total_parked_bytes = persisted_parked_bytes.max(live_parked_bytes);
+
+        serde_json::json!({
+            "parked_webview_ids": parked_ids,
+            "parked_webview_count": parked_set.len(),
+            "active_session_count": live_sessions.len(),
+            "active_parked_session_count": active_parked_session_count,
+            "total_bytes_uploaded_while_parked": total_parked_bytes,
+            "last_chunk_timestamp_ms": latest_chunk_ts,
+            "sessions": session_entries
+        })
+        .to_string()
     }
 
     fn compute_route_badge(target_url: &str, tor_enabled: bool) -> String {
@@ -481,7 +654,8 @@ impl UploadEngine {
         let raw_is_generic = is_generic_blob_name(&req.file_name);
         let is_chunk_like = req.is_chunk
             || raw_is_generic
-            || expected_total > req.file_size_bytes;
+            || expected_total > req.file_size_bytes
+            || is_chunked_endpoint_url(&req.target_url);
 
         // 1. Resolve existing parent upload isolated by (webview_id, parent_session_id)
         let existing_record = self.find_parent_record(
@@ -530,12 +704,25 @@ impl UploadEngine {
                 let mut map = self.sessions.lock();
                 if let Some(active_sess) = map.get(&existing.id) {
                     active_sess.is_chunked.store(true, Ordering::Release);
+                    if req.session_complete {
+                        active_sess
+                            .explicit_session_complete
+                            .store(true, Ordering::Release);
+                    }
+                    if req.idle_timeout_secs > 0 {
+                        active_sess
+                            .idle_timeout_secs
+                            .store(req.idle_timeout_secs, Ordering::Release);
+                    }
                     active_sess
                         .expected_total_bytes
                         .fetch_max(existing.total_bytes, Ordering::AcqRel);
                     active_sess.chunk_count.store(next_chunks, Ordering::Release);
                     active_sess.finalize_gen.fetch_add(1, Ordering::AcqRel);
                     active_sess.user_cancelled.store(false, Ordering::Release);
+                    active_sess
+                        .last_chunk_timestamp_ms
+                        .store(now, Ordering::Release);
                     Arc::clone(active_sess)
                 } else {
                     let created = Arc::new(UploadSessionState::new(
@@ -547,7 +734,15 @@ impl UploadEngine {
                         existing.total_bytes,
                         existing.uploaded_bytes,
                         next_chunks,
+                        existing.bytes_uploaded_while_parked,
+                        existing.last_chunk_timestamp_ms.max(now),
+                        req.idle_timeout_secs,
                     ));
+                    if req.session_complete {
+                        created
+                            .explicit_session_complete
+                            .store(true, Ordering::Release);
+                    }
                     map.insert(existing.id.clone(), Arc::clone(&created));
                     created
                 }
@@ -606,6 +801,8 @@ impl UploadEngine {
                     "Unified upload session started ({} bytes)",
                     expected_total
                 )],
+                bytes_uploaded_while_parked: 0,
+                last_chunk_timestamp_ms: now,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
@@ -620,7 +817,13 @@ impl UploadEngine {
                 expected_total,
                 0,
                 1,
+                0,
+                now,
+                req.idle_timeout_secs,
             ));
+            if req.session_complete {
+                sess.explicit_session_complete.store(true, Ordering::Release);
+            }
             self.sessions.lock().insert(id.clone(), Arc::clone(&sess));
             if !resolved_session_key.is_empty() {
                 self.session_key_to_upload_id
@@ -789,7 +992,16 @@ impl UploadEngine {
             true
         } else if sess.in_flight_chunks.load(Ordering::Acquire) == 0 {
             let finalize_token = sess.finalize_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            self.schedule_session_finalization(rt, sess, finalize_token, Duration::from_secs(2));
+            let uploaded = sess.total_uploaded_bytes();
+            let expected = sess.expected_total_bytes.load(Ordering::Acquire);
+            let explicit = sess.explicit_session_complete.load(Ordering::Acquire);
+            let idle_secs = sess.idle_timeout_secs.load(Ordering::Acquire).max(1);
+            let delay = if is_byte_complete(uploaded, expected, explicit) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(idle_secs)
+            };
+            self.schedule_session_finalization(rt, sess, finalize_token, delay);
             true
         } else {
             true
@@ -909,6 +1121,7 @@ impl UploadEngine {
         self.session_key_to_upload_id.lock().clear();
         self.domain_to_upload_id.lock().clear();
         self.active_js_heartbeats.lock().clear();
+        self.parked_webviews.lock().clear();
     }
 
     fn cleanup_session_maps(&self, session: &UploadSessionState) {
@@ -945,6 +1158,7 @@ impl UploadEngine {
         };
         if !still_active {
             self.active_js_heartbeats.lock().remove(wvid);
+            self.parked_webviews.lock().remove(wvid);
             let ev = serde_json::json!({
                 "type": "WEBVIEW_SESSION_DONE",
                 "webview_id": wvid
@@ -961,6 +1175,7 @@ impl UploadEngine {
         grace_delay: Duration,
     ) {
         let engine = Arc::clone(self);
+        let rt_clone = rt.clone();
         rt.spawn(async move {
             tokio::time::sleep(grace_delay).await;
             if session.finalize_gen.load(Ordering::Acquire) != expected_gen {
@@ -975,36 +1190,107 @@ impl UploadEngine {
                 return;
             }
             let uploaded = session.total_uploaded_bytes();
+            let expected = session.expected_total_bytes.load(Ordering::Acquire);
+            let explicit_complete = session.explicit_session_complete.load(Ordering::Acquire);
             let total = session.unified_total_bytes(uploaded);
             let (_speed, avg_bps, _) = session.sample_ewma_speed_and_eta(uploaded, total);
             let chunks = session.chunk_count.load(Ordering::Acquire);
-            let sha = session.last_sha256.lock().clone();
-            let final_resp = session.last_response_body.lock().clone();
-            let log_msg = format!(
-                "Unified upload completed ({} chunks, {} bytes)",
-                chunks, uploaded
-            );
+            let parked_bytes = session.bytes_uploaded_while_parked.load(Ordering::Acquire);
+            let last_chunk_ts = session.last_chunk_timestamp_ms.load(Ordering::Acquire);
 
-            let _ = engine
-                .db
-                .update_progress(&session.upload_id, uploaded, total, 0, avg_bps, 0);
-            if !final_resp.is_empty() {
-                let _ = engine
-                    .db
-                    .update_final_response(&session.upload_id, &final_resp);
-            }
-            let _ = engine.db.update_status_and_log(
+            let _ = engine.db.update_progress(
                 &session.upload_id,
-                "COMPLETED",
-                "",
-                Some(&log_msg),
-                if sha.is_empty() { None } else { Some(&sha) },
-                Some(!sha.is_empty()),
+                uploaded,
+                total,
+                0,
+                avg_bps,
+                0,
+                parked_bytes,
+                last_chunk_ts,
             );
 
-            engine.cleanup_session_maps(&session);
-            engine.emit_status_event(&session.upload_id, "COMPLETED", &log_msg);
-            engine.maybe_emit_webview_session_done(&session.webview_id);
+            // STRICT COMPLETION GUARD: NEVER transition partial uploads to COMPLETED
+            if is_byte_complete(uploaded, expected, explicit_complete) {
+                let sha = session.last_sha256.lock().clone();
+                let final_resp = session.last_response_body.lock().clone();
+                let log_msg = if parked_bytes > 0 {
+                    format!(
+                        "Unified upload completed ({} chunks, {} — {} transferred while parked)",
+                        chunks,
+                        format_bytes_human(uploaded),
+                        format_bytes_human(parked_bytes)
+                    )
+                } else {
+                    format!(
+                        "Unified upload completed ({} chunks, {} bytes)",
+                        chunks, uploaded
+                    )
+                };
+
+                if !final_resp.is_empty() {
+                    let _ = engine
+                        .db
+                        .update_final_response(&session.upload_id, &final_resp);
+                }
+                let _ = engine.db.update_status_and_log(
+                    &session.upload_id,
+                    "COMPLETED",
+                    "",
+                    Some(&log_msg),
+                    if sha.is_empty() { None } else { Some(&sha) },
+                    Some(!sha.is_empty()),
+                );
+
+                engine.cleanup_session_maps(&session);
+                engine.emit_status_event(&session.upload_id, "COMPLETED", &log_msg);
+                engine.maybe_emit_webview_session_done(&session.webview_id);
+            } else {
+                // If JS is still actively heartbeating on a real (45s) timeout, extend once more
+                let idle_secs = session.idle_timeout_secs.load(Ordering::Acquire).max(1);
+                let has_fresh_hb = if !session.webview_id.is_empty()
+                    && idle_secs >= SESSION_IDLE_TIMEOUT_SECS
+                {
+                    let now = HistoryDb::now_ms();
+                    engine
+                        .active_js_heartbeats
+                        .lock()
+                        .get(&session.webview_id)
+                        .map(|&(cnt, ts)| cnt > 0 && now.saturating_sub(ts) <= JS_HEARTBEAT_FRESH_MS)
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                if has_fresh_hb {
+                    let next_gen = session.finalize_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    engine.schedule_session_finalization(
+                        &rt_clone,
+                        Arc::clone(&session),
+                        next_gen,
+                        Duration::from_secs(idle_secs),
+                    );
+                    return;
+                }
+
+                let reason = format!(
+                    "Interrupted at {} / {} — page/chunk stream stopped before completion",
+                    format_bytes_human(uploaded),
+                    format_bytes_human(expected)
+                );
+                let _ = engine.db.update_status_and_log(
+                    &session.upload_id,
+                    "FAILED",
+                    &reason,
+                    Some(&reason),
+                    None,
+                    None,
+                );
+
+                engine.cleanup_session_maps(&session);
+                engine.emit_status_event(&session.upload_id, "FAILED", &reason);
+                engine.emit_error_event(&session.upload_id, &session.webview_id, "", &reason);
+                engine.maybe_emit_webview_session_done(&session.webview_id);
+            }
         });
     }
 
@@ -1194,6 +1480,7 @@ impl UploadEngine {
             let req_id_for_progress = req.request_id.clone();
             let chunk_key_for_progress = chunk_key.clone();
             let sess_for_progress = Arc::clone(&session);
+            let parked_for_progress = Arc::clone(&self.parked_webviews);
 
             let stream = FdChunkStream {
                 fd,
@@ -1214,6 +1501,14 @@ impl UploadEngine {
                     }
                     let aggregate_sent = sess_for_progress.total_uploaded_bytes();
                     let unified_total = sess_for_progress.unified_total_bytes(aggregate_sent);
+                    let now_ms = HistoryDb::now_ms();
+                    let is_parked = !wvid_for_progress.is_empty()
+                        && parked_for_progress.lock().contains(&wvid_for_progress);
+                    let parked_bytes = sess_for_progress.record_progress_delta(
+                        aggregate_sent,
+                        is_parked,
+                        now_ms,
+                    );
                     let (speed_bps, _avg, eta_sec) =
                         sess_for_progress.sample_ewma_speed_and_eta(aggregate_sent, unified_total);
                     let ev = serde_json::json!({
@@ -1226,7 +1521,10 @@ impl UploadEngine {
                         "chunk_loaded": sent_in_chunk,
                         "chunk_total": file_len,
                         "speed_bps": speed_bps,
-                        "eta_seconds": eta_sec
+                        "eta_seconds": eta_sec,
+                        "is_parked": is_parked,
+                        "bytes_uploaded_while_parked": parked_bytes,
+                        "last_chunk_timestamp_ms": now_ms
                     });
                     (emit_for_progress)(&ev.to_string());
                 }),
@@ -1314,25 +1612,44 @@ impl UploadEngine {
                             .fetch_add(file_len, Ordering::AcqRel);
 
                         let aggregate_uploaded = session.total_uploaded_bytes();
+                        let expected_total = session.expected_total_bytes.load(Ordering::Acquire);
+                        let explicit_complete =
+                            session.explicit_session_complete.load(Ordering::Acquire);
                         let unified_total = session.unified_total_bytes(aggregate_uploaded);
+                        let now_ms = HistoryDb::now_ms();
+                        let is_parked = self.is_webview_parked(&session.webview_id);
+                        let parked_bytes = session.record_progress_delta(
+                            aggregate_uploaded,
+                            is_parked,
+                            now_ms,
+                        );
                         let (speed_bps, avg_bps, eta_sec) = session
                             .sample_ewma_speed_and_eta(aggregate_uploaded, unified_total);
 
                         let is_chunked = session.is_chunked.load(Ordering::Acquire);
+                        let single_shot_complete = !is_chunked
+                            && is_byte_complete(
+                                aggregate_uploaded,
+                                expected_total,
+                                explicit_complete,
+                            );
+
                         let _ = self.db.update_progress(
                             &upload_id,
                             aggregate_uploaded,
                             unified_total,
-                            if is_chunked { speed_bps } else { 0 },
+                            if single_shot_complete { 0 } else { speed_bps },
                             avg_bps,
-                            if is_chunked { eta_sec } else { 0 },
+                            if single_shot_complete { 0 } else { eta_sec },
+                            parked_bytes,
+                            now_ms,
                         );
 
                         if !clipped_resp.is_empty() {
                             let _ = self.db.update_final_response(&upload_id, &clipped_resp);
                         }
 
-                        if !is_chunked {
+                        if single_shot_complete {
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "COMPLETED",
@@ -1359,9 +1676,12 @@ impl UploadEngine {
                             "upload_id": upload_id,
                             "webview_id": session.webview_id,
                             "request_id": req.request_id,
-                            "session_completed": !is_chunked,
+                            "session_completed": single_shot_complete,
                             "uploaded_bytes": aggregate_uploaded,
                             "total_bytes": unified_total,
+                            "is_parked": is_parked,
+                            "bytes_uploaded_while_parked": parked_bytes,
+                            "last_chunk_timestamp_ms": now_ms,
                             "status": status,
                             "headers": flat_headers,
                             "body": body_text.chars().take(16384).collect::<String>(),
@@ -1523,9 +1843,16 @@ impl UploadEngine {
             (self.fd_close)(owned_fd);
         }
 
-        // Handle session-level completion / failure / grace window when no chunks remain in flight
+        // Handle session-level completion / failure / strict idle timeout when no chunks remain in flight
         if remaining_in_flight == 0 {
-            if !session.is_chunked.load(Ordering::Acquire) || chunk_failed_terminal {
+            let uploaded = session.total_uploaded_bytes();
+            let expected = session.expected_total_bytes.load(Ordering::Acquire);
+            let explicit_complete = session.explicit_session_complete.load(Ordering::Acquire);
+            let byte_complete = is_byte_complete(uploaded, expected, explicit_complete);
+
+            if (!session.is_chunked.load(Ordering::Acquire) && byte_complete)
+                || chunk_failed_terminal
+            {
                 self.cleanup_session_maps(&session);
                 self.maybe_emit_webview_session_done(&session.webview_id);
             } else if chunk_succeeded
@@ -1533,12 +1860,12 @@ impl UploadEngine {
                 && !session.user_cancelled.load(Ordering::Acquire)
             {
                 let finalize_token = session.finalize_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                let uploaded = session.total_uploaded_bytes();
-                let expected = session.expected_total_bytes.load(Ordering::Acquire);
-                let delay = if expected > 0 && uploaded >= expected {
-                    Duration::from_secs(GRACE_WINDOW_COMPLETE_SECS)
+                let idle_secs = session.idle_timeout_secs.load(Ordering::Acquire).max(1);
+                let delay = if byte_complete {
+                    Duration::from_secs(idle_secs.min(GRACE_WINDOW_COMPLETE_SECS))
                 } else {
-                    Duration::from_secs(GRACE_WINDOW_OPEN_SECS)
+                    // Never mark partial uploads COMPLETED: wait full idle timeout, then FAILED
+                    Duration::from_secs(idle_secs)
                 };
                 self.schedule_session_finalization(
                     &rt,

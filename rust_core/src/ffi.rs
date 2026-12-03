@@ -171,6 +171,44 @@ pub unsafe extern "C" fn putair_has_active_js_session(webview_id: *const c_char)
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_mark_webview_parked(
+    webview_id: *const c_char,
+    is_parked: bool,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let wvid = cstr_to_string(webview_id);
+        if core.uploader.mark_webview_parked(&wvid, is_parked) {
+            0
+        } else {
+            -2
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_get_background_proof_json() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
+                    .to_string(),
+            );
+        };
+        string_to_cstr(core.uploader.get_background_proof_json())
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
+                .to_string(),
+        )
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_control_upload(upload_id: *const c_char, action: i32) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
