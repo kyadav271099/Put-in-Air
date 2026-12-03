@@ -143,7 +143,7 @@ object NativeBridge {
     private const val PREFS_PREVIEW_FALLBACK = "putair_preview_store"
     private const val KEY_SITE_ADBLOCK_JSON = "site_adblock_json"
     private const val KEY_FAVORITES_JSON = "favorites_json"
-    private const val JS_HEARTBEAT_TTL_MS = 20_000L
+    private const val JS_HEARTBEAT_TTL_MS = 35_000L
 
     const val ACTION_PAUSE = 0
     const val ACTION_RESUME = 1

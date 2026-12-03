@@ -564,11 +564,21 @@ fun BrowserScreen(
 
         // Main Content Canvas: Single zero-detach deck hosting BOTH parked & active foreground WebViews
         // so parking an uploading WebView NEVER removes it from its Window parent or fires onDetachedFromWindow().
+        // Parked WebViews remain View.VISIBLE with alpha = 0.01f at zIndex(-1f) behind an opaque
+        // background layer at zIndex(0f) so Chromium never suspends their JS timers or WebWorkers.
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            // Opaque backdrop at zIndex(0f) completely masks zIndex(-1f) parked WebViews (alpha = 0.01f)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(0f)
+                    .background(MaterialTheme.colorScheme.background)
+            )
+
             val liveDeck = if (allLiveWebViews.isEmpty()) listOf(currentManaged) else allLiveWebViews
             liveDeck.forEach { managed ->
                 val isForegroundActive =
@@ -582,17 +592,23 @@ fun BrowserScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
+                            webView.visibility = android.view.View.VISIBLE
                             webView.onResume()
                             webView.resumeTimers()
                             webView
                         },
                         update = { wv ->
+                            if (wv.visibility != android.view.View.VISIBLE) {
+                                wv.visibility = android.view.View.VISIBLE
+                            }
                             if (isForegroundActive) {
                                 wv.isFocusable = true
                                 wv.isFocusableInTouchMode = true
+                                wv.isClickable = true
                             } else {
                                 wv.isFocusable = false
                                 wv.isFocusableInTouchMode = false
+                                wv.isClickable = false
                                 wv.onResume()
                                 wv.resumeTimers()
                             }
@@ -600,7 +616,7 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(if (isForegroundActive) 1f else -1f)
-                            .graphicsLayer { alpha = if (isForegroundActive) 1f else 0f }
+                            .graphicsLayer { alpha = if (isForegroundActive) 1f else 0.01f }
                             .testTag(
                                 if (managed.webviewId == currentManaged.webviewId) {
                                     "chromium_webview"

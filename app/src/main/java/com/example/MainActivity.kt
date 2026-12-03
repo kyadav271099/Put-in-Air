@@ -233,12 +233,14 @@ private fun PersistentTabCanvas(
     val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Permanently mounted Browser layer hosting the unified zero-detach WebView deck
+        // Permanently mounted Browser layer hosting the unified zero-detach WebView deck.
+        // Uses alpha = 0.01f (NEVER 0f) behind opaque Uploads/Diagnostics layers at zIndex(2f)
+        // so Chromium never freezes background JS/WebWorker upload chunkers on tab switches.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(if (isBrowserTab) 2f else 0f)
-                .graphicsLayer { alpha = if (isBrowserTab) 1f else 0f }
+                .graphicsLayer { alpha = if (isBrowserTab) 1f else 0.01f }
         ) {
             BrowserScreen(
                 pendingUrlToOpen = pendingUrl,

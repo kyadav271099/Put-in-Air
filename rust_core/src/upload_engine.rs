@@ -1,6 +1,8 @@
 use crate::adblock_engine::AdblockEngine;
 use crate::history_db::{extract_root_domain, normalize_host, HistoryDb, UploadHistoryRecord};
-use crate::inspector_fixer::{InspectorFixer, RecoveryAction, STALL_WATCHDOG_SECS};
+use crate::inspector_fixer::{
+    InspectorFixer, RecoveryAction, STALL_WATCHDOG_DIRECT_SECS, STALL_WATCHDOG_TOR_SECS,
+};
 use bytes::Bytes;
 use futures_core::Stream;
 use parking_lot::{Mutex, RwLock};
@@ -21,9 +23,9 @@ use uuid::Uuid;
 
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB zero-spike chunks
 const BLOB_BURST_WINDOW_MS: i64 = 120_000; // 120s aggregation window for chunked bursts
-const JS_HEARTBEAT_FRESH_MS: i64 = 20_000; // 20s freshness window for active JS chunkers
+const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s active JS chunker heartbeats
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 4; // Grace wait after reaching expectedTotalBytes
-const SESSION_IDLE_TIMEOUT_SECS: u64 = 45; // Incomplete chunk stream idle timeout -> FAILED (NEVER Completed)
+const SESSION_IDLE_TIMEOUT_SECS: u64 = 180; // 180s (3 min) incomplete chunk stream idle timeout -> FAILED (NEVER Completed)
 const MAX_COMPLETION_TOLERANCE_BYTES: u64 = 64 * 1024; // Max framing tolerance: min(1%, 64 KiB)
 
 pub type FdReadFn = extern "C" fn(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64;
@@ -386,6 +388,7 @@ struct FdChunkStream {
     suffix: Option<Bytes>,
     sent_counter: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
+    body_writing_active: Arc<AtomicBool>,
     start_instant: Instant,
     hasher: Arc<Mutex<Sha256>>,
     cancel_token: CancellationToken,
@@ -404,6 +407,7 @@ impl Stream for FdChunkStream {
     fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if this.cancel_token.is_cancelled() {
+            this.body_writing_active.store(false, Ordering::Release);
             return Poll::Ready(Some(Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "Upload cancelled or paused",
@@ -413,7 +417,8 @@ impl Stream for FdChunkStream {
         // 1. Emit multipart header prefix if present
         if let Some(prefix) = this.prefix.take() {
             this.last_activity_ms
-                .store(this.elapsed_ms(), Ordering::Relaxed);
+                .store(this.elapsed_ms(), Ordering::Release);
+            this.body_writing_active.store(true, Ordering::Release);
             return Poll::Ready(Some(Ok(prefix)));
         }
 
@@ -425,6 +430,7 @@ impl Stream for FdChunkStream {
 
             let n = (this.fd_read)(this.fd, this.offset, buf.as_mut_ptr(), to_read as u64);
             if n < 0 {
+                this.body_writing_active.store(false, Ordering::Release);
                 return Poll::Ready(Some(Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     format!("Native fd pread error code {}", n),
@@ -445,7 +451,8 @@ impl Stream for FdChunkStream {
                     .fetch_add(read_len as u64, Ordering::Relaxed)
                     + read_len as u64;
                 this.last_activity_ms
-                    .store(this.elapsed_ms(), Ordering::Relaxed);
+                    .store(this.elapsed_ms(), Ordering::Release);
+                this.body_writing_active.store(true, Ordering::Release);
                 (this.on_bytes_progress)(total_sent);
                 return Poll::Ready(Some(Ok(Bytes::from(buf))));
             }
@@ -454,10 +461,14 @@ impl Stream for FdChunkStream {
         // 3. Emit multipart closing boundary suffix if present
         if let Some(suffix) = this.suffix.take() {
             this.last_activity_ms
-                .store(this.elapsed_ms(), Ordering::Relaxed);
+                .store(this.elapsed_ms(), Ordering::Release);
+            this.body_writing_active.store(true, Ordering::Release);
             return Poll::Ready(Some(Ok(suffix)));
         }
 
+        // 4. Request body fully streamed to socket; disarm active body-write stall watchdog
+        //    so server-side block verification / HTTP response wait never triggers a false stall.
+        this.body_writing_active.store(false, Ordering::Release);
         Poll::Ready(None)
     }
 }
@@ -1245,7 +1256,7 @@ impl UploadEngine {
                 engine.emit_status_event(&session.upload_id, "COMPLETED", &log_msg);
                 engine.maybe_emit_webview_session_done(&session.webview_id);
             } else {
-                // If JS is still actively heartbeating on a real (45s) timeout, extend once more
+                // If JS is still actively heartbeating on the 180s parked timeout, extend cleanly
                 let idle_secs = session.idle_timeout_secs.load(Ordering::Acquire).max(1);
                 let has_fresh_hb = if !session.webview_id.is_empty()
                     && idle_secs >= SESSION_IDLE_TIMEOUT_SECS
@@ -1300,11 +1311,12 @@ impl UploadEngine {
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase().ends_with(".onion")))
             .unwrap_or(false);
+        let is_tor_route = tor.enabled || is_onion;
 
         let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(45))
-            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(if is_tor_route { 45 } else { 30 }))
+            .read_timeout(Duration::from_secs(if is_tor_route { 120 } else { 90 }))
+            .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(20))
             .http2_keep_alive_interval(Duration::from_secs(20))
             .http2_keep_alive_while_idle(true);
@@ -1313,7 +1325,7 @@ impl UploadEngine {
             builder = builder.http1_only();
         }
 
-        if tor.enabled || is_onion {
+        if is_tor_route {
             // socks5h:// forces remote Tor exit/rendezvous DNS resolution (zero DNS leaks)
             let proxy_uri = format!("socks5h://{}:{}", tor.socks_host, tor.socks_port);
             let proxy = Proxy::all(&proxy_uri)
@@ -1342,6 +1354,10 @@ impl UploadEngine {
         let mut current_offset: u64 = 0;
         let mut chunk_succeeded = false;
         let mut chunk_failed_terminal = false;
+        let is_onion_url = Url::parse(&req.target_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase().ends_with(".onion")))
+            .unwrap_or(false);
 
         loop {
             if session.user_cancelled.load(Ordering::SeqCst) {
@@ -1367,6 +1383,12 @@ impl UploadEngine {
             let attempt_cancel = CancellationToken::new();
             let attempt_cancel_for_parent = attempt_cancel.clone();
             let parent_cancel = control.cancel_token.clone();
+            let tor_route_now = self.tor_cfg.read().enabled || is_onion_url;
+            let stall_threshold_secs = if tor_route_now {
+                STALL_WATCHDOG_TOR_SECS
+            } else {
+                STALL_WATCHDOG_DIRECT_SECS
+            };
 
             let client = match self.build_http_client(force_http1, &req.target_url) {
                 Ok(c) => c,
@@ -1387,6 +1409,7 @@ impl UploadEngine {
 
             let sent_counter = Arc::new(AtomicU64::new(current_offset));
             let last_activity_ms = Arc::new(AtomicU64::new(0));
+            let body_writing_active = Arc::new(AtomicBool::new(false));
             let attempt_start = Instant::now();
             let hasher = Arc::new(Mutex::new(Sha256::new()));
 
@@ -1491,6 +1514,7 @@ impl UploadEngine {
                 suffix: suffix_bytes,
                 sent_counter: Arc::clone(&sent_counter),
                 last_activity_ms: Arc::clone(&last_activity_ms),
+                body_writing_active: Arc::clone(&body_writing_active),
                 start_instant: attempt_start,
                 hasher: Arc::clone(&hasher),
                 cancel_token: attempt_cancel.clone(),
@@ -1537,11 +1561,15 @@ impl UploadEngine {
                 .body(Body::wrap_stream(stream))
                 .send();
 
-            // 15-second zero-speed dead-socket watchdog running concurrently
+            // Active body-write stall watchdog (45s Direct / 60s Tor):
+            // ONLY armed while `body_writing_active == true` (chunk body actively writing to socket),
+            // NEVER during inter-chunk WebWorker encryption gaps or server response commit waits.
             let watchdog_activity = Arc::clone(&last_activity_ms);
+            let watchdog_writing = Arc::clone(&body_writing_active);
             let watchdog_cancel = attempt_cancel.clone();
             let stall_flag = Arc::new(AtomicBool::new(false));
             let stall_flag_task = Arc::clone(&stall_flag);
+            let watchdog_threshold_ms = stall_threshold_secs.saturating_mul(1000);
             let watchdog_handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(2));
                 loop {
@@ -1549,9 +1577,12 @@ impl UploadEngine {
                     if watchdog_cancel.is_cancelled() {
                         break;
                     }
+                    if !watchdog_writing.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let elapsed = attempt_start.elapsed().as_millis() as u64;
-                    let last = watchdog_activity.load(Ordering::Relaxed);
-                    if elapsed.saturating_sub(last) >= STALL_WATCHDOG_SECS * 1000 {
+                    let last = watchdog_activity.load(Ordering::Acquire);
+                    if elapsed.saturating_sub(last) >= watchdog_threshold_ms {
                         stall_flag_task.store(true, Ordering::SeqCst);
                         watchdog_cancel.cancel();
                         break;
@@ -1586,7 +1617,8 @@ impl UploadEngine {
                     let resp_headers = resp.headers().clone();
                     let body_text = resp.text().await.unwrap_or_default();
 
-                    if let Some(acked) = InspectorFixer::parse_resumed_offset(&resp_headers) {
+                    let server_acked_offset = InspectorFixer::parse_resumed_offset(&resp_headers);
+                    if let Some(acked) = server_acked_offset {
                         current_offset = acked.min(file_len);
                     }
 
@@ -1726,7 +1758,7 @@ impl UploadEngine {
                         continue;
                     }
 
-                    // 3. Transient or Terminal HTTP Error
+                    // 3. Transient or Terminal HTTP Error (transparent in-Rust chunk retry; never rejects JS Promise while retries remain)
                     attempt += 1;
                     let snippet: String = body_text.chars().take(180).collect();
                     match InspectorFixer::classify_error(
@@ -1741,6 +1773,10 @@ impl UploadEngine {
                             reason,
                         } => {
                             force_http1 = next_h1;
+                            if server_acked_offset.is_none() {
+                                current_offset = 0;
+                                session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                            }
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "ACTIVE",
@@ -1775,7 +1811,10 @@ impl UploadEngine {
                 Err(e) => {
                     attempt += 1;
                     let err_str = if stall_flag.load(Ordering::SeqCst) {
-                        "Stall watchdog: 0 B/s for 15s (dead socket)".to_string()
+                        format!(
+                            "{}s write-stall watchdog triggered (0 B/s during active body write)",
+                            stall_threshold_secs
+                        )
                     } else {
                         e.to_string()
                     };
@@ -1795,6 +1834,9 @@ impl UploadEngine {
                             reason,
                         } => {
                             force_http1 = next_h1;
+                            // Re-stream this exact chunk cleanly from slice_start inside Rust without rejecting JS Promise
+                            current_offset = 0;
+                            session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "ACTIVE",

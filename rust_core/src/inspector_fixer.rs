@@ -5,8 +5,10 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use url::Url;
 
-pub const STALL_WATCHDOG_SECS: u64 = 15;
-pub const MAX_AUTO_RETRIES: u32 = 8;
+pub const STALL_WATCHDOG_DIRECT_SECS: u64 = 45;
+pub const STALL_WATCHDOG_TOR_SECS: u64 = 60;
+pub const STALL_WATCHDOG_SECS: u64 = STALL_WATCHDOG_DIRECT_SECS;
+pub const MAX_AUTO_RETRIES: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptchaDetection {
@@ -126,6 +128,8 @@ impl InspectorFixer {
     }
 
     /// Classifies an upload failure or stall and selects the exact Auto-Fix action.
+    /// Up to `MAX_AUTO_RETRIES` (5) transparent in-Rust chunk retries are performed
+    /// with exponential backoff + HTTP/2 -> HTTP/1.1 fallback before any error is surfaced.
     pub fn classify_error(
         attempt: u32,
         error_msg: &str,
@@ -148,22 +152,49 @@ impl InspectorFixer {
             }
             if code == 408 || code == 429 || (500..=599).contains(&code) {
                 let delay = Self::backoff_with_jitter_ms(attempt, 1200, 30_000);
+                let next_http1 = already_http1 || attempt >= 2;
+                let proto_note = if next_http1 && !already_http1 {
+                    " + HTTP/1.1 fallback"
+                } else {
+                    ""
+                };
                 return RecoveryAction::RetryWithBackoff {
                     delay_ms: delay,
-                    force_http1: already_http1,
-                    reason: format!("Transient HTTP {} -> backing off {}ms", code, delay),
+                    force_http1: next_http1,
+                    reason: format!(
+                        "Transient HTTP {}{} -> retrying chunk in {}ms",
+                        code, proto_note, delay
+                    ),
                 };
             }
         }
 
-        let need_http1 = already_http1 || Self::should_fallback_http1(error_msg);
+        let is_stall = error_msg.to_ascii_lowercase().contains("stall");
+        let h2_error = Self::should_fallback_http1(error_msg);
+        let need_http1 = already_http1 || h2_error || is_stall || attempt >= 2;
         let delay = Self::backoff_with_jitter_ms(attempt, 1000, 25_000);
-        let reason = if need_http1 && !already_http1 {
-            format!("HTTP/2 StreamReset/Protocol error -> downgrading to HTTP/1.1 in {}ms", delay)
-        } else if error_msg.to_ascii_lowercase().contains("stall") {
-            format!("15s zero-speed stall watchdog triggered -> fresh socket in {}ms", delay)
+        let reason = if h2_error && !already_http1 {
+            format!(
+                "HTTP/2 StreamReset/Protocol error -> downgrading to HTTP/1.1 in {}ms",
+                delay
+            )
+        } else if is_stall {
+            let proto = if need_http1 && !already_http1 {
+                "HTTP/1.1 fallback socket"
+            } else {
+                "fresh socket"
+            };
+            format!("{} -> {} in {}ms", error_msg, proto, delay)
+        } else if need_http1 && !already_http1 {
+            format!(
+                "Socket interruption ({}) -> downgrading to HTTP/1.1 in {}ms",
+                error_msg, delay
+            )
         } else {
-            format!("Socket/route interruption ({}) -> retrying in {}ms", error_msg, delay)
+            format!(
+                "Socket/route interruption ({}) -> retrying in {}ms",
+                error_msg, delay
+            )
         };
 
         RecoveryAction::RetryWithBackoff {

@@ -300,7 +300,7 @@ class UploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 4_000L
+        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 10_000L
 
         private val _runtimeState = MutableStateFlow(ForegroundServiceProofState())
         val runtimeState: StateFlow<ForegroundServiceProofState> = _runtimeState.asStateFlow()

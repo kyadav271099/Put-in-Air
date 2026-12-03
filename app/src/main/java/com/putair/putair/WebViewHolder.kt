@@ -98,8 +98,9 @@ private data class BlobTempSession(
  * - Every `WebView` gets a unique `webviewId` injected at `DOCUMENT_START` (`window.__putairWebViewId`).
  * - When navigating to a new host (or Home/Favorite) while `NativeBridge.isJsSessionActive(activeWebViewId)`
  *   is true, the active `WebView` is parked into `parkedWebViews` (capped at 2 concurrent instances,
- *   mounted in a hidden zero-alpha non-interactive `Box` in `MainActivity.kt` with `onResume()` and
- *   `resumeTimers()` active) and a fresh foreground `WebView` is swapped in immediately.
+ *   mounted in a persistent window-attached `Box` at `zIndex(-1f)` with `View.VISIBLE`,
+ *   `alpha = 0.01f`, `RENDERER_PRIORITY_IMPORTANT`, `onResume()`, and `resumeTimers()` active)
+ *   and a fresh foreground `WebView` is swapped in immediately.
  * - Full-file native Rust `fd` uploads run decoupled in Rust, so navigating away without an active
  *   JS chunker simply reuses the current `WebView` without parking.
  * - Automatically destroys parked `WebView` instances on `WEBVIEW_SESSION_DONE(webviewId)` from Rust
@@ -453,9 +454,12 @@ class WebViewHolder(private val appContext: Context) {
         NativeBridge.markWebViewParked(toPark.webviewId, true)
 
         // 2. Keep the uploading WebView completely untouched (no loadUrl/stopLoading/onPause/pauseTimers),
-        //    non-focusable, non-touchable, and actively resumed in its existing Window parent.
+        //    non-focusable, non-clickable, non-touchable, RENDERER_PRIORITY_IMPORTANT, and actively
+        //    resumed inside its existing Window parent so Chromium never freezes its WebWorker chunker.
+        applyImportantRendererPriority(toPark.webView)
         toPark.webView.isFocusable = false
         toPark.webView.isFocusableInTouchMode = false
+        toPark.webView.isClickable = false
         toPark.webView.setOnTouchListener { _, _ -> true }
         resumeWebViewSafe(toPark.webView)
 
@@ -548,11 +552,20 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
+    private fun applyImportantRendererPriority(webView: WebView) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+        }
+    }
+
     private fun resumeWebViewSafe(webView: WebView) {
         runCatching {
             if (webView.visibility != View.VISIBLE) {
                 webView.visibility = View.VISIBLE
             }
+            applyImportantRendererPriority(webView)
             webView.onResume()
             webView.resumeTimers()
         }
@@ -734,6 +747,10 @@ class WebViewHolder(private val appContext: Context) {
         val webView = WebView(appContext)
         val managed = ManagedWebView(webviewId = webviewId, webView = webView)
         webView.visibility = View.VISIBLE
+        webView.isClickable = true
+        webView.isFocusable = true
+        webView.isFocusableInTouchMode = true
+        applyImportantRendererPriority(webView)
 
         // Prevent touches from leaking into obscured or parked WebViews
         webView.setOnTouchListener { _, _ ->

@@ -8,7 +8,9 @@
   var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (fallback only)
   var CHUNK_BURST_WINDOW_MS = 120000; // 120s window for multi-chunk / encrypted block bursts
   var FILE_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes max retention for active file sessions
-  var HEARTBEAT_INTERVAL_MS = 4000;
+  var HEARTBEAT_INTERVAL_MS = 10000; // 10s keep-alive heartbeat pulse for parked WebViews
+  var WEBLOCK_NAME = 'putair_active_upload';
+  var WEBLOCK_INTER_CHUNK_GRACE_MS = 25000; // Bridge brief WebWorker encryption gaps between chunks
 
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
@@ -19,7 +21,12 @@
   var domainFallbackSessions = Object.create(null);
   var fileSessions = []; // ordered newest-first
   var activeInFlightBySession = Object.create(null);
+  var activeUploadsTotal = 0;
   var heartbeatTimerId = null;
+  var webLockHeld = false;
+  var webLockReleaseFn = null;
+  var webLockEpoch = 0;
+  var webLockReleaseTimerId = null;
 
   var GENERIC_BLOB_NAMES = {
     '': true,
@@ -283,6 +290,89 @@
     return total;
   }
 
+  function hasPendingChunkedFileSession() {
+    var now = Date.now();
+    for (var i = 0; i < fileSessions.length; i++) {
+      var s = fileSessions[i];
+      if (!s) continue;
+      if (s.totalSizeBytes > 0 &&
+          s.bytesDispatched > 0 &&
+          s.bytesDispatched < s.totalSizeBytes &&
+          (now - s.lastUsedAt) <= WEBLOCK_INTER_CHUNK_GRACE_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function acquireUploadWebLock() {
+    if (webLockReleaseTimerId !== null) {
+      window.clearTimeout(webLockReleaseTimerId);
+      webLockReleaseTimerId = null;
+    }
+    if (webLockHeld) return;
+    try {
+      if (typeof navigator !== 'undefined' &&
+          navigator.locks &&
+          typeof navigator.locks.request === 'function') {
+        webLockHeld = true;
+        var epoch = ++webLockEpoch;
+        navigator.locks.request(WEBLOCK_NAME, function () {
+          return new Promise(function (resolve) {
+            if (epoch !== webLockEpoch || (activeUploadsTotal <= 0 && !hasPendingChunkedFileSession())) {
+              webLockHeld = false;
+              resolve();
+              return;
+            }
+            webLockReleaseFn = function () {
+              webLockReleaseFn = null;
+              webLockHeld = false;
+              resolve();
+            };
+          });
+        }).catch(function () {
+          if (epoch === webLockEpoch) {
+            webLockHeld = false;
+            webLockReleaseFn = null;
+          }
+        });
+      }
+    } catch (e) {
+      webLockHeld = false;
+    }
+  }
+
+  function releaseUploadWebLockNow() {
+    if (webLockReleaseTimerId !== null) {
+      window.clearTimeout(webLockReleaseTimerId);
+      webLockReleaseTimerId = null;
+    }
+    webLockEpoch += 1;
+    var fn = webLockReleaseFn;
+    webLockReleaseFn = null;
+    webLockHeld = false;
+    if (typeof fn === 'function') {
+      try { fn(); } catch (e) {}
+    }
+  }
+
+  function scheduleWebLockReleaseIfIdle(immediate) {
+    if (activeUploadsTotal > 0 || computeTotalActiveCount() > 0) return;
+    if (immediate || !hasPendingChunkedFileSession()) {
+      releaseUploadWebLockNow();
+      return;
+    }
+    // Keep WebLock held briefly while WebWorker encrypts the next chunk so Chromium does not freeze
+    if (webLockReleaseTimerId === null) {
+      webLockReleaseTimerId = window.setTimeout(function () {
+        webLockReleaseTimerId = null;
+        if (activeUploadsTotal <= 0 && computeTotalActiveCount() <= 0) {
+          releaseUploadWebLockNow();
+        }
+      }, WEBLOCK_INTER_CHUNK_GRACE_MS);
+    }
+  }
+
   function emitHeartbeat(sessionId) {
     var bridge = getBridge();
     if (!bridge || typeof bridge.onWebUploadHeartbeat !== 'function') return;
@@ -293,6 +383,7 @@
   }
 
   function ensureHeartbeatLoop(sessionId) {
+    acquireUploadWebLock();
     emitHeartbeat(sessionId);
     if (heartbeatTimerId === null && computeTotalActiveCount() > 0) {
       heartbeatTimerId = window.setInterval(function () {
@@ -301,8 +392,10 @@
           window.clearInterval(heartbeatTimerId);
           heartbeatTimerId = null;
           emitHeartbeat('');
+          scheduleWebLockReleaseIfIdle(false);
           return;
         }
+        acquireUploadWebLock();
         var activeKeys = Object.keys(activeInFlightBySession);
         var primarySid = '';
         for (var i = 0; i < activeKeys.length; i++) {
@@ -317,24 +410,29 @@
   }
 
   function markChunkStarted(sessionId, isChunk) {
+    activeUploadsTotal += 1;
+    acquireUploadWebLock();
     if (!sessionId || !isChunk) return;
     activeInFlightBySession[sessionId] = (activeInFlightBySession[sessionId] || 0) + 1;
     ensureHeartbeatLoop(sessionId);
   }
 
-  function markChunkFinished(sessionId, isChunk) {
-    if (!sessionId || !isChunk) return;
-    var prev = activeInFlightBySession[sessionId] || 0;
-    if (prev <= 1) {
-      delete activeInFlightBySession[sessionId];
-    } else {
-      activeInFlightBySession[sessionId] = prev - 1;
+  function markChunkFinished(sessionId, isChunk, forceReleaseLock) {
+    activeUploadsTotal = Math.max(0, activeUploadsTotal - 1);
+    if (sessionId && isChunk) {
+      var prev = activeInFlightBySession[sessionId] || 0;
+      if (prev <= 1) {
+        delete activeInFlightBySession[sessionId];
+      } else {
+        activeInFlightBySession[sessionId] = prev - 1;
+      }
+      emitHeartbeat(sessionId);
+      if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
+        window.clearInterval(heartbeatTimerId);
+        heartbeatTimerId = null;
+      }
     }
-    emitHeartbeat(sessionId);
-    if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
-      window.clearInterval(heartbeatTimerId);
-      heartbeatTimerId = null;
-    }
+    scheduleWebLockReleaseIfIdle(!!forceReleaseLock);
   }
 
   function findMatchingFileSession(targetAbsUrl, explicitName, explicitSize, sliceMeta) {
@@ -1007,7 +1105,7 @@
       }
 
       delete pendingRequests[msg.requestId];
-      markChunkFinished(entry.sessionId, entry.isChunk);
+      markChunkFinished(entry.sessionId, entry.isChunk, msg.event === 'error' || msg.sessionCompleted === true);
 
       if (msg.event === 'complete') {
         if (entry.type === 'fetch') {
@@ -1092,7 +1190,7 @@
       markChunkStarted(payload.uploadSessionId, payload.isChunk);
       var started = bridge.startUniversalUpload(JSON.stringify(payload));
       if (!started) {
-        markChunkFinished(payload.uploadSessionId, payload.isChunk);
+        markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
         if (origFormSubmit) Reflect.apply(origFormSubmit, form, []);
       }
     }).catch(function () {
@@ -1169,7 +1267,7 @@
         var bridge = getBridge();
         try { bridge && bridge.cancelInterceptedUpload(st.requestId); } catch (e) {}
         delete pendingRequests[st.requestId];
-        if (st.sessionId) markChunkFinished(st.sessionId, st.isChunk);
+        if (st.sessionId) markChunkFinished(st.sessionId, st.isChunk, true);
         st.requestId = null;
         st.sessionId = null;
         st.isChunk = false;
@@ -1225,7 +1323,7 @@
         var started = bridge.startUniversalUpload(JSON.stringify(payload));
         if (!started) {
           delete pendingRequests[reqId];
-          markChunkFinished(payload.uploadSessionId, payload.isChunk);
+          markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
           if (st) {
             st.requestId = null;
             st.sessionId = null;
@@ -1307,7 +1405,7 @@
           init.signal.addEventListener('abort', function () {
             try { bridge.cancelInterceptedUpload(reqId); } catch (e) {}
             delete pendingRequests[reqId];
-            markChunkFinished(payload.uploadSessionId, payload.isChunk);
+            markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
             reject(new DOMException('The user aborted a request.', 'AbortError'));
           }, { once: true });
         }
@@ -1316,7 +1414,7 @@
         var started = bridge.startUniversalUpload(JSON.stringify(payload));
         if (!started) {
           delete pendingRequests[reqId];
-          markChunkFinished(payload.uploadSessionId, payload.isChunk);
+          markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
           Reflect.apply(origFetch, window, [input, init]).then(resolve, reject);
         }
       });
