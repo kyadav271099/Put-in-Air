@@ -107,6 +107,14 @@ bool extractJsonBool(std::string_view json, std::string_view key) {
     return json.compare(pos, 4, "true") == 0;
 }
 
+constexpr int64_t kSpeedSlidingWindowMs = 1500;   // 1.5-second sliding window for smooth speed
+constexpr size_t kSpeedWindowRingCapacity = 24;   // >= 1500ms / 120ms ticks with headroom
+
+struct SpeedBucket {
+    int64_t timestampMs{0};
+    uint64_t deltaBytes{0};
+};
+
 struct AtomicSessionTelemetry {
     std::string sessionId;
     std::atomic<uint64_t> committedBytes{0};
@@ -125,6 +133,14 @@ struct AtomicSessionTelemetry {
     std::atomic<bool> dirty{false};
     std::atomic<bool> rollbackFlag{false};
     std::atomic<uint64_t> metaHash{0};
+
+    // Ticker-thread-only 1.5s sliding window ring buffer (zero lock contention on addInFlight)
+    SpeedBucket speedRing[kSpeedWindowRingCapacity]{};
+    size_t speedRingHead{0};
+    size_t speedRingCount{0};
+    uint64_t speedRingBytes{0};
+    uint64_t lastLiveBytesSample{0};
+    int64_t firstSampleMs{0};
 
     std::mutex metaMutex;
     std::string webviewId;
@@ -145,7 +161,7 @@ std::string buildTelemetrySnapshotJson(
 ) {
     const int64_t prevEmitMs = slot->lastEmitMs.exchange(nowMs, std::memory_order_acq_rel);
     const int64_t deltaMs = std::max<int64_t>(nowMs - prevEmitMs, kTelemetryThrottleMs);
-    const uint64_t windowDelta = slot->windowDeltaBytes.exchange(0, std::memory_order_acq_rel);
+    const uint64_t atomicDelta = slot->windowDeltaBytes.exchange(0, std::memory_order_acq_rel);
 
     const uint64_t committed = slot->committedBytes.load(std::memory_order_acquire);
     const uint64_t inFlight = slot->inFlightBytes.load(std::memory_order_acquire);
@@ -153,19 +169,61 @@ std::string buildTelemetrySnapshotJson(
     const uint64_t total = std::max<uint64_t>(slot->totalBytes.load(std::memory_order_acquire), committed);
     const uint64_t liveBytes = (total > 0) ? std::min<uint64_t>(total, rawSum) : rawSum;
 
-    const double dtSec = std::max(0.10, static_cast<double>(deltaMs) / 1000.0);
-    const double instantBps = static_cast<double>(windowDelta) / dtSec;
+    // Derive tick delta from live (in_flight + committed) advancement OR atomic slice stream
+    const uint64_t liveDelta = (liveBytes > slot->lastLiveBytesSample)
+        ? (liveBytes - slot->lastLiveBytesSample)
+        : 0;
+    slot->lastLiveBytesSample = liveBytes;
+    const uint64_t tickDelta = std::max<uint64_t>(atomicDelta, liveDelta);
 
-    // Exponentially Weighted Moving Average (alpha = 0.25) computed strictly on 120ms cadence
+    if (slot->firstSampleMs == 0) {
+        slot->firstSampleMs = nowMs - deltaMs;
+    }
+
+    // Evict buckets older than the 1.5-second sliding window
+    const int64_t cutoffMs = nowMs - kSpeedSlidingWindowMs;
+    while (slot->speedRingCount > 0) {
+        const SpeedBucket& oldest = slot->speedRing[slot->speedRingHead];
+        if (oldest.timestampMs >= cutoffMs) {
+            break;
+        }
+        slot->speedRingBytes = (slot->speedRingBytes >= oldest.deltaBytes)
+            ? (slot->speedRingBytes - oldest.deltaBytes)
+            : 0;
+        slot->speedRingHead = (slot->speedRingHead + 1) % kSpeedWindowRingCapacity;
+        --slot->speedRingCount;
+    }
+
+    // Append current 120ms bucket into the circular buffer
+    if (slot->speedRingCount == kSpeedWindowRingCapacity) {
+        const SpeedBucket& evicted = slot->speedRing[slot->speedRingHead];
+        slot->speedRingBytes = (slot->speedRingBytes >= evicted.deltaBytes)
+            ? (slot->speedRingBytes - evicted.deltaBytes)
+            : 0;
+        slot->speedRingHead = (slot->speedRingHead + 1) % kSpeedWindowRingCapacity;
+        --slot->speedRingCount;
+    }
+    const size_t tailIdx = (slot->speedRingHead + slot->speedRingCount) % kSpeedWindowRingCapacity;
+    slot->speedRing[tailIdx] = SpeedBucket{nowMs, tickDelta};
+    ++slot->speedRingCount;
+    slot->speedRingBytes += tickDelta;
+
+    const int64_t windowOriginMs = (slot->speedRingCount > 1)
+        ? std::min<int64_t>(slot->speedRing[slot->speedRingHead].timestampMs, nowMs - deltaMs)
+        : std::max<int64_t>(cutoffMs, slot->firstSampleMs);
+    const int64_t spanMs = std::clamp<int64_t>(nowMs - windowOriginMs, kTelemetryThrottleMs, kSpeedSlidingWindowMs);
+    const double windowBps = static_cast<double>(slot->speedRingBytes) / (static_cast<double>(spanMs) / 1000.0);
+
+    // Sliding-window (1.5s) EWMA speed computed strictly on 120ms cadence so speed glides
+    // smoothly across chunk boundaries without ever dropping to 0 KB/s between completions.
     const double prevEwma = slot->ewmaSpeedBps.load(std::memory_order_relaxed);
     double smoothedBps = 0.0;
     if (prevEwma <= 0.0) {
-        smoothedBps = instantBps;
-    } else if (windowDelta > 0) {
-        smoothedBps = 0.25 * instantBps + 0.75 * prevEwma;
+        smoothedBps = windowBps;
+    } else if (slot->speedRingBytes > 0) {
+        smoothedBps = 0.30 * windowBps + 0.70 * prevEwma;
     } else {
-        // Gentle EWMA decay during brief inter-chunk WebWorker gaps so readout never flickers to 0
-        smoothedBps = prevEwma * 0.85;
+        smoothedBps = prevEwma * 0.80;
         if (smoothedBps < 32.0) smoothedBps = 0.0;
     }
     slot->ewmaSpeedBps.store(smoothedBps, std::memory_order_relaxed);

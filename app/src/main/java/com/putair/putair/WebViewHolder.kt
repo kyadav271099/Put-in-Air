@@ -173,6 +173,15 @@ class WebViewHolder(private val appContext: Context) {
     private val blobSessions = ConcurrentHashMap<String, BlobTempSession>()
 
     init {
+        // Purge any orphaned blob temp files from previous crashed runs off the main thread
+        ioScope.launch {
+            runCatching {
+                val blobDir = File(appContext.cacheDir, "putair_blobs")
+                if (blobDir.isDirectory) {
+                    blobDir.listFiles()?.forEach { it.delete() }
+                }
+            }
+        }
         // Observe Tor toggle dynamically and update WebView ProxyController immediately
         scope.launch {
             NativeBridge.torEnabled.collect { enabled ->
@@ -951,9 +960,19 @@ class WebViewHolder(private val appContext: Context) {
                 fun appendBlobChunk(token: String, base64Data: String): Boolean {
                     val session = blobSessions[token] ?: return false
                     return runCatching {
-                        val decoded = Base64.decode(base64Data, Base64.DEFAULT)
-                        session.output.write(decoded)
-                        true
+                        val maxDecoded = ((base64Data.length + 3) / 4) * 3
+                        val reuseBuf = acquireDecodeBuffer(maxDecoded)
+                        val decodedLen = decodeBase64Into(base64Data, reuseBuf)
+                        if (decodedLen >= 0) {
+                            if (decodedLen > 0) {
+                                session.output.write(reuseBuf, 0, decodedLen)
+                            }
+                            true
+                        } else {
+                            val fallback = Base64.decode(base64Data, Base64.DEFAULT)
+                            session.output.write(fallback)
+                            true
+                        }
                     }.getOrDefault(false)
                 }
 
@@ -1374,6 +1393,66 @@ class WebViewHolder(private val appContext: Context) {
                         .getOrDefault("")
                 }
             }
+        }
+
+        private const val DECODE_BUFFER_INITIAL_BYTES = 64 * 1024
+
+        private val decodeBufferPool = object : ThreadLocal<ByteArray>() {
+            override fun initialValue(): ByteArray = ByteArray(DECODE_BUFFER_INITIAL_BYTES)
+        }
+
+        private val BASE64_DECODE_TABLE = IntArray(128) { -1 }.apply {
+            for (c in 'A'..'Z') this[c.code] = c.code - 'A'.code
+            for (c in 'a'..'z') this[c.code] = c.code - 'a'.code + 26
+            for (c in '0'..'9') this[c.code] = c.code - '0'.code + 52
+            this['+'.code] = 62
+            this['/'.code] = 63
+            this['-'.code] = 62
+            this['_'.code] = 63
+        }
+
+        private fun acquireDecodeBuffer(minCapacity: Int): ByteArray {
+            val current = decodeBufferPool.get()
+            if (current != null && current.size >= minCapacity) {
+                return current
+            }
+            val grown = ByteArray(minCapacity.coerceAtLeast(DECODE_BUFFER_INITIAL_BYTES))
+            decodeBufferPool.set(grown)
+            return grown
+        }
+
+        /**
+         * Zero-allocation RFC 4648 Base64 decoder writing directly into [dst] to eliminate
+         * 64 KiB ByteArray churn and ART blocking GC pauses during multi-chunk JS bursts.
+         * Returns decoded byte length, or -1 if input contains unexpected characters.
+         */
+        private fun decodeBase64Into(src: String, dst: ByteArray): Int {
+            var outIdx = 0
+            var acc = 0
+            var bits = 0
+            val len = src.length
+            var i = 0
+            while (i < len) {
+                val ch = src[i].code
+                i++
+                if (ch == '='.code) {
+                    break
+                }
+                if (ch == ' '.code || ch == '\n'.code || ch == '\r'.code || ch == '\t'.code) {
+                    continue
+                }
+                if (ch >= 128) return -1
+                val v = BASE64_DECODE_TABLE[ch]
+                if (v < 0) return -1
+                acc = (acc shl 6) or v
+                bits += 6
+                if (bits >= 8) {
+                    bits -= 8
+                    if (outIdx >= dst.size) return -1
+                    dst[outIdx++] = ((acc ushr bits) and 0xFF).toByte()
+                }
+            }
+            return outIdx
         }
 
         private val CHROME_VERSION_REGEX = Regex("Chrome/(\\d+)(?:\\.\\d+){0,3}")

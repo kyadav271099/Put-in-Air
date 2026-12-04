@@ -5,7 +5,8 @@
 
   var BRIDGE_NAME = 'PutAirBridge';
   var BINARY_THRESHOLD_BYTES = 64 * 1024; // 64 KiB threshold for raw binary blobs/buffers
-  var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (fallback only)
+  var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (paced to prevent GC spikes)
+  var MAX_CONCURRENT_BLOB_HANDOFFS = 4; // Cap simultaneous Blob.arrayBuffer() handoffs so 15-block bursts never spike heap
   var CHUNK_BURST_WINDOW_MS = 120000; // 120s window for multi-chunk / encrypted block bursts
   var FILE_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes max retention for active file sessions
   var HEARTBEAT_INTERVAL_MS = 10000; // 10s keep-alive heartbeat pulse for parked WebViews
@@ -605,6 +606,40 @@
   // ---------------------------------------------------------------------------
   // 1. SelectedFileRegistry Zero-Copy Matcher + Dynamic Blob Fallback Streamer
   // ---------------------------------------------------------------------------
+  var activeBlobHandoffs = 0;
+  var blobHandoffWaitQueue = [];
+
+  function withBlobHandoffSlot(taskFn) {
+    return new Promise(function (resolve, reject) {
+      function runTask() {
+        activeBlobHandoffs += 1;
+        var released = false;
+        function releaseSlot() {
+          if (released) return;
+          released = true;
+          activeBlobHandoffs = Math.max(0, activeBlobHandoffs - 1);
+          if (blobHandoffWaitQueue.length > 0 && activeBlobHandoffs < MAX_CONCURRENT_BLOB_HANDOFFS) {
+            var nextRun = blobHandoffWaitQueue.shift();
+            if (typeof nextRun === 'function') nextRun();
+          }
+        }
+        Promise.resolve().then(taskFn).then(function (result) {
+          releaseSlot();
+          resolve(result);
+        }, function (err) {
+          releaseSlot();
+          reject(err);
+        });
+      }
+
+      if (activeBlobHandoffs < MAX_CONCURRENT_BLOB_HANDOFFS) {
+        runTask();
+      } else {
+        blobHandoffWaitQueue.push(runTask);
+      }
+    });
+  }
+
   function arrayBufferToBase64(buffer) {
     var bytes = new Uint8Array(buffer);
     var binary = '';
@@ -613,7 +648,10 @@
       var sub = bytes.subarray(i, Math.min(i + step, bytes.length));
       binary += String.fromCharCode.apply(null, sub);
     }
-    return btoa(binary);
+    bytes = null;
+    var encoded = btoa(binary);
+    binary = '';
+    return encoded;
   }
 
   function readBlobSliceAsArrayBuffer(blobSlice) {
@@ -622,51 +660,76 @@
     }
     return new Promise(function (resolve, reject) {
       var reader = new FileReader();
-      reader.onload = function () { resolve(reader.result); };
-      reader.onerror = function () { reject(reader.error || new Error('FileReader error')); };
+      reader.onload = function () {
+        var res = reader.result;
+        reader.onload = null;
+        reader.onerror = null;
+        resolve(res);
+      };
+      reader.onerror = function () {
+        var err = reader.error || new Error('FileReader error');
+        reader.onload = null;
+        reader.onerror = null;
+        reject(err);
+      };
       reader.readAsArrayBuffer(blobSlice);
     });
   }
 
-  function streamBlobToNative(blob, fileName, mimeType, parentKey, sliceStart, sliceEnd) {
-    var bridge = getBridge();
-    if (!bridge || typeof bridge.beginBlobTransfer !== 'function') {
-      return Promise.resolve(null);
-    }
-    var totalSize = blob.size || 0;
-    var blobToken = bridge.beginBlobTransfer(
-      fileName || 'upload.bin',
-      mimeType || blob.type || 'application/octet-stream',
-      totalSize,
-      parentKey || '',
-      sliceStart || 0,
-      sliceEnd || Math.max(0, totalSize - 1)
-    );
-    if (!blobToken) return Promise.resolve(null);
-
-    var offset = 0;
-    function pumpNext() {
-      if (offset >= totalSize) {
-        var finalToken = bridge.finishBlobTransfer(blobToken);
-        return Promise.resolve(finalToken || null);
+  function streamBlobToNative(blobRef, fileName, mimeType, parentKey, sliceStart, sliceEnd) {
+    return withBlobHandoffSlot(function () {
+      var localBlob = blobRef;
+      blobRef = null; // Drop outer closure reference immediately
+      var bridge = getBridge();
+      if (!bridge || typeof bridge.beginBlobTransfer !== 'function' || !localBlob) {
+        localBlob = null;
+        return Promise.resolve(null);
       }
-      var nextEnd = Math.min(offset + BLOB_STREAM_CHUNK_BYTES, totalSize);
-      var part = blob.slice(offset, nextEnd);
-      offset = nextEnd;
-      return readBlobSliceAsArrayBuffer(part).then(function (ab) {
-        var b64 = arrayBufferToBase64(ab);
-        var ok = bridge.appendBlobChunk(blobToken, b64);
-        if (!ok) {
-          bridge.abortBlobTransfer(blobToken);
-          return null;
+      var totalSize = localBlob.size || 0;
+      var blobToken = bridge.beginBlobTransfer(
+        fileName || 'upload.bin',
+        mimeType || localBlob.type || 'application/octet-stream',
+        totalSize,
+        parentKey || '',
+        sliceStart || 0,
+        sliceEnd || Math.max(0, totalSize - 1)
+      );
+      if (!blobToken) {
+        localBlob = null;
+        return Promise.resolve(null);
+      }
+
+      var offset = 0;
+      function pumpNext() {
+        if (offset >= totalSize) {
+          localBlob = null; // Release Blob reference immediately once written to native temp file
+          var finalToken = bridge.finishBlobTransfer(blobToken);
+          return Promise.resolve(finalToken || null);
         }
-        return pumpNext();
-      }).catch(function () {
-        try { bridge.abortBlobTransfer(blobToken); } catch (e) {}
-        return null;
-      });
-    }
-    return pumpNext();
+        var nextEnd = Math.min(offset + BLOB_STREAM_CHUNK_BYTES, totalSize);
+        var part = localBlob.slice(offset, nextEnd);
+        offset = nextEnd;
+        return readBlobSliceAsArrayBuffer(part).then(function (ab) {
+          part = null;
+          var b64 = arrayBufferToBase64(ab);
+          ab = null; // Release ArrayBuffer immediately before native write
+          var ok = bridge.appendBlobChunk(blobToken, b64);
+          b64 = null;
+          if (!ok) {
+            localBlob = null;
+            bridge.abortBlobTransfer(blobToken);
+            return null;
+          }
+          return pumpNext();
+        }).catch(function () {
+          part = null;
+          localBlob = null;
+          try { bridge.abortBlobTransfer(blobToken); } catch (e) {}
+          return null;
+        });
+      }
+      return pumpNext();
+    });
   }
 
   function resolveFileOrBlobToNativeToken(fileOrBlob, fallbackName, absUrl) {
@@ -750,14 +813,16 @@
       ? matchedSession.sessionId
       : (extractRootDomain(host) + '::' + resolvedDisplayName + '::' + (sliceMeta ? sliceMeta.parentSize : size));
 
-    return streamBlobToNative(
+    var streamPromise = streamBlobToNative(
       fileOrBlob,
       resolvedDisplayName,
       type,
       parentKey,
       0,
       Math.max(0, size - 1)
-    ).then(function (blobToken) {
+    );
+    fileOrBlob = null;
+    return streamPromise.then(function (blobToken) {
       if (!blobToken) return null;
       return {
         token: blobToken,
@@ -887,7 +952,10 @@
             orderedParts.push({ kind: 'text', name: entry.key, value: entry.value });
             return;
           }
-          return resolveFileOrBlobToNativeToken(entry.value, entry.key, absUrl).then(function (resolved) {
+          var fileRef = entry.value;
+          entry.value = null;
+          return resolveFileOrBlobToNativeToken(fileRef, entry.key, absUrl).then(function (resolved) {
+            fileRef = null;
             if (resolved) {
               if (!primaryFileInfo) primaryFileInfo = resolved;
               orderedParts.push({
@@ -905,6 +973,7 @@
       });
 
       return chain.then(function () {
+        entries.length = 0;
         if (!primaryFileInfo) return null;
         return {
           bodyKind: 'multipart',
@@ -925,7 +994,10 @@
           ((body.size || 0) < BINARY_THRESHOLD_BYTES || ct.indexOf('application/json') >= 0 || isSmallAuthOrApiEndpoint(absUrl, headersMap))) {
         return Promise.resolve(null);
       }
-      return resolveFileOrBlobToNativeToken(body, '', absUrl).then(function (resolved) {
+      var blobRefB = body;
+      body = null;
+      return resolveFileOrBlobToNativeToken(blobRefB, '', absUrl).then(function (resolved) {
+        blobRefB = null;
         if (!resolved) return null;
         return {
           bodyKind: 'raw_binary',
@@ -944,7 +1016,9 @@
           !isSmallAuthOrApiEndpoint(absUrl, headersMap)) {
         var contentType = headersMap['Content-Type'] || headersMap['content-type'] || 'application/octet-stream';
         var wrappedBlob = new Blob([body], { type: contentType });
+        body = null;
         return resolveFileOrBlobToNativeToken(wrappedBlob, '', absUrl).then(function (resolved) {
+          wrappedBlob = null;
           if (!resolved) return null;
           return {
             bodyKind: 'raw_binary',

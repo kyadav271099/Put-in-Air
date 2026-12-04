@@ -23,9 +23,11 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-pub const STREAM_CHUNK_BYTES: usize = 32 * 1024; // 32 KiB live streaming slices for 120ms real-time telemetry
-const MAX_CONCURRENT_CHUNKS_DIRECT: usize = 4; // Cap simultaneous HTTP chunk sockets on Direct uplink
-const MAX_CONCURRENT_CHUNKS_TOR: usize = 3; // Cap simultaneous HTTP chunk streams on Tor SOCKS5h
+pub const STREAM_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB live streaming slices for 120ms real-time telemetry
+const MAX_CONCURRENT_CHUNKS_DIRECT: usize = 6; // Cap simultaneous HTTP chunk sockets on Direct uplink (FIFO fair)
+const MAX_CONCURRENT_CHUNKS_TOR: usize = 3; // Cap simultaneous HTTP chunk streams on Tor SOCKS5h (FIFO fair)
+const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB per-stream HTTP/2 window (fits a full 4 MB block)
+const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB connection window for 4-6 concurrent streams
 const BLOB_BURST_WINDOW_MS: i64 = 120_000; // 120s aggregation window for chunked bursts
 const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s active JS chunker heartbeats
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 4; // Grace wait after reaching expectedTotalBytes
@@ -433,7 +435,7 @@ impl UploadSessionState {
 }
 
 /// Custom `futures_core::Stream` wrapping every outgoing `reqwest::Body` (both single-file
-/// `fd` streams and individual 4 MB `Blob`/chunk uploads). Reads and yields 32 KiB slices
+/// `fd` streams and individual 4 MB `Blob`/chunk uploads). Reads and yields 64 KiB slices
 /// directly from C++20 `FdStreamer`, reporting live `delta_bytes` straight into C++20
 /// `TelemetryEngine` on every slice yielded to the TCP/TLS socket while computing SHA-256.
 struct CountingBodyStream {
@@ -479,7 +481,7 @@ impl Stream for CountingBodyStream {
             return Poll::Ready(Some(Ok(prefix)));
         }
 
-        // 2. Stream next 32 KiB slice directly from Android ParcelFileDescriptor
+        // 2. Stream next 64 KiB slice directly from Android ParcelFileDescriptor
         if this.offset < this.end_offset {
             let remaining = this.end_offset - this.offset;
             let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
@@ -552,9 +554,9 @@ pub struct UploadEngine {
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
     screen_is_off: Arc<AtomicBool>,
-    /// Bounded concurrency semaphore capping simultaneous Direct chunk HTTP sockets to 4
+    /// Bounded FIFO fair concurrency semaphore capping simultaneous Direct chunk HTTP sockets to 6
     direct_chunk_semaphore: Arc<Semaphore>,
-    /// Bounded concurrency semaphore capping simultaneous Tor chunk HTTP streams to 3
+    /// Bounded FIFO fair concurrency semaphore capping simultaneous Tor chunk HTTP streams to 3
     tor_chunk_semaphore: Arc<Semaphore>,
     /// Pooled Reqwest clients keyed by (is_tor, http1_only, socks_host, socks_port)
     client_pool: Mutex<HashMap<(bool, bool, String, u16), Client>>,
@@ -1491,6 +1493,9 @@ impl UploadEngine {
             })
             .pool_idle_timeout(Some(Duration::from_secs(60)))
             .tcp_keepalive(Some(Duration::from_secs(15)))
+            .http2_initial_stream_window_size(Some(HTTP2_STREAM_WINDOW_BYTES))
+            .http2_initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW_BYTES))
+            .http2_adaptive_window(true)
             .http2_keep_alive_interval(Some(Duration::from_secs(15)))
             .http2_keep_alive_while_idle(true);
 
@@ -1559,8 +1564,9 @@ impl UploadEngine {
                 }
             }
 
-            // Acquire bounded socket concurrency permit (4 Direct / 3 Tor) BEFORE arming
-            // `attempt_start` or the stall watchdog so queued chunks never trigger false stalls.
+            // Acquire FIFO fair bounded socket concurrency permit (6 Direct / 3 Tor) BEFORE arming
+            // `attempt_start` or the stall watchdog so queued chunks finish cleanly in arrival order
+            // without starving each other or triggering false stall errors.
             let tor_route_now = self.tor_cfg.read().enabled || is_onion_url;
             let active_semaphore = if tor_route_now {
                 Arc::clone(&self.tor_chunk_semaphore)
@@ -1750,7 +1756,7 @@ impl UploadEngine {
                         is_screen_off,
                         now_ms,
                     );
-                    // Stream every 32 KiB slice delta directly into lock-free C++20 TelemetryEngine
+                    // Stream every 64 KiB slice delta directly into lock-free C++20 TelemetryEngine
                     (tel_add_cb)(
                         upload_id_cstr.as_ptr(),
                         delta_bytes,
