@@ -51,7 +51,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.ui.theme.LocalPutAirColors
 
 /**
  * Fast, clean Browser Home Screen (Speed Dial) displaying persistent favorites with

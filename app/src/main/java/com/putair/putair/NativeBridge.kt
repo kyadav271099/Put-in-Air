@@ -297,13 +297,15 @@ object NativeBridge {
     /**
      * Safe Kotlin query checking whether `webviewId` currently has an active JS-chunked
      * upload session requiring the WebView to be parked on navigation.
-     * Delegates directly to Rust `putair_has_active_js_session` when native libs are loaded.
+     * Delegates directly to Rust `putair_has_active_js_session` when native libs are loaded,
+     * and also honors a fresh in-flight JS heartbeat so rapid website switches right after
+     * `startUniversalUpload` dispatches on `Dispatchers.IO` never race with Rust registration.
      */
     fun isJsSessionActive(webviewId: String): Boolean {
         val clean = webviewId.trim()
         if (clean.isEmpty()) return false
-        if (isNativeLoaded) {
-            return runCatching { hasActiveJsSession(clean) }.getOrDefault(false)
+        if (isNativeLoaded && runCatching { hasActiveJsSession(clean) }.getOrDefault(false)) {
+            return true
         }
         val hb = webviewJsHeartbeats[clean]
         val now = System.currentTimeMillis()
@@ -313,6 +315,33 @@ object NativeBridge {
         return _uploads.value.any {
             it.webviewId == clean && it.status == "ACTIVE" && it.chunkCount > 1
         }
+    }
+
+    /**
+     * Synchronously records in-memory that `webviewId` just accepted a chunked upload handoff
+     * before the `Dispatchers.IO` FD/JNI launch finishes, eliminating any race window on rapid
+     * website switches.
+     */
+    fun markJsSessionStarting(webviewId: String) {
+        val clean = webviewId.trim()
+        if (clean.isEmpty()) return
+        val prevCount = webviewJsHeartbeats[clean]?.first ?: 0
+        webviewJsHeartbeats[clean] = maxOf(1, prevCount) to System.currentTimeMillis()
+        recomputeTotalWebActiveCount()
+    }
+
+    /**
+     * Emits a synthetic JS error callback to `window.__putAirNativeCallback` when an async
+     * `Dispatchers.IO` upload handoff fails to open its file descriptor or start in Rust.
+     */
+    fun emitSyntheticJsError(webviewId: String, requestId: String, errorMessage: String) {
+        if (requestId.isBlank()) return
+        val jsMsg = JSONObject()
+            .put("requestId", requestId)
+            .put("event", "error")
+            .put("error", errorMessage.ifBlank { "Upload dispatch failed" })
+            .toString()
+        _jsReplayEvents.tryEmit(JsReplayEvent(webviewId, requestId, jsMsg))
     }
 
     /**

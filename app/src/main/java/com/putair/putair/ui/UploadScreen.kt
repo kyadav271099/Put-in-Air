@@ -57,9 +57,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.R
 import com.putair.putair.UploadSection
+import com.putair.putair.ui.theme.LocalPutAirColors
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

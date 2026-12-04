@@ -62,10 +62,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
 import com.putair.putair.ui.isIgnoringBatteryOptimizations
 import com.putair.putair.ui.launchRequestIgnoreBatteryOptimizations
+import com.putair.putair.ui.theme.LocalPutAirColors
+import com.putair.putair.upload.ForegroundServiceProofState
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive

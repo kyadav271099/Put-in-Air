@@ -84,9 +84,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.ui.theme.LocalPutAirColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -118,15 +119,18 @@ fun BrowserScreen(
     val parkedWebViews by holder.parkedWebViews.collectAsStateWithLifecycle()
     val allLiveWebViews by holder.allLiveWebViews.collectAsStateWithLifecycle()
     val poolNotice by holder.poolNotice.collectAsStateWithLifecycle()
-    val uploads by NativeBridge.uploads.collectAsStateWithLifecycle()
+    val activeNativeUploadCount by remember {
+        NativeBridge.uploads
+            .map { list -> list.count { it.status == "ACTIVE" } }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
     val blockedCount by NativeBridge.blockedRequestCount.collectAsStateWithLifecycle()
     val activeCaptcha by NativeBridge.activeCaptcha.collectAsStateWithLifecycle()
     val favorites by NativeBridge.favorites.collectAsStateWithLifecycle()
 
-    val activeUploadCount = remember(uploads, parkedWebViews) {
-        val activeNative = uploads.count { it.status == "ACTIVE" }
-        maxOf(activeNative, parkedWebViews.size)
+    val activeUploadCount = remember(activeNativeUploadCount, parkedWebViews) {
+        maxOf(activeNativeUploadCount, parkedWebViews.size)
     }
 
     var addressField by remember { mutableStateOf(TextFieldValue("")) }
@@ -601,16 +605,14 @@ fun BrowserScreen(
                             if (wv.visibility != android.view.View.VISIBLE) {
                                 wv.visibility = android.view.View.VISIBLE
                             }
-                            if (isForegroundActive) {
-                                wv.isFocusable = true
-                                wv.isFocusableInTouchMode = true
-                                wv.isClickable = true
-                            } else {
-                                wv.isFocusable = false
-                                wv.isFocusableInTouchMode = false
-                                wv.isClickable = false
-                                wv.onResume()
-                                wv.resumeTimers()
+                            if (wv.isFocusable != isForegroundActive) {
+                                wv.isFocusable = isForegroundActive
+                            }
+                            if (wv.isFocusableInTouchMode != isForegroundActive) {
+                                wv.isFocusableInTouchMode = isForegroundActive
+                            }
+                            if (wv.isClickable != isForegroundActive) {
+                                wv.isClickable = isForegroundActive
                             }
                         },
                         modifier = Modifier

@@ -1,10 +1,12 @@
 package com.putair.putair
 
+import android.app.Activity
 import android.app.Application
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PutInAirApp : Application() {
@@ -12,9 +14,15 @@ class PutInAirApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nativeWarmupStarted = AtomicBoolean(false)
 
-    val webViewHolder: WebViewHolder by lazy {
+    @Volatile
+    private var resumedActivityRef: WeakReference<Activity>? = null
+
+    private val _webViewHolder = lazy {
         WebViewHolder(applicationContext)
     }
+
+    val webViewHolder: WebViewHolder
+        get() = _webViewHolder.value
 
     override fun onCreate() {
         super.onCreate()
@@ -24,15 +32,51 @@ class PutInAirApp : Application() {
     fun warmUpNativeAsync() {
         if (!nativeWarmupStarted.compareAndSet(false, true)) return
         appScope.launch {
+            WebViewHolder.preloadJsAssets(applicationContext)
             NativeBridge.initOnIo(applicationContext)
         }
     }
 
-    fun isWebViewRetained(): Boolean = webViewHolder.isCreated() || webViewHolder.hasParkedSessions()
+    fun currentResumedActivity(): Activity? =
+        resumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
+    /**
+     * Zero-blocking lifecycle hook called from `MainActivity.onResume()`.
+     * Swaps the active foreground `KeepAliveWebView`'s `MutableContextWrapper.baseContext`
+     * to `activity` ONLY if a WebView already exists, avoiding cold-start jank.
+     */
+    fun onActivityResumed(activity: Activity) {
+        resumedActivityRef = WeakReference(activity)
+        if (_webViewHolder.isInitialized()) {
+            _webViewHolder.value.attachActivityContext(activity)
+            if (isWebViewRetained()) {
+                _webViewHolder.value.ensureActiveForBackgroundUpload()
+            }
+        }
+    }
+
+    /**
+     * Zero-blocking lifecycle hook called from `MainActivity.onStop()`.
+     * Swaps all live `KeepAliveWebView` `MutableContextWrapper.baseContext` references back to
+     * `applicationContext` WITHOUT detaching or pausing them so Android 17 `wm_on_stop_called`
+     * never freezes active or parked JS/WebWorker upload sessions.
+     */
+    fun onActivityStopped(activity: Activity) {
+        if (resumedActivityRef?.get() === activity) {
+            resumedActivityRef = null
+        }
+        if (_webViewHolder.isInitialized()) {
+            _webViewHolder.value.detachActivityContext(activity)
+        }
+    }
+
+    fun isWebViewRetained(): Boolean =
+        _webViewHolder.isInitialized() &&
+            (_webViewHolder.value.isCreated() || _webViewHolder.value.hasParkedSessions())
 
     fun keepWebViewAliveForUpload(active: Boolean) {
         if (isWebViewRetained()) {
-            webViewHolder.setBackgroundKeepAlive(active)
+            _webViewHolder.value.setBackgroundKeepAlive(active)
         }
     }
 

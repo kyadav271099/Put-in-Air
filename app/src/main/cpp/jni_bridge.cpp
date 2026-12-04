@@ -95,31 +95,35 @@ jstring rustStringToJstringAndFree(JNIEnv* env, char* rustPtr, const char* fallb
 }
 
 void dispatchJsonToKotlin(const std::string& json) {
-    JavaVM* vm = nullptr;
-    jclass bridgeCls = nullptr;
-    jmethodID methodId = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_jniMutex);
-        vm = g_vm;
-        bridgeCls = g_bridgeClass;
-        methodId = g_onNativeEventMethod;
-    }
-    if (vm == nullptr || bridgeCls == nullptr || methodId == nullptr) {
-        return;
-    }
-
-    ScopedJniEnv scopedEnv(vm);
-    if (!scopedEnv) {
-        return;
-    }
-    JNIEnv* env = scopedEnv.get();
-
-    ScopedLocalRef<jstring> payload(env, env->NewStringUTF(json.c_str()));
-    if (payload) {
-        env->CallStaticVoidMethod(bridgeCls, methodId, payload.get());
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
+    try {
+        JavaVM* vm = nullptr;
+        jclass bridgeCls = nullptr;
+        jmethodID methodId = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_jniMutex);
+            vm = g_vm;
+            bridgeCls = g_bridgeClass;
+            methodId = g_onNativeEventMethod;
         }
+        if (vm == nullptr || bridgeCls == nullptr || methodId == nullptr) {
+            return;
+        }
+
+        ScopedJniEnv scopedEnv(vm);
+        if (!scopedEnv) {
+            return;
+        }
+        JNIEnv* env = scopedEnv.get();
+
+        ScopedLocalRef<jstring> payload(env, env->NewStringUTF(json.c_str()));
+        if (payload) {
+            env->CallStaticVoidMethod(bridgeCls, methodId, payload.get());
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+    } catch (...) {
+        LOGE("Exception suppressed in dispatchJsonToKotlin");
     }
 }
 

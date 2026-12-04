@@ -95,9 +95,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
 import com.putair.putair.ui.UnrestrictedBackgroundBanner
+import com.putair.putair.ui.theme.LocalPutAirColors
+import com.putair.putair.upload.UploadForegroundService
 import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)

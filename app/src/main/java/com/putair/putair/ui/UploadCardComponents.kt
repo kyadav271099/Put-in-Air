@@ -71,9 +71,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.R
 import com.putair.putair.UploadRecord
+import com.putair.putair.ui.theme.LocalPutAirColors
 
 @Composable
 fun TorStatusBanner(

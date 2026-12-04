@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -22,8 +23,28 @@ int64_t steadyNowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+/** Fast FNV-1a 64-bit hash to avoid acquiring metaMutex when webviewId/requestId are unchanged. */
+uint64_t fnv1aPair(const char* a, const char* b) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    if (a != nullptr) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(a); *p != '\0'; ++p) {
+            h ^= static_cast<uint64_t>(*p);
+            h *= 1099511628211ULL;
+        }
+    }
+    h ^= 0xFFULL;
+    h *= 1099511628211ULL;
+    if (b != nullptr) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(b); *p != '\0'; ++p) {
+            h ^= static_cast<uint64_t>(*p);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
 /** Lock-free saturating subtraction on std::atomic<uint64_t>. */
-void atomicSaturatingSub(std::atomic<uint64_t>& target, uint64_t delta) {
+void atomicSaturatingSub(std::atomic<uint64_t>& target, uint64_t delta) noexcept {
     if (delta == 0) return;
     uint64_t cur = target.load(std::memory_order_acquire);
     while (cur > 0) {
@@ -36,7 +57,7 @@ void atomicSaturatingSub(std::atomic<uint64_t>& target, uint64_t delta) {
 }
 
 /** Lock-free monotonic max update on std::atomic<uint64_t>. */
-void atomicFetchMax(std::atomic<uint64_t>& target, uint64_t value) {
+void atomicFetchMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
     uint64_t cur = target.load(std::memory_order_acquire);
     while (value > cur) {
         if (target.compare_exchange_weak(
@@ -103,6 +124,7 @@ struct AtomicSessionTelemetry {
     std::atomic<double> ewmaSpeedBps{0.0};
     std::atomic<bool> dirty{false};
     std::atomic<bool> rollbackFlag{false};
+    std::atomic<uint64_t> metaHash{0};
 
     std::mutex metaMutex;
     std::string webviewId;
@@ -119,11 +141,10 @@ bool g_tickerStopRequested = false;
 
 std::string buildTelemetrySnapshotJson(
     const std::shared_ptr<AtomicSessionTelemetry>& slot,
-    int64_t nowMs,
-    bool forceRollback
+    int64_t nowMs
 ) {
     const int64_t prevEmitMs = slot->lastEmitMs.exchange(nowMs, std::memory_order_acq_rel);
-    const int64_t deltaMs = std::max<int64_t>(nowMs - prevEmitMs, 1);
+    const int64_t deltaMs = std::max<int64_t>(nowMs - prevEmitMs, kTelemetryThrottleMs);
     const uint64_t windowDelta = slot->windowDeltaBytes.exchange(0, std::memory_order_acq_rel);
 
     const uint64_t committed = slot->committedBytes.load(std::memory_order_acquire);
@@ -132,10 +153,10 @@ std::string buildTelemetrySnapshotJson(
     const uint64_t total = std::max<uint64_t>(slot->totalBytes.load(std::memory_order_acquire), committed);
     const uint64_t liveBytes = (total > 0) ? std::min<uint64_t>(total, rawSum) : rawSum;
 
-    const double dtSec = std::max(0.05, static_cast<double>(deltaMs) / 1000.0);
+    const double dtSec = std::max(0.10, static_cast<double>(deltaMs) / 1000.0);
     const double instantBps = static_cast<double>(windowDelta) / dtSec;
 
-    // Exponentially Weighted Moving Average (alpha = 0.25) from real-time 32 KB slice deltas
+    // Exponentially Weighted Moving Average (alpha = 0.25) computed strictly on 120ms cadence
     const double prevEwma = slot->ewmaSpeedBps.load(std::memory_order_relaxed);
     double smoothedBps = 0.0;
     if (prevEwma <= 0.0) {
@@ -173,7 +194,7 @@ std::string buildTelemetrySnapshotJson(
     const bool isScreenOff = slot->isScreenOff.load(std::memory_order_acquire);
     const uint64_t screenOffBytes = slot->screenOffBytes.load(std::memory_order_acquire);
     const uint64_t lastChunkTs = slot->lastChunkTsMs.load(std::memory_order_acquire);
-    const bool isRollback = forceRollback || slot->rollbackFlag.exchange(false, std::memory_order_acq_rel);
+    const bool isRollback = slot->rollbackFlag.exchange(false, std::memory_order_acq_rel);
 
     char outBuf[1280];
     const int written = std::snprintf(
@@ -211,6 +232,11 @@ std::string buildTelemetrySnapshotJson(
     return std::string(outBuf, static_cast<size_t>(std::min<int>(written, static_cast<int>(sizeof(outBuf) - 1))));
 }
 
+/**
+ * Single dedicated 120ms telemetry emitter thread (~8.3 Hz hard cap per session).
+ * Rust 32-64 KiB slice writes NEVER invoke JNI inline; they only touch lock-free atomics
+ * and this loop drains them at strict steady_clock 120ms intervals.
+ */
 void tickerLoop() {
     while (true) {
         std::vector<std::shared_ptr<AtomicSessionTelemetry>> activeSlots;
@@ -226,10 +252,12 @@ void tickerLoop() {
             if (g_tickerStopRequested) {
                 break;
             }
-            // Wait exact 120ms cadence while sessions are active (zero polling when idle)
-            g_tickerCv.wait_for(
+            // Strict 120ms steady_clock cadence while sessions are active (zero polling when idle)
+            const auto wakeAt = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(kTelemetryThrottleMs);
+            g_tickerCv.wait_until(
                 lock,
-                std::chrono::milliseconds(kTelemetryThrottleMs),
+                wakeAt,
                 [] { return g_tickerStopRequested; }
             );
             if (g_tickerStopRequested) {
@@ -250,23 +278,21 @@ void tickerLoop() {
 
         const int64_t nowMs = steadyNowMs();
         for (const auto& slot : activeSlots) {
+            const int64_t lastEmit = slot->lastEmitMs.load(std::memory_order_acquire);
+            if ((nowMs - lastEmit) < kTelemetryThrottleMs) {
+                continue;
+            }
+
             const bool isDirty = slot->dirty.exchange(false, std::memory_order_acq_rel);
             const bool hasRollback = slot->rollbackFlag.load(std::memory_order_acquire);
             const uint64_t pendingDelta = slot->windowDeltaBytes.load(std::memory_order_acquire);
-            const int64_t lastEmit = slot->lastEmitMs.load(std::memory_order_acquire);
             const double prevSpeed = slot->ewmaSpeedBps.load(std::memory_order_relaxed);
 
             if (!isDirty && !hasRollback && pendingDelta == 0 && prevSpeed <= 0.0) {
                 continue;
             }
-            if (!hasRollback && (nowMs - lastEmit) < (kTelemetryThrottleMs - 10)) {
-                if (isDirty) {
-                    slot->dirty.store(true, std::memory_order_release);
-                }
-                continue;
-            }
 
-            const std::string json = buildTelemetrySnapshotJson(slot, nowMs, false);
+            const std::string json = buildTelemetrySnapshotJson(slot, nowMs);
             if (!json.empty()) {
                 cb(json);
             }
@@ -342,13 +368,12 @@ void TelemetryEngine::addInFlight(
     const int64_t nowMs = steadyNowMs();
 
     std::shared_ptr<AtomicSessionTelemetry> slot;
-    DispatchFn cb;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
         slot = getOrCreateSlotLocked(sid, nowMs);
-        cb = g_dispatcher;
     }
 
+    // Pure lock-free atomic accumulation: NEVER invoke JNI inline from 32-64 KiB slice loops.
     if (deltaBytes > 0) {
         slot->inFlightBytes.fetch_add(deltaBytes, std::memory_order_acq_rel);
         slot->windowDeltaBytes.fetch_add(deltaBytes, std::memory_order_acq_rel);
@@ -374,29 +399,19 @@ void TelemetryEngine::addInFlight(
         atomicFetchMax(slot->lastChunkTsMs, lastChunkTsMs);
     }
 
-    if ((webviewId != nullptr && webviewId[0] != '\0') ||
-        (requestId != nullptr && requestId[0] != '\0')) {
-        std::lock_guard<std::mutex> metaLock(slot->metaMutex);
-        if (webviewId != nullptr && webviewId[0] != '\0') slot->webviewId = webviewId;
-        if (requestId != nullptr && requestId[0] != '\0') slot->requestId = requestId;
+    const bool hasWebViewId = (webviewId != nullptr && webviewId[0] != '\0');
+    const bool hasRequestId = (requestId != nullptr && requestId[0] != '\0');
+    if (hasWebViewId || hasRequestId) {
+        const uint64_t nextHash = fnv1aPair(hasWebViewId ? webviewId : "", hasRequestId ? requestId : "");
+        if (slot->metaHash.load(std::memory_order_acquire) != nextHash) {
+            std::lock_guard<std::mutex> metaLock(slot->metaMutex);
+            if (hasWebViewId) slot->webviewId = webviewId;
+            if (hasRequestId) slot->requestId = requestId;
+            slot->metaHash.store(nextHash, std::memory_order_release);
+        }
     }
 
     slot->dirty.store(true, std::memory_order_release);
-
-    // Opportunistically emit immediately when the 120ms gate opens so UI gets sub-millisecond freshness
-    const int64_t lastEmit = slot->lastEmitMs.load(std::memory_order_acquire);
-    const uint64_t committed = slot->committedBytes.load(std::memory_order_acquire);
-    const uint64_t inFlight = slot->inFlightBytes.load(std::memory_order_acquire);
-    const uint64_t total = slot->totalBytes.load(std::memory_order_acquire);
-    const bool reachedEnd = (total > 0 && (committed + inFlight) >= total);
-
-    if (cb && ((nowMs - lastEmit) >= kTelemetryThrottleMs || reachedEnd)) {
-        slot->dirty.store(false, std::memory_order_release);
-        const std::string json = buildTelemetrySnapshotJson(slot, nowMs, false);
-        if (!json.empty()) {
-            cb(json);
-        }
-    }
 }
 
 void TelemetryEngine::commitChunk(
@@ -434,37 +449,29 @@ void TelemetryEngine::rollbackInFlight(
 ) {
     if (sessionId == nullptr || sessionId[0] == '\0' || rollbackBytes == 0) return;
     const std::string sid(sessionId);
-    const int64_t nowMs = steadyNowMs();
 
     std::shared_ptr<AtomicSessionTelemetry> slot;
-    DispatchFn cb;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
         auto it = g_streamMetrics.find(sid);
         if (it == g_streamMetrics.end() || !it->second) return;
         slot = it->second;
-        cb = g_dispatcher;
     }
 
-    // Subtract ONLY this chunk's in-flight bytes; committed_bytes stays completely untouched
+    // Subtract ONLY this chunk's in-flight bytes; committed_bytes stays completely untouched.
+    // Emitted cleanly on the next 120ms ticker beat without bypassing the JNI throttle gate.
     atomicSaturatingSub(slot->inFlightBytes, rollbackBytes);
     atomicSaturatingSub(slot->windowDeltaBytes, rollbackBytes);
     slot->rollbackFlag.store(true, std::memory_order_release);
-    slot->dirty.store(false, std::memory_order_release);
-
-    if (cb) {
-        const std::string json = buildTelemetrySnapshotJson(slot, nowMs, true);
-        if (!json.empty()) {
-            cb(json);
-        }
-    }
+    slot->dirty.store(true, std::memory_order_release);
 }
 
 void TelemetryEngine::onRustEvent(const char* rawJson) {
     if (rawJson == nullptr) return;
     const std::string_view view(rawJson);
 
-    // Fast path: non-progress lifecycle / CAPTCHA / favicon / WEBVIEW_SESSION_DONE / complete events dispatch immediately
+    // Bypass the 120ms gate ONLY for non-progress lifecycle / terminal / CAPTCHA /
+    // WEBVIEW_SESSION_DONE / chunk-ACK / favicon events.
     const bool isProgress = (view.find("\"type\":\"progress\"") != std::string_view::npos);
     if (!isProgress) {
         const bool isFinalComplete =
@@ -492,7 +499,7 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
         return;
     }
 
-    // Fallback path if a JSON progress event is emitted directly: fold into the atomic slot
+    // Fallback path if a JSON progress event is emitted directly: fold into the lock-free atomic slot
     const std::string uploadId = extractJsonString(view, "upload_id");
     if (uploadId.empty()) return;
     const std::string webviewId = extractJsonString(view, "webview_id");

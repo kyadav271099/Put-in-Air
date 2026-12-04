@@ -65,12 +65,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
-import com.example.ui.theme.LocalPutAirColors
 import com.putair.putair.BrowserHomeScreen
 import com.putair.putair.NativeBridge
 import com.putair.putair.PutInAirApp
+import com.putair.putair.R
 import com.putair.putair.ui.MainViewModel
+import com.putair.putair.ui.theme.LocalPutAirColors
 
 @Composable
 fun BrowserScreen(

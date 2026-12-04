@@ -1,32 +1,41 @@
 package com.putair.putair.browser
 
+import android.app.Activity
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.os.Build
 import android.util.AttributeSet
 import android.view.View
 import android.webkit.WebView
 
 /**
- * Lightweight Chromium [WebView] subclass that prevents Chromium's renderer, JS event
- * loop, and WebWorkers (e.g., encrypted chunk uploaders on Proton Drive or spacebyte.in)
- * from freezing when the user presses Home, switches apps, or turns off/locks the screen
- * during an active upload.
+ * Lightweight Chromium [WebView] subclass decoupled from any stopped `Activity` `ViewRootImpl`
+ * via [MutableContextWrapper] (`applicationContext` baseline) so Chromium's renderer, JS event
+ * loop, and WebWorkers (e.g., Proton Drive, `spacebyte.in`) continue running at full speed
+ * after `wm_on_stop_called`, Home-screen minimization, app switching, or screen-off / lock.
  *
- * When [keepAliveActive] is `true`, all four lifecycle/visibility hooks:
- * - [onScreenStateChanged]
- * - [onWindowVisibilityChanged]
- * - [onWindowFocusChanged]
- * - [onVisibilityChanged]
- * report an active, visible, screen-on state to Chromium and pin renderer priority to
- * [WebView.RENDERER_PRIORITY_IMPORTANT]. The instant all uploads finish or are cancelled,
- * [keepAliveActive] resets to `false` and real screen/window/focus states plus normal
- * renderer priority are restored immediately so the device sleeps normally when idle.
+ * - Always constructed with a [MutableContextWrapper] anchored to `applicationContext`.
+ * - Call [attachActivityContext] in `MainActivity.onResume()` so `<input type="file">` pickers
+ *   and window dialogs have a live Activity context, and [detachToApplicationContext] in
+ *   `MainActivity.onStop()` without detaching or pausing the WebView while uploads run.
+ * - When [keepAliveActive] is `true`, overrides [onScreenStateChanged],
+ *   [onWindowVisibilityChanged], [onWindowFocusChanged], and [onVisibilityChanged] to report
+ *   an active, visible, screen-on state and pins [WebView.RENDERER_PRIORITY_IMPORTANT].
+ * - Resets immediately to real visibility/screen/focus states and normal renderer priority once
+ *   all uploads complete or are cancelled so Android Doze sleeps normally when idle.
  */
 class KeepAliveWebView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
     defStyleAttr: Int = android.R.attr.webViewStyle
-) : WebView(context, attrs, defStyleAttr) {
+) : WebView(
+    context as? MutableContextWrapper ?: MutableContextWrapper(context.applicationContext),
+    attrs,
+    defStyleAttr
+) {
+
+    private val mutableContext: MutableContextWrapper =
+        this.context as MutableContextWrapper
 
     @Volatile
     private var _keepAliveActive: Boolean = false
@@ -76,6 +85,28 @@ class KeepAliveWebView @JvmOverloads constructor(
         applyRendererPriority(important = false)
     }
 
+    /**
+     * Binds the live resumed [Activity] as `baseContext` so file-chooser dialogs and
+     * WebView popups work normally while the Activity is interactive.
+     */
+    fun attachActivityContext(activity: Activity) {
+        if (!activity.isFinishing && !activity.isDestroyed && mutableContext.baseContext !== activity) {
+            mutableContext.baseContext = activity
+        }
+    }
+
+    /**
+     * Swaps `baseContext` back to `applicationContext` on `MainActivity.onStop()` (or when
+     * parking a WebView) so the WebView is completely decoupled from a stopped `Activity`
+     * `ViewRootImpl` without detaching or pausing active JS/WebWorker chunk uploads.
+     */
+    fun detachToApplicationContext(appContext: Context) {
+        val target = appContext.applicationContext
+        if (mutableContext.baseContext !== target) {
+            mutableContext.baseContext = target
+        }
+    }
+
     override fun onScreenStateChanged(screenState: Int) {
         lastRealScreenState = screenState
         if (screenState == View.SCREEN_STATE_OFF && keepAliveActive) {
@@ -113,7 +144,7 @@ class KeepAliveWebView @JvmOverloads constructor(
     /**
      * Re-asserts important renderer priority, screen-on / visible / focused state, active
      * JS timers, and triggers `window.__putairScreenPulse()` so Chromium's event loop and
-     * WebWorkers keep pumping chunks continuously while locked or backgrounded.
+     * WebWorkers keep pumping chunks continuously even after `wm_on_stop_called` or lock.
      */
     fun pulseKeepAlive() {
         if (!keepAliveActive) {

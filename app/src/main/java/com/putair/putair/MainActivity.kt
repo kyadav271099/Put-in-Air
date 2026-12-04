@@ -1,4 +1,4 @@
-package com.example
+package com.putair.putair
 
 import android.content.Intent
 import android.os.Bundle
@@ -30,21 +30,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
-import com.example.ui.theme.PutInAirTheme
-import com.putair.putair.BrowserScreen
-import com.putair.putair.CompactBottomBar
-import com.putair.putair.DiagnosticsScreen
-import com.putair.putair.NativeBridge
-import com.putair.putair.PutAirNavRoutes
-import com.putair.putair.PutInAirApp
-import com.putair.putair.UploadForegroundService
-import com.putair.putair.UploadScreen
+import com.putair.putair.ui.theme.PutInAirTheme
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
@@ -62,7 +56,7 @@ class MainActivity : ComponentActivity() {
 
         handleIncomingIntent(intent)
 
-        // Defer native Rust/C++20 init until right after the first frame renders (<16ms cold start)
+        // Defer native Rust/C++20 + JS asset init until right after frame 1 renders (<16ms cold start)
         val app = application as PutInAirApp
         Choreographer.getInstance().postFrameCallback {
             reportFullyDrawn()
@@ -80,21 +74,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Zero synchronous disk, SQLite, or JNI blocking on the main thread.
+    }
+
     override fun onResume() {
         super.onResume()
-        val app = application as? PutInAirApp
-        if (app?.isWebViewRetained() == true) {
-            app.webViewHolder.ensureActiveForBackgroundUpload()
-        }
+        // Swap live foreground KeepAliveWebView MutableContextWrapper to this Activity (if created)
+        // with zero disk, SQLite, or JNI blocking.
+        (application as? PutInAirApp)?.onActivityResumed(this)
     }
 
     override fun onPause() {
         super.onPause()
+        // Never call webView.onPause() or webView.pauseTimers() while uploads are active.
         keepUploadsAliveIfBackgrounded()
     }
 
     override fun onStop() {
         super.onStop()
+        // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext WITHOUT
+        // detaching or pausing any WebView so Android 17 wm_on_stop_called never freezes uploads.
+        (application as? PutInAirApp)?.onActivityStopped(this)
         keepUploadsAliveIfBackgrounded()
     }
 
@@ -105,9 +107,12 @@ class MainActivity : ComponentActivity() {
 
     private fun keepUploadsAliveIfBackgrounded() {
         val app = application as? PutInAirApp ?: return
-        if (NativeBridge.hasActiveUploadsOrSessions() || app.webViewHolder.hasParkedSessions()) {
+        val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
+        if (NativeBridge.hasActiveUploadsOrSessions() || hasParked) {
             UploadForegroundService.ensureRunning(applicationContext)
-            app.webViewHolder.pulseActiveUploadWebViews()
+            if (app.isWebViewRetained()) {
+                app.webViewHolder.pulseActiveUploadWebViews(force = true)
+            }
         }
     }
 
@@ -215,10 +220,10 @@ private fun PutInAirRoot(
 }
 
 /**
- * Keeps [BrowserScreen] (and its single unified zero-detach deck hosting BOTH the active
- * foreground `WebView` AND all parked background upload `WebView` instances) permanently
- * mounted to the Window across tab switches, website switches, and app backgrounding so
- * `onDetachedFromWindow()` NEVER fires while a JS/WebWorker chunker is uploading.
+ * Lazily mounts [BrowserScreen] on first visit (eliminating cold-start Chromium inflation jank
+ * when launching on the Uploads tab) and thereafter keeps its single unified zero-detach deck
+ * permanently mounted to the Window across tab switches, website switches, and app backgrounding
+ * so `onDetachedFromWindow()` NEVER fires while a JS/WebWorker chunker is uploading.
  */
 @Composable
 private fun PersistentTabCanvas(
@@ -228,27 +233,37 @@ private fun PersistentTabCanvas(
     onOpenUrlInBrowser: (String) -> Unit,
     onOpenUploadsTab: () -> Unit
 ) {
+    val context = LocalContext.current
+    val app = remember(context) { context.applicationContext as? PutInAirApp }
     val isBrowserTab = currentRoute == PutAirNavRoutes.BROWSER
     val isUploadsTab = currentRoute == PutAirNavRoutes.UPLOADS
     val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
 
+    var hasMountedBrowser by rememberSaveable {
+        mutableStateOf(app?.isWebViewRetained() == true)
+    }
+    if (!hasMountedBrowser && (isBrowserTab || !pendingUrl.isNullOrBlank())) {
+        hasMountedBrowser = true
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
-        // Permanently mounted Browser layer hosting the unified zero-detach WebView deck.
-        // Uses alpha = 0.01f (NEVER 0f) behind opaque Uploads/Diagnostics layers at zIndex(2f)
-        // so Chromium never freezes background JS/WebWorker upload chunkers on tab switches.
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(if (isBrowserTab) 2f else 0f)
-                .graphicsLayer { alpha = if (isBrowserTab) 1f else 0.01f }
-        ) {
-            BrowserScreen(
-                pendingUrlToOpen = pendingUrl,
-                onPendingUrlConsumed = onPendingUrlConsumed,
-                onOpenUploadsTab = onOpenUploadsTab,
-                isTabVisible = isBrowserTab,
-                modifier = Modifier.fillMaxSize()
-            )
+        // Once mounted, BrowserScreen stays permanently attached behind opaque Uploads/Diagnostics
+        // layers using alpha = 0.01f (NEVER 0f) so Chromium never freezes active upload chunkers.
+        if (hasMountedBrowser) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (isBrowserTab) 2f else 0f)
+                    .graphicsLayer { alpha = if (isBrowserTab) 1f else 0.01f }
+            ) {
+                BrowserScreen(
+                    pendingUrlToOpen = pendingUrl,
+                    onPendingUrlConsumed = onPendingUrlConsumed,
+                    onOpenUploadsTab = onOpenUploadsTab,
+                    isTabVisible = isBrowserTab,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
         if (isUploadsTab) {

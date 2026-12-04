@@ -1,14 +1,17 @@
 package com.putair.putair
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.view.View
@@ -31,6 +34,7 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.putair.putair.browser.KeepAliveWebView
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,9 +49,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -91,7 +98,7 @@ private data class RegisteredFile(
 
 private data class BlobTempSession(
     val file: File,
-    val output: FileOutputStream,
+    val output: OutputStream,
     val fileName: String,
     val mimeType: String
 )
@@ -113,6 +120,10 @@ class WebViewHolder(private val appContext: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var lastPulseElapsedMs: Long = 0L
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
@@ -153,6 +164,9 @@ class WebViewHolder(private val appContext: Context) {
 
     @Volatile
     private var isBrowserTabVisible: Boolean = false
+
+    @Volatile
+    private var currentActivityRef: WeakReference<Activity>? = null
 
     private val selectedFiles = ConcurrentHashMap<String, RegisteredFile>()
     private val blobTempFiles = ConcurrentHashMap<String, File>()
@@ -238,6 +252,34 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     /**
+     * Swaps the active foreground [KeepAliveWebView]'s [MutableContextWrapper.baseContext] to the
+     * resumed [Activity] so file pickers and dialogs work while interactive. Parked background
+     * WebViews remain strictly bound to `applicationContext`.
+     */
+    fun attachActivityContext(activity: Activity) {
+        currentActivityRef = WeakReference(activity)
+        mainHandler.post {
+            _activeWebView.value?.webView?.attachActivityContext(activity)
+        }
+    }
+
+    /**
+     * Decouples EVERY live [KeepAliveWebView] back to `applicationContext` when `MainActivity`
+     * stops (`wm_on_stop_called`) WITHOUT detaching or pausing any WebView.
+     */
+    fun detachActivityContext(activity: Activity) {
+        if (currentActivityRef?.get() === activity) {
+            currentActivityRef = null
+        }
+        mainHandler.post {
+            _activeWebView.value?.webView?.detachToApplicationContext(appContext)
+            _parkedWebViews.value.forEach { parked ->
+                parked.webView.detachToApplicationContext(appContext)
+            }
+        }
+    }
+
+    /**
      * Tracks whether the foreground Browser WebView surface is visible so it stays
      * `View.VISIBLE` (never throttled by Chromium) while ignoring touches when obscured.
      */
@@ -286,8 +328,10 @@ class WebViewHolder(private val appContext: Context) {
         val hasActiveJs = current != null && NativeBridge.isJsSessionActive(current.webviewId)
         val isDifferentHost = current != null &&
             (current.currentHost.isEmpty() || !current.currentHost.equals(targetHost, ignoreCase = true))
+        val isDifferentUrl = current != null &&
+            (current.lastObservedUrl.isEmpty() || !current.lastObservedUrl.equals(clean, ignoreCase = true))
 
-        val targetManaged = if (hasActiveJs && isDifferentHost && current != null) {
+        val targetManaged = if (hasActiveJs && (isDifferentHost || isDifferentUrl) && current != null) {
             parkAndSwapForegroundWebView(current)
         } else {
             getOrCreateManagedWebView()
@@ -446,7 +490,12 @@ class WebViewHolder(private val appContext: Context) {
      * `resumeTimers()`) so Chromium never freezes active JS/WebWorker chunking loops when the
      * user presses the Android Home button, switches apps, switches tabs, or turns off the screen.
      */
-    fun pulseActiveUploadWebViews() {
+    fun pulseActiveUploadWebViews(force: Boolean = false) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!force && (nowElapsed - lastPulseElapsedMs) < PULSE_MIN_INTERVAL_MS) {
+            return
+        }
+        lastPulseElapsedMs = nowElapsed
         mainHandler.post {
             _activeWebView.value?.webView?.let { wv ->
                 wv.keepAliveActive = true
@@ -462,7 +511,7 @@ class WebViewHolder(private val appContext: Context) {
     fun ensureActiveForBackgroundUpload() {
         val hasWork = NativeBridge.hasActiveUploadsOrSessions() || hasParkedSessions()
         if (hasWork) {
-            pulseActiveUploadWebViews()
+            pulseActiveUploadWebViews(force = false)
         } else {
             mainHandler.post {
                 _activeWebView.value?.webView?.let { resumeWebViewSafe(it) }
@@ -493,15 +542,19 @@ class WebViewHolder(private val appContext: Context) {
         // 1. Mark parked synchronously in Rust BEFORE any navigation or swap
         NativeBridge.markWebViewParked(toPark.webviewId, true)
 
-        // 2. Keep the uploading WebView completely untouched (no loadUrl/stopLoading/onPause/pauseTimers),
-        //    non-focusable, non-clickable, non-touchable, RENDERER_PRIORITY_IMPORTANT, and actively
-        //    resumed inside its existing Window parent so Chromium never freezes its WebWorker chunker.
+        // 2. Decouple the parked WebView from any Activity context, keep it completely untouched
+        //    (no loadUrl/stopLoading/onPause/pauseTimers), non-focusable, non-clickable,
+        //    non-touchable, RENDERER_PRIORITY_IMPORTANT, keepAliveActive = true, and actively
+        //    resumed inside its existing Window parent so Chromium never freezes its WebWorkers.
+        toPark.webView.keepAliveActive = true
+        toPark.webView.detachToApplicationContext(appContext)
         applyImportantRendererPriority(toPark.webView)
         toPark.webView.isFocusable = false
         toPark.webView.isFocusableInTouchMode = false
         toPark.webView.isClickable = false
         toPark.webView.setOnTouchListener { _, _ -> true }
         resumeWebViewSafe(toPark.webView)
+        toPark.webView.pulseKeepAlive()
 
         val currentParked = _parkedWebViews.value.toMutableList()
         if (currentParked.size >= MAX_PARKED_WEBVIEWS) {
@@ -565,11 +618,13 @@ class WebViewHolder(private val appContext: Context) {
         val current = _parkedWebViews.value
         if (current.isEmpty()) return
 
-        // Safe teardown: NEVER destroy a parked WebView while Rust reports an active JS session
+        // Safe teardown: NEVER destroy a parked WebView while Rust reports an active JS session.
+        // Normal teardown happens immediately on WEBVIEW_SESSION_DONE(webviewId); this 5-minute
+        // timeout is strictly an idle RAM leak guard.
         val toReclaim = current.filter { parked ->
             val idleMs = now - parked.lastActivityMs
             val isJsActive = NativeBridge.isJsSessionActive(parked.webviewId)
-            !isJsActive && idleMs >= IDLE_RECLAIM_GRACE_MS
+            !isJsActive && idleMs >= PARKED_IDLE_TIMEOUT_MS
         }
         if (toReclaim.isEmpty()) return
 
@@ -784,7 +839,13 @@ class WebViewHolder(private val appContext: Context) {
         configureServiceWorkers()
 
         val webviewId = "wv_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        val webView = KeepAliveWebView(appContext)
+        val mutableContext = MutableContextWrapper(appContext.applicationContext)
+        val liveActivity = currentActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?: (appContext as? PutInAirApp)?.currentResumedActivity()
+        val webView = KeepAliveWebView(mutableContext)
+        if (liveActivity != null) {
+            webView.attachActivityContext(liveActivity)
+        }
         val managed = ManagedWebView(webviewId = webviewId, webView = webView)
         webView.visibility = View.VISIBLE
         webView.isClickable = true
@@ -837,17 +898,21 @@ class WebViewHolder(private val appContext: Context) {
             }
         }
 
-        // Thin JS Bridge forwarding uploads & heartbeats tagged with this WebView's unique ID
+        // Thin JS Bridge forwarding uploads & heartbeats tagged with this WebView's unique ID.
+        // All heavy I/O, FD opens, cookie lookups, and JNI dispatches run on Dispatchers.IO so
+        // neither the main thread nor Chromium's JavaBridge thread is ever starved.
         webView.addJavascriptInterface(
             object {
                 @JavascriptInterface
                 fun onWebUploadHeartbeat(jsWebViewId: String, sessionId: String, activeCount: Int) {
                     val resolvedWvid = jsWebViewId.ifBlank { webviewId }
                     managed.lastActivityMs = System.currentTimeMillis()
-                    NativeBridge.onWebUploadHeartbeat(resolvedWvid, sessionId, activeCount)
-                    if (activeCount > 0) {
-                        ensureActiveForBackgroundUpload()
-                        UploadForegroundService.ensureRunning(appContext)
+                    ioScope.launch {
+                        NativeBridge.onWebUploadHeartbeat(resolvedWvid, sessionId, activeCount)
+                        if (activeCount > 0) {
+                            ensureActiveForBackgroundUpload()
+                            UploadForegroundService.ensureRunning(appContext)
+                        }
                     }
                 }
 
@@ -874,7 +939,8 @@ class WebViewHolder(private val appContext: Context) {
                         val token = "blob_${UUID.randomUUID()}"
                         val dir = File(appContext.cacheDir, "putair_blobs").apply { mkdirs() }
                         val file = File(dir, "$token.bin")
-                        blobSessions[token] = BlobTempSession(file, FileOutputStream(file), fileName, mimeType)
+                        val buffered = BufferedOutputStream(FileOutputStream(file), 64 * 1024)
+                        blobSessions[token] = BlobTempSession(file, buffered, fileName, mimeType)
                         token
                     }.getOrDefault("")
                 }
@@ -900,7 +966,9 @@ class WebViewHolder(private val appContext: Context) {
                 @JavascriptInterface
                 fun abortBlobTransfer(token: String) {
                     val session = blobSessions.remove(token) ?: return
-                    runCatching { session.output.close(); session.file.delete() }
+                    ioScope.launch {
+                        runCatching { session.output.close(); session.file.delete() }
+                    }
                 }
 
                 @JavascriptInterface
@@ -910,118 +978,146 @@ class WebViewHolder(private val appContext: Context) {
                     val targetUrl = payload.optString("targetUrl")
                     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return false
                     val token = payload.optString("fileToken")
-
-                    val (pfd, fullFileSize) = openTokenPfd(token) ?: return false
-
-                    val textParts = JSONArray()
-                    var fileFieldName = "file"
-                    val ordered = payload.optJSONArray("orderedParts")
-                    if (ordered != null) {
-                        for (i in 0 until ordered.length()) {
-                            val part = ordered.optJSONObject(i) ?: continue
-                            if (part.optString("kind") == "file") {
-                                fileFieldName = part.optString("name", "file")
-                            } else if (part.optString("kind") == "text") {
-                                textParts.put(
-                                    JSONObject()
-                                        .put("name", part.optString("name"))
-                                        .put("value", part.optString("value"))
-                                )
-                            }
-                        }
-                    }
-
-                    val sliceStart = payload.optLong("sliceStart", 0L).coerceAtLeast(0L)
-                    val remainingBytes = (fullFileSize - sliceStart).coerceAtLeast(0L)
-                    val requestedSlice = payload.optLong("sliceLength", 0L)
-                    val sliceLength = when {
-                        requestedSlice > 0L && remainingBytes > 0L -> requestedSlice.coerceAtMost(remainingBytes)
-                        requestedSlice > 0L -> requestedSlice
-                        remainingBytes > 0L -> remainingBytes
-                        else -> fullFileSize
-                    }
-                    val cookies = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
-
-                    val headersObj = JSONObject()
-                    val rawHeaders = payload.optJSONObject("headers")
-                    var hasOrigin = false
-                    var hasReferer = false
-                    if (rawHeaders != null) {
-                        val keys = rawHeaders.keys()
-                        while (keys.hasNext()) {
-                            val key = keys.next()
-                            val value = rawHeaders.optString(key)
-                            if (key.equals("origin", ignoreCase = true)) hasOrigin = true
-                            if (key.equals("referer", ignoreCase = true)) hasReferer = true
-                            headersObj.put(key, value)
-                        }
-                    }
-                    val origin = payload.optString("origin")
-                    if (!hasOrigin && origin.isNotBlank() && origin != "null") {
-                        headersObj.put("Origin", origin)
-                    }
-                    val referer = payload.optString("referer")
-                    if (!hasReferer && referer.isNotBlank() &&
-                        (referer.startsWith("http://") || referer.startsWith("https://"))
-                    ) {
-                        headersObj.put("Referer", referer)
-                    }
+                    if (!hasRegisteredToken(token)) return false
 
                     val resolvedWebViewId = payload.optString("webviewId").ifBlank { webviewId }
-                    val parentSessionId = payload.optString("uploadSessionId")
-                        .ifBlank { payload.optString("parentSessionId") }
-                        .ifBlank { payload.optString("aggregationKey") }
-                    val realFileName = payload.optString("realFileName")
-                        .ifBlank { payload.optString("fileName", "upload.bin") }
-                    val wireFileName = payload.optString("wireFileName")
-                        .ifBlank { realFileName }
-                    val expectedTotal = payload.optLong(
-                        "expectedTotalBytes",
-                        payload.optLong("parentTotalBytes", fullFileSize)
-                    )
+                    val requestId = payload.optString("requestId")
                     val isChunk = payload.optBoolean(
                         "isChunk",
                         payload.optBoolean("isChunkedSession", false)
                     )
-
-                    val nativeReq = JSONObject()
-                        .put("request_id", payload.optString("requestId"))
-                        .put("webview_id", resolvedWebViewId)
-                        .put("parent_session_id", parentSessionId)
-                        .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
-                        .put("root_domain", payload.optString("rootDomain"))
-                        .put("target_url", targetUrl)
-                        .put("method", payload.optString("method", "POST"))
-                        .put("body_kind", payload.optString("bodyKind", "multipart"))
-                        .put("file_field_name", fileFieldName)
-                        .put("file_name", realFileName)
-                        .put("real_file_name", realFileName)
-                        .put("wire_file_name", wireFileName)
-                        .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
-                        .put("file_size_bytes", sliceLength)
-                        .put("parent_total_bytes", expectedTotal)
-                        .put("expected_total_bytes", expectedTotal)
-                        .put("slice_start", sliceStart)
-                        .put("is_chunk", isChunk)
-                        .put("headers", headersObj)
-                        .put("text_parts", textParts)
-                        .put("cookies", cookies)
-                        .toString()
-
-                    val uploadId = NativeBridge.startUpload(nativeReq, pfd)
-                    if (uploadId != null) {
-                        ensureActiveForBackgroundUpload()
-                        UploadForegroundService.ensureRunning(appContext)
-                        return true
+                    if (isChunk) {
+                        NativeBridge.markJsSessionStarting(resolvedWebViewId)
                     }
-                    return false
+
+                    // Offload FD open, CookieManager IPC, and Rust JNI launch to Dispatchers.IO
+                    // so Chromium's JavaBridge returns immediately without stalling JS/WebWorkers.
+                    ioScope.launch {
+                        val opened = openTokenPfd(token)
+                        if (opened == null) {
+                            NativeBridge.emitSyntheticJsError(
+                                resolvedWebViewId,
+                                requestId,
+                                "Failed to open selected file descriptor"
+                            )
+                            return@launch
+                        }
+                        val (pfd, fullFileSize) = opened
+
+                        val textParts = JSONArray()
+                        var fileFieldName = "file"
+                        val ordered = payload.optJSONArray("orderedParts")
+                        if (ordered != null) {
+                            for (i in 0 until ordered.length()) {
+                                val part = ordered.optJSONObject(i) ?: continue
+                                if (part.optString("kind") == "file") {
+                                    fileFieldName = part.optString("name", "file")
+                                } else if (part.optString("kind") == "text") {
+                                    textParts.put(
+                                        JSONObject()
+                                            .put("name", part.optString("name"))
+                                            .put("value", part.optString("value"))
+                                    )
+                                }
+                            }
+                        }
+
+                        val sliceStart = payload.optLong("sliceStart", 0L).coerceAtLeast(0L)
+                        val remainingBytes = (fullFileSize - sliceStart).coerceAtLeast(0L)
+                        val requestedSlice = payload.optLong("sliceLength", 0L)
+                        val sliceLength = when {
+                            requestedSlice > 0L && remainingBytes > 0L -> requestedSlice.coerceAtMost(remainingBytes)
+                            requestedSlice > 0L -> requestedSlice
+                            remainingBytes > 0L -> remainingBytes
+                            else -> fullFileSize
+                        }
+                        val cookies = runCatching {
+                            CookieManager.getInstance().getCookie(targetUrl).orEmpty()
+                        }.getOrDefault("")
+
+                        val headersObj = JSONObject()
+                        val rawHeaders = payload.optJSONObject("headers")
+                        var hasOrigin = false
+                        var hasReferer = false
+                        if (rawHeaders != null) {
+                            val keys = rawHeaders.keys()
+                            while (keys.hasNext()) {
+                                val key = keys.next()
+                                val value = rawHeaders.optString(key)
+                                if (key.equals("origin", ignoreCase = true)) hasOrigin = true
+                                if (key.equals("referer", ignoreCase = true)) hasReferer = true
+                                headersObj.put(key, value)
+                            }
+                        }
+                        val origin = payload.optString("origin")
+                        if (!hasOrigin && origin.isNotBlank() && origin != "null") {
+                            headersObj.put("Origin", origin)
+                        }
+                        val referer = payload.optString("referer")
+                        if (!hasReferer && referer.isNotBlank() &&
+                            (referer.startsWith("http://") || referer.startsWith("https://"))
+                        ) {
+                            headersObj.put("Referer", referer)
+                        }
+
+                        val parentSessionId = payload.optString("uploadSessionId")
+                            .ifBlank { payload.optString("parentSessionId") }
+                            .ifBlank { payload.optString("aggregationKey") }
+                        val realFileName = payload.optString("realFileName")
+                            .ifBlank { payload.optString("fileName", "upload.bin") }
+                        val wireFileName = payload.optString("wireFileName")
+                            .ifBlank { realFileName }
+                        val expectedTotal = payload.optLong(
+                            "expectedTotalBytes",
+                            payload.optLong("parentTotalBytes", fullFileSize)
+                        )
+
+                        val nativeReq = JSONObject()
+                            .put("request_id", requestId)
+                            .put("webview_id", resolvedWebViewId)
+                            .put("parent_session_id", parentSessionId)
+                            .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
+                            .put("root_domain", payload.optString("rootDomain"))
+                            .put("target_url", targetUrl)
+                            .put("method", payload.optString("method", "POST"))
+                            .put("body_kind", payload.optString("bodyKind", "multipart"))
+                            .put("file_field_name", fileFieldName)
+                            .put("file_name", realFileName)
+                            .put("real_file_name", realFileName)
+                            .put("wire_file_name", wireFileName)
+                            .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
+                            .put("file_size_bytes", sliceLength)
+                            .put("parent_total_bytes", expectedTotal)
+                            .put("expected_total_bytes", expectedTotal)
+                            .put("slice_start", sliceStart)
+                            .put("is_chunk", isChunk)
+                            .put("headers", headersObj)
+                            .put("text_parts", textParts)
+                            .put("cookies", cookies)
+                            .toString()
+
+                        val uploadId = NativeBridge.startUpload(nativeReq, pfd)
+                        if (uploadId != null) {
+                            ensureActiveForBackgroundUpload()
+                            UploadForegroundService.ensureRunning(appContext)
+                        } else {
+                            NativeBridge.emitSyntheticJsError(
+                                resolvedWebViewId,
+                                requestId,
+                                "Native upload engine rejected upload request"
+                            )
+                        }
+                    }
+                    return true
                 }
 
                 @JavascriptInterface
                 fun cancelInterceptedUpload(requestId: String) {
-                    NativeBridge.uploads.value
-                        .firstOrNull { it.requestId == requestId }
-                        ?.let { NativeBridge.cancelUpload(it.id) }
+                    ioScope.launch {
+                        NativeBridge.uploads.value
+                            .firstOrNull { it.requestId == requestId }
+                            ?.let { NativeBridge.cancelUpload(it.id) }
+                    }
                 }
             },
             "PutAirBridge"
@@ -1179,6 +1275,11 @@ class WebViewHolder(private val appContext: Context) {
         return managed
     }
 
+    private fun hasRegisteredToken(token: String): Boolean {
+        if (token.isBlank()) return false
+        return selectedFiles.containsKey(token) || blobTempFiles.containsKey(token)
+    }
+
     private fun openTokenPfd(token: String): Pair<ParcelFileDescriptor, Long>? {
         selectedFiles[token]?.let { meta ->
             val pfd = runCatching { appContext.contentResolver.openFileDescriptor(meta.uri, "r") }.getOrNull()
@@ -1228,7 +1329,10 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     private fun readAssetText(fileName: String): String =
-        runCatching { appContext.assets.open(fileName).bufferedReader().use { it.readText() } }.getOrDefault("")
+        jsAssetCache.getOrPut(fileName) {
+            runCatching { appContext.assets.open(fileName).bufferedReader().use { it.readText() } }
+                .getOrDefault("")
+        }
 
     private fun inferAdblockResourceType(url: String, accept: String?): String {
         val lower = url.lowercase()
@@ -1251,8 +1355,24 @@ class WebViewHolder(private val appContext: Context) {
     companion object {
         const val MAX_PARKED_WEBVIEWS = 2
         private const val PARKED_IDLE_TIMEOUT_MS = 5 * 60 * 1000L // 5-minute safety timeout
-        private const val IDLE_RECLAIM_GRACE_MS = 15_000L
+        private const val PULSE_MIN_INTERVAL_MS = 2_000L // Prevent redundant main-thread pulse bursts
         private const val JANITOR_SWEEP_INTERVAL_MS = 30_000L
+
+        private val jsAssetCache = ConcurrentHashMap<String, String>()
+
+        /**
+         * Preloads WebView document-start scripts on `Dispatchers.IO` during background warmup
+         * so opening the Browser tab performs zero synchronous asset disk reads on the UI thread.
+         */
+        fun preloadJsAssets(context: Context) {
+            val appCtx = context.applicationContext
+            for (name in listOf("brave_shields_shim.js", "universal_upload_hook.js")) {
+                jsAssetCache.computeIfAbsent(name) {
+                    runCatching { appCtx.assets.open(name).bufferedReader().use { it.readText() } }
+                        .getOrDefault("")
+                }
+            }
+        }
 
         private val CHROME_VERSION_REGEX = Regex("Chrome/(\\d+)(?:\\.\\d+){0,3}")
         private val WV_TOKEN_AFTER_SEMI_REGEX = Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE)

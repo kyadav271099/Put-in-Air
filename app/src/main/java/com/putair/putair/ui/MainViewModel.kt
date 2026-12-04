@@ -13,9 +13,9 @@ import androidx.webkit.WebViewFeature
 import com.putair.putair.CaptchaChallenge
 import com.putair.putair.FavoriteSite
 import com.putair.putair.NativeBridge
-import com.putair.putair.UploadForegroundService
 import com.putair.putair.UploadRecord
 import com.putair.putair.UploadSection
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted

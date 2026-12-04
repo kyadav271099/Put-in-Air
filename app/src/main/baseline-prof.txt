@@ -1,8 +1,8 @@
 # Baseline Profile for put in air — Cold Start, Navigation, Upload LazyColumn & Adblock Engine
 HSPLcom/putair/putair/PutInAirApp;->onCreate()V
 HSPLcom/putair/putair/startup/AppStartupOptimizer;->scheduleDeferredWarmup(Landroid/content/Context;Lkotlin/jvm/functions/Function0;)V
-HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
-HSPLcom/example/MainActivityKt;->PutInAirRoot(Lcom/putair/putair/ui/MainViewModel;Ljava/lang/String;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+HSPLcom/putair/putair/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/putair/putair/MainActivityKt;->PutInAirRoot(Ljava/lang/String;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;I)V
 HSPLcom/putair/putair/ui/UploadScreenKt;->UploadScreen(Lcom/putair/putair/ui/MainViewModel;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;II)V
 HSPLcom/putair/putair/ui/UploadCardComponentsKt;->UploadHistoryCard(**)V
 HSPLcom/putair/putair/ui/MainViewModel;-><init>(Landroid/app/Application;)V
