@@ -30,6 +30,7 @@ import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.putair.putair.browser.KeepAliveWebView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +38,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -70,7 +73,7 @@ data class BrowserUiState(
  */
 class ManagedWebView(
     val webviewId: String,
-    val webView: WebView,
+    val webView: KeepAliveWebView,
     @Volatile var currentHost: String = "",
     @Volatile var lastObservedUrl: String = "",
     @Volatile var parkedAtMs: Long = 0L,
@@ -202,6 +205,19 @@ class WebViewHolder(private val appContext: Context) {
                     val enabled = NativeBridge.isSiteAdblockEnabled(host)
                     _uiState.update { it.copy(siteAdblockEnabled = enabled) }
                 }
+            }
+        }
+        // Automatically toggle KeepAliveWebView.keepAliveActive while any upload/JS session is running,
+        // and reset to false the moment all uploads finish so normal battery saving resumes.
+        scope.launch {
+            combine(
+                NativeBridge.uploads,
+                NativeBridge.webUploadActiveCount,
+                _parkedWebViews
+            ) { list, webActiveCount, parked ->
+                list.any { it.status == "ACTIVE" } || webActiveCount > 0 || parked.isNotEmpty()
+            }.distinctUntilChanged().collect { shouldKeepAlive ->
+                setBackgroundKeepAlive(shouldKeepAlive)
             }
         }
     }
@@ -425,22 +441,46 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     /**
-     * Keeps BOTH the active foreground WebView AND every parked background upload WebView
-     * resumed (`View.VISIBLE`, `onResume()`, `resumeTimers()`) so Chromium never throttles
-     * active JS/WebWorker chunking loops across tab switches, navigation, or screen-off.
+     * Keeps BOTH the active foreground [KeepAliveWebView] AND every parked background upload
+     * [KeepAliveWebView] resumed (`keepAliveActive = true`, `View.VISIBLE`, `onResume()`,
+     * `resumeTimers()`) so Chromium never freezes active JS/WebWorker chunking loops when the
+     * user presses the Android Home button, switches apps, switches tabs, or turns off the screen.
      */
-    fun ensureActiveForBackgroundUpload() {
+    fun pulseActiveUploadWebViews() {
         mainHandler.post {
-            _activeWebView.value?.webView?.let { resumeWebViewSafe(it) }
+            _activeWebView.value?.webView?.let { wv ->
+                wv.keepAliveActive = true
+                wv.pulseKeepAlive()
+            }
             _parkedWebViews.value.forEach { parked ->
-                resumeWebViewSafe(parked.webView)
+                parked.webView.keepAliveActive = true
+                parked.webView.pulseKeepAlive()
+            }
+        }
+    }
+
+    fun ensureActiveForBackgroundUpload() {
+        val hasWork = NativeBridge.hasActiveUploadsOrSessions() || hasParkedSessions()
+        if (hasWork) {
+            pulseActiveUploadWebViews()
+        } else {
+            mainHandler.post {
+                _activeWebView.value?.webView?.let { resumeWebViewSafe(it) }
+                _parkedWebViews.value.forEach { parked -> resumeWebViewSafe(parked.webView) }
             }
         }
     }
 
     fun setBackgroundKeepAlive(active: Boolean) {
-        if (active) {
-            ensureActiveForBackgroundUpload()
+        mainHandler.post {
+            _activeWebView.value?.webView?.let { wv ->
+                wv.keepAliveActive = active
+                if (active) wv.pulseKeepAlive()
+            }
+            _parkedWebViews.value.forEach { parked ->
+                parked.webView.keepAliveActive = active
+                if (active) parked.webView.pulseKeepAlive()
+            }
         }
     }
 
@@ -744,12 +784,13 @@ class WebViewHolder(private val appContext: Context) {
         configureServiceWorkers()
 
         val webviewId = "wv_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        val webView = WebView(appContext)
+        val webView = KeepAliveWebView(appContext)
         val managed = ManagedWebView(webviewId = webviewId, webView = webView)
         webView.visibility = View.VISIBLE
         webView.isClickable = true
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
+        webView.keepAliveActive = NativeBridge.hasActiveUploadsOrSessions() || hasParkedSessions()
         applyImportantRendererPriority(webView)
 
         // Prevent touches from leaking into obscured or parked WebViews

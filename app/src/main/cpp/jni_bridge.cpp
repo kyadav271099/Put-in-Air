@@ -205,7 +205,10 @@ Java_com_putair_putair_NativeBridge_putair_1init(
             adblock.c_str(),
             putair::putair_cpp_rust_event_cb,
             putair::putair_cpp_fd_read,
-            putair::putair_cpp_fd_close
+            putair::putair_cpp_fd_close,
+            putair::putair_cpp_telemetry_add_in_flight,
+            putair::putair_cpp_telemetry_commit_chunk,
+            putair::putair_cpp_telemetry_rollback_in_flight
         );
         return static_cast<jint>(rc);
     } catch (...) {
@@ -285,6 +288,19 @@ Java_com_putair_putair_NativeBridge_putair_1mark_1webview_1parked(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1set_1screen_1off(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jboolean isScreenOff
+) {
+    try {
+        return static_cast<jint>(putair_set_screen_off(isScreenOff == JNI_TRUE));
+    } catch (...) {
+        return -99;
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_putair_putair_NativeBridge_putair_1get_1background_1proof_1json(
     JNIEnv* env,
@@ -295,11 +311,11 @@ Java_com_putair_putair_NativeBridge_putair_1get_1background_1proof_1json(
         return rustStringToJstringAndFree(
             env,
             res,
-            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
+            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"screen_is_off\":false,\"total_bytes_uploaded_while_screen_off\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
         );
     } catch (...) {
         return env->NewStringUTF(
-            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
+            "{\"parked_webview_ids\":[],\"parked_webview_count\":0,\"active_session_count\":0,\"active_parked_session_count\":0,\"total_bytes_uploaded_while_parked\":0,\"screen_is_off\":false,\"total_bytes_uploaded_while_screen_off\":0,\"last_chunk_timestamp_ms\":0,\"sessions\":[]}"
         );
     }
 }

@@ -11,7 +11,7 @@ namespace putair {
 
 constexpr size_t kChunkBytes = 64 * 1024;           // 64 KiB aligned ring slot
 constexpr size_t kRingSlots = 4;                    // 256 KiB per-stream aligned ring
-constexpr int64_t kTelemetryThrottleMs = 120;       // Max ~8.3 UI ticks/sec -> 120fps Compose
+constexpr int64_t kTelemetryThrottleMs = 120;       // 120ms real-time EWMA telemetry cadence
 
 /**
  * Zero-copy Android ParcelFileDescriptor streamer using dup(fd) + pread/read
@@ -35,8 +35,9 @@ public:
 };
 
 /**
- * Lock-free atomic EWMA telemetry aggregator that computes smoothed upload speed,
- * percentage, and ETA while throttling Kotlin JNI callbacks to >= 120ms intervals.
+ * Lock-free atomic EWMA telemetry aggregator tracking `committed_bytes` and
+ * `in_flight_bytes` separately per upload session, emitting smoothed 120ms
+ * progress + live speed snapshots directly to Kotlin StateFlow & Notification.
  */
 class TelemetryEngine {
 public:
@@ -47,22 +48,82 @@ public:
     void setDispatcher(DispatchFn dispatcher);
 
     /**
+     * Adds live delta bytes streamed to the socket for an in-flight chunk.
+     * Live displayed bytes = min(total_bytes, committed_bytes + in_flight_bytes).
+     */
+    void addInFlight(
+        const char* sessionId,
+        uint64_t deltaBytes,
+        uint64_t totalBytes,
+        const char* webviewId,
+        const char* requestId,
+        uint64_t chunkLoaded,
+        uint64_t chunkTotal,
+        bool isParked,
+        uint64_t parkedBytes,
+        bool isScreenOff,
+        uint64_t screenOffBytes,
+        uint64_t lastChunkTsMs
+    );
+
+    /**
+     * Atomically moves completed chunk bytes from `in_flight_bytes` into `committed_bytes`.
+     */
+    void commitChunk(
+        const char* sessionId,
+        uint64_t clearInFlightBytes,
+        uint64_t committedDeltaBytes,
+        uint64_t totalBytes
+    );
+
+    /**
+     * Cleanly subtracts only a failed/retried chunk's `in_flight_bytes` without touching `committed_bytes`.
+     */
+    void rollbackInFlight(
+        const char* sessionId,
+        uint64_t rollbackBytes
+    );
+
+    /**
      * Ingests a raw JSON event emitted by Rust.
-     * - "progress" events update lock-free atomics and emit enriched EWMA snapshots
-     *   at most once every 120ms.
-     * - Non-progress events ("complete", "error", "status", "captcha_required")
-     *   bypass throttling and dispatch immediately.
+     * - Non-progress events ("complete", "error", "status", "captcha_required",
+     *   "WEBVIEW_SESSION_DONE") bypass throttling and dispatch immediately.
      */
     void onRustEvent(const char* rawJson);
 
     void reset();
 };
 
-// C-linkage trampolines registered with rust_putair_init
+// C-linkage trampolines registered with putair_init
 extern "C" {
 int64_t putair_cpp_fd_read(int32_t fd, uint64_t offset, uint8_t* dst, uint64_t len);
 void putair_cpp_fd_close(int32_t fd);
 void putair_cpp_rust_event_cb(const char* event_json);
+void putair_telemetry_add_in_flight(const char* session_id, uint64_t delta_bytes);
+void putair_cpp_telemetry_add_in_flight(
+    const char* session_id,
+    uint64_t delta_bytes,
+    uint64_t total_bytes,
+    const char* webview_id,
+    const char* request_id,
+    uint64_t chunk_loaded,
+    uint64_t chunk_total,
+    bool is_parked,
+    uint64_t parked_bytes,
+    bool is_screen_off,
+    uint64_t screen_off_bytes,
+    uint64_t last_chunk_ts_ms
+);
+void putair_cpp_telemetry_commit_chunk(
+    const char* session_id,
+    uint64_t clear_in_flight_bytes,
+    uint64_t committed_delta_bytes,
+    uint64_t total_bytes
+);
+void putair_cpp_telemetry_rollback_in_flight(
+    const char* session_id,
+    uint64_t rollback_bytes
+);
 }
 
 } // namespace putair

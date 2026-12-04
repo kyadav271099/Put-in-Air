@@ -12,7 +12,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
@@ -94,6 +97,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.ui.UnrestrictedBackgroundBanner
 import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -262,6 +266,9 @@ fun UploadScreen(
                 }
             }
 
+            // Battery optimization unrestricted background prompt
+            UnrestrictedBackgroundBanner()
+
             // CAPTCHA Action Required Banner
             AnimatedVisibility(visible = activeCaptcha != null) {
                 activeCaptcha?.let { ch ->
@@ -398,7 +405,7 @@ private fun UploadCard(
     var expandedLog by remember(record.id) { mutableStateOf(false) }
     val animatedProgress by animateFloatAsState(
         targetValue = record.progressFraction,
-        animationSpec = MotionSpecs.progressBarSpring,
+        animationSpec = tween(durationMillis = 120, easing = LinearEasing),
         label = "upload_progress"
     )
 
@@ -514,6 +521,42 @@ private fun UploadCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Live Verifiable Screen-Off Transfer Proof Badge
+            val showScreenOffProof = (record.status == "ACTIVE" && record.isScreenOff) ||
+                record.bytesUploadedWhileScreenOff > 0L
+            if (showScreenOffProof) {
+                val screenOffLabel = "Screen-Off Transfer • +${formatBytes(record.bytesUploadedWhileScreenOff)} uploaded while locked"
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = semanticColors.directContainer,
+                    border = BorderStroke(1.dp, semanticColors.directAccent.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("upload_screen_off_proof_badge_${record.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = stringResource(R.string.bg_proof_badge_cd),
+                            tint = semanticColors.directAccent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = screenOffLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = semanticColors.directAccent,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )

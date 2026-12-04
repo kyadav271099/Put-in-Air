@@ -64,8 +64,10 @@ data class UploadRecord(
     val finalResponse: String = "",
     val autofixLog: List<String> = emptyList(),
     val bytesUploadedWhileParked: Long = 0L,
+    val bytesUploadedWhileScreenOff: Long = 0L,
     val lastChunkTimestampMs: Long = 0L,
     val isParked: Boolean = false,
+    val isScreenOff: Boolean = false,
     val updatedAtMs: Long = 0L
 ) {
     val progressFraction: Float
@@ -80,6 +82,7 @@ data class BackgroundSessionProof(
     val uploadedBytes: Long,
     val totalBytes: Long,
     val bytesUploadedWhileParked: Long,
+    val bytesUploadedWhileScreenOff: Long = 0L,
     val lastChunkTimestampMs: Long,
     val chunkCount: Int
 )
@@ -91,6 +94,8 @@ data class BackgroundProofSnapshot(
     val activeSessionCount: Int = 0,
     val activeParkedSessionCount: Int = 0,
     val totalBytesUploadedWhileParked: Long = 0L,
+    val screenIsOff: Boolean = false,
+    val totalBytesUploadedWhileScreenOff: Long = 0L,
     val lastChunkTimestampMs: Long = 0L,
     val sessions: List<BackgroundSessionProof> = emptyList()
 )
@@ -209,6 +214,9 @@ object NativeBridge {
     private val _blockedRequestCount = MutableStateFlow(0)
     val blockedRequestCount: StateFlow<Int> = _blockedRequestCount.asStateFlow()
 
+    private val _screenIsOff = MutableStateFlow(false)
+    val screenIsOff: StateFlow<Boolean> = _screenIsOff.asStateFlow()
+
     private val fallbackAdHosts = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google.com", "pagead2.googlesyndication.com", "taboola.com",
@@ -233,6 +241,7 @@ object NativeBridge {
     ): Int
     external fun hasActiveJsSession(webviewId: String): Boolean
     private external fun putair_mark_webview_parked(webviewId: String, isParked: Boolean): Int
+    private external fun putair_set_screen_off(isScreenOff: Boolean): Int
     private external fun putair_get_background_proof_json(): String
     private external fun putair_pause_resume_cancel(uploadId: String, action: Int): Int
     private external fun putair_resume_after_captcha(uploadId: String, freshCookies: String): Int
@@ -336,8 +345,26 @@ object NativeBridge {
     }
 
     /**
+     * Synchronously informs Rust `UploadEngine` whether the Android display is locked/off so
+     * Rust tracks verifiable `bytes_uploaded_while_screen_off` across all active sessions.
+     */
+    fun setScreenOffState(isOff: Boolean): Boolean {
+        _screenIsOff.value = isOff
+        _uploads.update { list ->
+            list.map { rec ->
+                if (rec.status == "ACTIVE") rec.copy(isScreenOff = isOff) else rec
+            }
+        }
+        if (isNativeLoaded) {
+            return runCatching { putair_set_screen_off(isOff) == 0 }.getOrDefault(false)
+        }
+        return true
+    }
+
+    /**
      * Fetches the live Rust background-transfer proof snapshot (`putair_get_background_proof_json`),
-     * proving parked WebViews and Rust streams continue advancing bytes after switching websites.
+     * proving parked WebViews and Rust streams continue advancing bytes after switching websites
+     * or while the Android screen is turned off and locked.
      */
     fun getBackgroundProofSnapshot(): BackgroundProofSnapshot {
         if (isNativeLoaded) {
@@ -355,6 +382,7 @@ object NativeBridge {
                 uploadedBytes = rec.uploadedBytes,
                 totalBytes = rec.totalBytes,
                 bytesUploadedWhileParked = rec.bytesUploadedWhileParked,
+                bytesUploadedWhileScreenOff = rec.bytesUploadedWhileScreenOff,
                 lastChunkTimestampMs = rec.lastChunkTimestampMs,
                 chunkCount = rec.chunkCount
             )
@@ -365,6 +393,8 @@ object NativeBridge {
             activeSessionCount = active.size,
             activeParkedSessionCount = sessions.count { it.isParked },
             totalBytesUploadedWhileParked = _uploads.value.sumOf { it.bytesUploadedWhileParked },
+            screenIsOff = _screenIsOff.value,
+            totalBytesUploadedWhileScreenOff = _uploads.value.sumOf { it.bytesUploadedWhileScreenOff },
             lastChunkTimestampMs = _uploads.value.maxOfOrNull { it.lastChunkTimestampMs } ?: 0L,
             sessions = sessions
         )
@@ -797,6 +827,28 @@ object NativeBridge {
         }
     }
 
+    /**
+     * Gracefully pauses all ACTIVE uploads and persists their byte offsets to Rust SQLite WAL.
+     * Invoked by Android 17 `UploadForegroundService.onTimeout(...)` so the service can stop
+     * cleanly without throwing `ForegroundServiceDidNotStopInTimeException`.
+     */
+    fun pauseAllActiveUploads() {
+        val activeIds = _uploads.value
+            .filter { it.status == "ACTIVE" }
+            .map { it.id }
+        if (activeIds.isEmpty()) return
+        if (isNativeLoaded) {
+            for (id in activeIds) {
+                runCatching { putair_pause_resume_cancel(id, ACTION_PAUSE) }
+            }
+            scope.launch { refreshHistoryFromNative() }
+        } else {
+            for (id in activeIds) {
+                updateLocalStatus(id, "PAUSED")
+            }
+        }
+    }
+
     fun resumeUpload(uploadId: String) {
         if (isNativeLoaded) {
             putair_pause_resume_cancel(uploadId, ACTION_RESUME)
@@ -854,7 +906,30 @@ object NativeBridge {
     fun refreshHistoryFromNative(section: UploadSection = UploadSection.ALL) {
         if (!isNativeLoaded) return
         val raw = putair_get_history_json(section.nativeKey)
-        _uploads.value = parseHistoryArray(raw)
+        val freshList = parseHistoryArray(raw)
+        val existingById = _uploads.value.associateBy { it.id }
+        _uploads.value = freshList.map { fresh ->
+            val existing = existingById[fresh.id]
+            if (existing != null && fresh.status == "ACTIVE" && existing.status == "ACTIVE") {
+                val mergedTotal = maxOf(fresh.totalBytes, existing.totalBytes)
+                val mergedUploaded = maxOf(fresh.uploadedBytes, existing.uploadedBytes).let { up ->
+                    if (mergedTotal > 0L) up.coerceAtMost(mergedTotal) else up
+                }
+                fresh.copy(
+                    uploadedBytes = mergedUploaded,
+                    totalBytes = mergedTotal,
+                    speedBps = if (existing.speedBps > 0L) existing.speedBps else fresh.speedBps,
+                    etaSeconds = if (existing.etaSeconds > 0L) existing.etaSeconds else fresh.etaSeconds,
+                    isParked = fresh.isParked || existing.isParked,
+                    isScreenOff = fresh.isScreenOff || existing.isScreenOff || _screenIsOff.value,
+                    bytesUploadedWhileParked = maxOf(fresh.bytesUploadedWhileParked, existing.bytesUploadedWhileParked),
+                    bytesUploadedWhileScreenOff = maxOf(fresh.bytesUploadedWhileScreenOff, existing.bytesUploadedWhileScreenOff),
+                    lastChunkTimestampMs = maxOf(fresh.lastChunkTimestampMs, existing.lastChunkTimestampMs)
+                )
+            } else {
+                fresh
+            }
+        }
     }
 
     fun adblockCheck(url: String, sourceUrl: String, requestType: String): AdblockDecision {
@@ -938,25 +1013,45 @@ object NativeBridge {
                 val id = obj.optString("upload_id")
                 val wvid = obj.optString("webview_id")
                 val reqId = obj.optString("request_id")
-                val uploaded = obj.optLong("uploaded_bytes", 0L)
-                val total = obj.optLong("total_bytes", 0L)
-                val speed = obj.optLong("speed_bps", 0L)
-                val eta = obj.optLong("eta_seconds", 0L)
+                val uploaded = obj.optLong("uploaded_bytes", 0L).coerceAtLeast(0L)
+                val total = obj.optLong("total_bytes", 0L).coerceAtLeast(0L)
+                val speed = obj.optLong("speed_bps", 0L).coerceAtLeast(0L)
+                val eta = obj.optLong("eta_seconds", 0L).coerceAtLeast(0L)
+                val isRollback = obj.optBoolean("rollback", false)
                 val isParked = obj.optBoolean("is_parked", wvid.isNotEmpty() && parkedWebViewIdsLocal.contains(wvid))
                 val parkedBytes = obj.optLong("bytes_uploaded_while_parked", 0L)
+                val isScreenOff = obj.optBoolean("is_screen_off", _screenIsOff.value)
+                val screenOffBytes = obj.optLong("bytes_uploaded_while_screen_off", 0L)
                 val lastChunkTs = obj.optLong("last_chunk_timestamp_ms", System.currentTimeMillis())
 
                 _uploads.update { list ->
                     list.map { rec ->
                         if (rec.id == id) {
+                            val nextTotal = if (isRollback) {
+                                maxOf(rec.totalBytes, total)
+                            } else {
+                                maxOf(rec.totalBytes, total, uploaded)
+                            }
+                            val rawUploaded = if (isRollback) {
+                                uploaded
+                            } else {
+                                maxOf(rec.uploadedBytes, uploaded)
+                            }
+                            val nextUploaded = if (nextTotal > 0L) {
+                                rawUploaded.coerceIn(0L, nextTotal)
+                            } else {
+                                rawUploaded.coerceAtLeast(0L)
+                            }
                             rec.copy(
                                 status = "ACTIVE",
-                                uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
-                                totalBytes = maxOf(rec.totalBytes, total, uploaded),
+                                uploadedBytes = nextUploaded,
+                                totalBytes = nextTotal,
                                 speedBps = speed,
                                 etaSeconds = eta,
                                 isParked = isParked || rec.isParked,
+                                isScreenOff = isScreenOff,
                                 bytesUploadedWhileParked = maxOf(rec.bytesUploadedWhileParked, parkedBytes),
+                                bytesUploadedWhileScreenOff = maxOf(rec.bytesUploadedWhileScreenOff, screenOffBytes),
                                 lastChunkTimestampMs = maxOf(rec.lastChunkTimestampMs, lastChunkTs),
                                 updatedAtMs = System.currentTimeMillis()
                             )
@@ -997,6 +1092,8 @@ object NativeBridge {
                 val total = obj.optLong("total_bytes", -1L)
                 val isParked = obj.optBoolean("is_parked", wvid.isNotEmpty() && parkedWebViewIdsLocal.contains(wvid))
                 val parkedBytes = obj.optLong("bytes_uploaded_while_parked", 0L)
+                val isScreenOff = obj.optBoolean("is_screen_off", _screenIsOff.value)
+                val screenOffBytes = obj.optLong("bytes_uploaded_while_screen_off", 0L)
                 val lastChunkTs = obj.optLong("last_chunk_timestamp_ms", System.currentTimeMillis())
 
                 if (!sessionCompleted && id.isNotEmpty() && uploaded >= 0L) {
@@ -1008,7 +1105,9 @@ object NativeBridge {
                                     uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
                                     totalBytes = maxOf(rec.totalBytes, total, uploaded),
                                     isParked = isParked || rec.isParked,
+                                    isScreenOff = isScreenOff,
                                     bytesUploadedWhileParked = maxOf(rec.bytesUploadedWhileParked, parkedBytes),
+                                    bytesUploadedWhileScreenOff = maxOf(rec.bytesUploadedWhileScreenOff, screenOffBytes),
                                     lastChunkTimestampMs = maxOf(rec.lastChunkTimestampMs, lastChunkTs),
                                     updatedAtMs = System.currentTimeMillis()
                                 )
@@ -1190,8 +1289,10 @@ object NativeBridge {
                     finalResponse = o.optString("final_response"),
                     autofixLog = logs,
                     bytesUploadedWhileParked = o.optLong("bytes_uploaded_while_parked", 0L),
+                    bytesUploadedWhileScreenOff = o.optLong("bytes_uploaded_while_screen_off", 0L),
                     lastChunkTimestampMs = o.optLong("last_chunk_timestamp_ms", 0L),
                     isParked = parsedWvid.isNotEmpty() && parkedWebViewIdsLocal.contains(parsedWvid),
+                    isScreenOff = o.optString("status", "ACTIVE") == "ACTIVE" && _screenIsOff.value,
                     updatedAtMs = o.optLong("updated_at_ms", 0L)
                 )
             )
@@ -1223,6 +1324,7 @@ object NativeBridge {
                         uploadedBytes = s.optLong("uploaded_bytes", 0L),
                         totalBytes = s.optLong("total_bytes", 0L),
                         bytesUploadedWhileParked = s.optLong("bytes_uploaded_while_parked", 0L),
+                        bytesUploadedWhileScreenOff = s.optLong("bytes_uploaded_while_screen_off", 0L),
                         lastChunkTimestampMs = s.optLong("last_chunk_timestamp_ms", 0L),
                         chunkCount = s.optInt("chunk_count", 1)
                     )
@@ -1235,6 +1337,8 @@ object NativeBridge {
             activeSessionCount = obj.optInt("active_session_count", sessions.size),
             activeParkedSessionCount = obj.optInt("active_parked_session_count", sessions.count { it.isParked }),
             totalBytesUploadedWhileParked = obj.optLong("total_bytes_uploaded_while_parked", 0L),
+            screenIsOff = obj.optBoolean("screen_is_off", _screenIsOff.value),
+            totalBytesUploadedWhileScreenOff = obj.optLong("total_bytes_uploaded_while_screen_off", 0L),
             lastChunkTimestampMs = obj.optLong("last_chunk_timestamp_ms", 0L),
             sessions = sessions
         )

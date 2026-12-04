@@ -5,13 +5,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -38,19 +44,25 @@ data class ForegroundServiceProofState(
     val serviceActive: Boolean = false,
     val wakeLockHeld: Boolean = false,
     val wifiLockHeld: Boolean = false,
-    val keepAliveLoopRunning: Boolean = false
+    val keepAliveLoopRunning: Boolean = false,
+    val screenOff: Boolean = false,
+    val networkValidated: Boolean = true
 )
 
 /**
- * Minimal Android 17 `dataSync` ForegroundService keeping native Rust uploads AND
- * parked background upload `WebView` JS/WebWorker chunking loops alive across navigation,
- * tab switches, app minimization, and screen-off background execution.
+ * Minimal Android 17 `dataSync` ForegroundService keeping native Rust `fd` uploads AND
+ * parked background upload `KeepAliveWebView` JS/WebWorker chunking loops running at full
+ * speed across navigation, tab switches, Home-screen minimization, and screen-off / device lock.
  *
- * - Holds `PowerManager.PARTIAL_WAKE_LOCK` + `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`)
- *   while ANY Rust upload OR parked WebView session is running
- * - Calls `WebViewHolder.ensureActiveForBackgroundUpload()` periodically while active
- * - Displays the single unified file name, total progress %, and live speed
- * - Automatically releases WakeLock/WifiLock and stops foreground once all sessions finish
+ * - Holds renewable 30-min `PowerManager.PARTIAL_WAKE_LOCK` (refreshed every 10 min) +
+ *   `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`) while ANY Rust upload OR parked
+ *   WebView session is running.
+ * - Registers dynamic `ACTION_SCREEN_OFF` / `ACTION_SCREEN_ON` receiver to notify Rust
+ *   (`NativeBridge.setScreenOffState`) and immediately pulse `KeepAliveWebView` instances.
+ * - Monitors `ConnectivityManager.NetworkCallback` to re-assert locks and wake Chromium across
+ *   Wi-Fi sleep or Wi-Fi -> 5G transitions while locked.
+ * - Implements Android 17 `onTimeout(startId, fgsType)` to gracefully pause & persist state to
+ *   Rust SQLite and release all locks without crashing.
  */
 class UploadForegroundService : Service() {
 
@@ -58,11 +70,89 @@ class UploadForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var webKeepAliveJob: Job? = null
-    private var isInForeground = false
+
+    @Volatile
+    private var lastWakeLockAcquireElapsedMs: Long = 0L
+
+    @Volatile
+    private var isInForeground: Boolean = false
+
+    @Volatile
+    private var isScreenOff: Boolean = false
+
+    @Volatile
+    private var isNetworkValidated: Boolean = true
+
+    @Volatile
+    private var screenReceiverRegistered: Boolean = false
+
+    @Volatile
+    private var networkCallbackRegistered: Boolean = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val app = application as? PutInAirApp
+            when (action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOff = true
+                    NativeBridge.setScreenOffState(true)
+                    if (hasActiveTransferWork(app)) {
+                        acquireTransferLocks(forceRenew = true)
+                        startWebViewKeepAliveLoop(app)
+                        if (app?.isWebViewRetained() == true) {
+                            app.webViewHolder.pulseActiveUploadWebViews()
+                        }
+                    }
+                    publishRuntimeProof()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenOff = false
+                    NativeBridge.setScreenOffState(false)
+                    publishRuntimeProof()
+                }
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            isNetworkValidated = true
+            val app = application as? PutInAirApp
+            if (hasActiveTransferWork(app)) {
+                acquireTransferLocks(forceRenew = false)
+                if (app?.isWebViewRetained() == true) {
+                    app.webViewHolder.pulseActiveUploadWebViews()
+                }
+            }
+            publishRuntimeProof()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            isNetworkValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val app = application as? PutInAirApp
+            if (isNetworkValidated && hasActiveTransferWork(app)) {
+                acquireTransferLocks(forceRenew = false)
+            }
+            publishRuntimeProof()
+        }
+
+        override fun onLost(network: Network) {
+            isNetworkValidated = false
+            publishRuntimeProof()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannels(this)
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenOff = pm != null && !pm.isInteractive
+        NativeBridge.setScreenOffState(isScreenOff)
+
+        registerScreenStateReceiver()
+        registerConnectivityCallback()
         observeNativeTelemetry()
         observeCaptchaChallenges()
     }
@@ -86,6 +176,71 @@ class UploadForegroundService : Service() {
         return START_STICKY
     }
 
+    /**
+     * Android 15 / 17 `dataSync` FGS timeout compliance:
+     * Gracefully pauses active uploads so Rust persists offsets to SQLite WAL, releases all
+     * wake/wifi locks, and stops the foreground service cleanly instead of crashing with
+     * `ForegroundServiceDidNotStopInTimeException`.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        NativeBridge.pauseAllActiveUploads()
+        stopWebViewKeepAliveLoop()
+        releaseTransferLocks()
+        (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
+        if (isInForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            isInForeground = false
+        }
+        publishRuntimeProof()
+        stopSelf()
+    }
+
+    private fun hasActiveTransferWork(app: PutInAirApp?): Boolean {
+        val parkedCount = app?.webViewHolder?.parkedWebViews?.value?.size ?: 0
+        return NativeBridge.hasActiveUploadsOrSessions() || parkedCount > 0
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenReceiverRegistered = false
+    }
+
+    private fun registerConnectivityCallback() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterConnectivityCallback() {
+        if (!networkCallbackRegistered) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.unregisterNetworkCallback(networkCallback)
+        }
+        networkCallbackRegistered = false
+    }
+
     private fun observeNativeTelemetry() {
         serviceScope.launch {
             val app = application as? PutInAirApp
@@ -102,7 +257,7 @@ class UploadForegroundService : Service() {
                 val hasActiveWork = active.isNotEmpty() || webActiveCount > 0 || parkedCount > 0
 
                 if (hasActiveWork) {
-                    acquireTransferLocks()
+                    acquireTransferLocks(forceRenew = false)
                     startWebViewKeepAliveLoop(app)
                     promoteToForeground(buildProgressNotification(active))
                 } else {
@@ -125,13 +280,22 @@ class UploadForegroundService : Service() {
 
     private fun startWebViewKeepAliveLoop(app: PutInAirApp?) {
         app?.keepWebViewAliveForUpload(true)
+        if (app?.isWebViewRetained() == true) {
+            app.webViewHolder.pulseActiveUploadWebViews()
+        }
         if (webKeepAliveJob?.isActive == true) {
             publishRuntimeProof()
             return
         }
         webKeepAliveJob = serviceScope.launch {
             while (isActive) {
-                app?.keepWebViewAliveForUpload(true)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (nowElapsed - lastWakeLockAcquireElapsedMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+                    acquireTransferLocks(forceRenew = true)
+                }
+                if (app?.isWebViewRetained() == true) {
+                    app.webViewHolder.pulseActiveUploadWebViews()
+                }
                 publishRuntimeProof()
                 delay(WEBVIEW_KEEPALIVE_INTERVAL_MS)
             }
@@ -204,7 +368,8 @@ class UploadForegroundService : Service() {
         val etaText = primary?.etaSeconds?.takeIf { it > 0L }?.let { " • ETA ${formatEta(it)}" } ?: ""
         val routeText = primary?.routeBadge ?: "Direct"
         val sizeText = if (totalBytes > 0L) "${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)} • " else ""
-        val subtitle = "$percent% • $sizeText$speedText$etaText • $routeText"
+        val screenSuffix = if (isScreenOff) " • Screen-Off Active" else ""
+        val subtitle = "$percent% • $sizeText$speedText$etaText • $routeText$screenSuffix"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_UPLOADS)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -242,15 +407,20 @@ class UploadForegroundService : Service() {
         return builder.build()
     }
 
-    private fun acquireTransferLocks() {
+    private fun acquireTransferLocks(forceRenew: Boolean = false) {
+        val nowElapsed = SystemClock.elapsedRealtime()
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "putair:native_upload_wl")
                     .apply { setReferenceCounted(false) }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(4 * 60 * 60 * 1000L) // Bounded 4h safety timeout
+            val needsRenew = forceRenew ||
+                wakeLock?.isHeld != true ||
+                (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKE_LOCK_RENEW_INTERVAL_MS
+            if (needsRenew) {
+                wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+                lastWakeLockAcquireElapsedMs = nowElapsed
             }
         }
         runCatching {
@@ -275,6 +445,7 @@ class UploadForegroundService : Service() {
     private fun releaseTransferLocks() {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        lastWakeLockAcquireElapsedMs = 0L
         publishRuntimeProof()
     }
 
@@ -283,11 +454,15 @@ class UploadForegroundService : Service() {
             serviceActive = isInForeground,
             wakeLockHeld = wakeLock?.isHeld == true,
             wifiLockHeld = wifiLock?.isHeld == true,
-            keepAliveLoopRunning = webKeepAliveJob?.isActive == true
+            keepAliveLoopRunning = webKeepAliveJob?.isActive == true,
+            screenOff = isScreenOff,
+            networkValidated = isNetworkValidated
         )
     }
 
     override fun onDestroy() {
+        unregisterScreenStateReceiver()
+        unregisterConnectivityCallback()
         stopWebViewKeepAliveLoop()
         releaseTransferLocks()
         isInForeground = false
@@ -300,7 +475,9 @@ class UploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 10_000L
+        private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 5_000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L // Renewable 30-min WakeLock window
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L // Refresh every 10 min while active
 
         private val _runtimeState = MutableStateFlow(ForegroundServiceProofState())
         val runtimeState: StateFlow<ForegroundServiceProofState> = _runtimeState.asStateFlow()

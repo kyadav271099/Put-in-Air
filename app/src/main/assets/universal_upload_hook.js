@@ -435,6 +435,43 @@
     scheduleWebLockReleaseIfIdle(!!forceReleaseLock);
   }
 
+  defineSafeMethod(window, '__putairScreenPulse', function __putairScreenPulse() {
+    try {
+      var activeCount = computeTotalActiveCount();
+      var hasPending = activeUploadsTotal > 0 || activeCount > 0 || hasPendingChunkedFileSession();
+      if (hasPending) {
+        acquireUploadWebLock();
+        var activeKeys = Object.keys(activeInFlightBySession);
+        var primarySid = '';
+        for (var i = 0; i < activeKeys.length; i++) {
+          if ((activeInFlightBySession[activeKeys[i]] || 0) > 0) {
+            primarySid = activeKeys[i];
+            break;
+          }
+        }
+        if (!primarySid && fileSessions.length > 0 && fileSessions[0]) {
+          primarySid = fileSessions[0].sessionId || '';
+        }
+        emitHeartbeat(primarySid);
+      }
+      // Dispatch a microtask + zero-delay macrotask wake so Chromium's JS event loop and
+      // WebWorkers never stall when the Android display is off and locked.
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(function () {
+          if (hasPending) acquireUploadWebLock();
+        });
+      } else if (typeof Promise === 'function') {
+        Promise.resolve().then(function () {
+          if (hasPending) acquireUploadWebLock();
+        });
+      }
+      window.setTimeout(function () {}, 0);
+      return hasPending;
+    } catch (e) {
+      return false;
+    }
+  });
+
   function findMatchingFileSession(targetAbsUrl, explicitName, explicitSize, sliceMeta) {
     pruneExpiredFileSessions();
     if (!fileSessions.length) return null;

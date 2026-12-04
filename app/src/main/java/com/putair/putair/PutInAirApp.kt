@@ -31,8 +31,8 @@ class PutInAirApp : Application() {
     fun isWebViewRetained(): Boolean = webViewHolder.isCreated() || webViewHolder.hasParkedSessions()
 
     fun keepWebViewAliveForUpload(active: Boolean) {
-        if (active && isWebViewRetained()) {
-            webViewHolder.ensureActiveForBackgroundUpload()
+        if (isWebViewRetained()) {
+            webViewHolder.setBackgroundKeepAlive(active)
         }
     }
 

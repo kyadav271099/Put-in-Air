@@ -1,5 +1,8 @@
 use crate::adblock_engine::AdblockEngine;
-use crate::upload_engine::{FdCloseFn, FdReadFn, StartUploadRequest};
+use crate::upload_engine::{
+    FdCloseFn, FdReadFn, StartUploadRequest, TelemetryAddInFlightFn, TelemetryCommitChunkFn,
+    TelemetryRollbackFn,
+};
 use crate::PutAirCore;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -59,6 +62,36 @@ extern "C" fn fallback_fd_close(fd: i32) {
     }
 }
 
+extern "C" fn fallback_telemetry_add_in_flight(
+    _session_id: *const c_char,
+    _delta_bytes: u64,
+    _total_bytes: u64,
+    _webview_id: *const c_char,
+    _request_id: *const c_char,
+    _chunk_loaded: u64,
+    _chunk_total: u64,
+    _is_parked: bool,
+    _parked_bytes: u64,
+    _is_screen_off: bool,
+    _screen_off_bytes: u64,
+    _last_chunk_ts_ms: u64,
+) {
+}
+
+extern "C" fn fallback_telemetry_commit_chunk(
+    _session_id: *const c_char,
+    _clear_in_flight_bytes: u64,
+    _committed_delta_bytes: u64,
+    _total_bytes: u64,
+) {
+}
+
+extern "C" fn fallback_telemetry_rollback_in_flight(
+    _session_id: *const c_char,
+    _rollback_bytes: u64,
+) {
+}
+
 #[no_mangle]
 pub extern "C" fn putair_rust_version() -> *mut c_char {
     catch_unwind(|| {
@@ -79,6 +112,9 @@ pub unsafe extern "C" fn putair_init(
     event_cb: Option<PutAirEventCallback>,
     fd_read_cb: Option<FdReadFn>,
     fd_close_cb: Option<FdCloseFn>,
+    telemetry_add_cb: Option<TelemetryAddInFlightFn>,
+    telemetry_commit_cb: Option<TelemetryCommitChunkFn>,
+    telemetry_rollback_cb: Option<TelemetryRollbackFn>,
 ) -> i32 {
     catch_unwind(|| {
         let db = cstr_to_string(db_path);
@@ -95,8 +131,20 @@ pub unsafe extern "C" fn putair_init(
 
         let read_fn = fd_read_cb.unwrap_or(fallback_fd_read);
         let close_fn = fd_close_cb.unwrap_or(fallback_fd_close);
+        let tel_add = telemetry_add_cb.unwrap_or(fallback_telemetry_add_in_flight);
+        let tel_commit = telemetry_commit_cb.unwrap_or(fallback_telemetry_commit_chunk);
+        let tel_rollback = telemetry_rollback_cb.unwrap_or(fallback_telemetry_rollback_in_flight);
 
-        match PutAirCore::init(&db, &adblock, emit, read_fn, close_fn) {
+        match PutAirCore::init(
+            &db,
+            &adblock,
+            emit,
+            read_fn,
+            close_fn,
+            tel_add,
+            tel_commit,
+            tel_rollback,
+        ) {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -190,11 +238,23 @@ pub unsafe extern "C" fn putair_mark_webview_parked(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_set_screen_off(is_screen_off: bool) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        core.uploader.set_screen_off(is_screen_off);
+        0
+    })
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_get_background_proof_json() -> *mut c_char {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr(
-                r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
+                r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"screen_is_off":false,"total_bytes_uploaded_while_screen_off":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
                     .to_string(),
             );
         };
@@ -202,7 +262,7 @@ pub unsafe extern "C" fn putair_get_background_proof_json() -> *mut c_char {
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
-            r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
+            r#"{"parked_webview_ids":[],"parked_webview_count":0,"active_session_count":0,"active_parked_session_count":0,"total_bytes_uploaded_while_parked":0,"screen_is_off":false,"total_bytes_uploaded_while_screen_off":0,"last_chunk_timestamp_ms":0,"sessions":[]}"#
                 .to_string(),
         )
     })

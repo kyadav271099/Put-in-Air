@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Error
@@ -33,12 +34,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,11 +56,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.R
 import com.example.ui.theme.LocalPutAirColors
+import com.putair.putair.ui.isIgnoringBatteryOptimizations
+import com.putair.putair.ui.launchRequestIgnoreBatteryOptimizations
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -106,10 +114,22 @@ fun DiagnosticsScreen(
     var checks by remember { mutableStateOf<List<DiagnosticItem>>(emptyList()) }
     var isRunning by remember { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isIgnoringBatteryOpt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var bgProofSnapshot by remember { mutableStateOf(NativeBridge.getBackgroundProofSnapshot()) }
     var attachedParkedCount by remember { mutableStateOf(0) }
     var isRunningProofTest by remember { mutableStateOf(false) }
     var proofTestResult by remember { mutableStateOf<BackgroundProofTestResult?>(null) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isIgnoringBatteryOpt = isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Live 1-second polling of Rust background proof telemetry + attached WebView count
     LaunchedEffect(Unit) {
@@ -198,6 +218,8 @@ fun DiagnosticsScreen(
                     parkedWebViewCount = maxOf(parkedWebViews.size, bgProofSnapshot.parkedWebViewCount),
                     attachedParkedCount = attachedParkedCount,
                     bgProofSnapshot = bgProofSnapshot,
+                    isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                    onAllowUnrestrictedBackground = { launchRequestIgnoreBatteryOptimizations(context) },
                     isTesting = isRunningProofTest,
                     testResult = proofTestResult,
                     onRunTest = { runBackgroundProofTest() }
@@ -272,6 +294,8 @@ private fun BackgroundUploadProofCard(
     parkedWebViewCount: Int,
     attachedParkedCount: Int,
     bgProofSnapshot: BackgroundProofSnapshot,
+    isIgnoringBatteryOpt: Boolean,
+    onAllowUnrestrictedBackground: () -> Unit,
     isTesting: Boolean,
     testResult: BackgroundProofTestResult?,
     onRunTest: () -> Unit
@@ -343,6 +367,39 @@ private fun BackgroundUploadProofCard(
                 value = "${formatBytes(bgProofSnapshot.totalBytesUploadedWhileParked)} (${bgProofSnapshot.totalBytesUploadedWhileParked} B)",
                 highlight = bgProofSnapshot.totalBytesUploadedWhileParked > 0L
             )
+            ProofMetricRow(
+                label = "Screen State",
+                value = if (serviceProof.screenOff || bgProofSnapshot.screenIsOff) "LOCKED / OFF" else "ACTIVE / ON",
+                highlight = serviceProof.screenOff || bgProofSnapshot.screenIsOff
+            )
+            ProofMetricRow(
+                label = "Screen-Off Bytes Transferred",
+                value = "${formatBytes(bgProofSnapshot.totalBytesUploadedWhileScreenOff)} (${bgProofSnapshot.totalBytesUploadedWhileScreenOff} B)",
+                highlight = bgProofSnapshot.totalBytesUploadedWhileScreenOff > 0L
+            )
+            ProofMetricRow(
+                label = "Network Uplink",
+                value = if (serviceProof.networkValidated) "VALIDATED" else "TRANSITIONING",
+                highlight = serviceProof.networkValidated
+            )
+            ProofMetricRow(
+                label = "Battery Optimization",
+                value = if (isIgnoringBatteryOpt) "UNRESTRICTED" else "RESTRICTED",
+                highlight = isIgnoringBatteryOpt
+            )
+
+            if (!isIgnoringBatteryOpt) {
+                OutlinedButton(
+                    onClick = onAllowUnrestrictedBackground,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_allow_unrestricted_bg_button")
+                ) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.battery_opt_allow_action))
+                }
+            }
 
             Spacer(modifier = Modifier.height(2.dp))
 

@@ -34,6 +34,45 @@ typedef int64_t (*PutAirFdReadCallback)(
 typedef void (*PutAirFdCloseCallback)(int32_t fd);
 
 /**
+ * Callback invoked by Rust on every 32 KB body slice yielded to the socket so
+ * C++20 TelemetryEngine aggregates live in-flight bytes lock-free every 120ms.
+ */
+typedef void (*PutAirTelemetryAddInFlightCallback)(
+    const char* session_id,
+    uint64_t delta_bytes,
+    uint64_t total_bytes,
+    const char* webview_id,
+    const char* request_id,
+    uint64_t chunk_loaded,
+    uint64_t chunk_total,
+    bool is_parked,
+    uint64_t parked_bytes,
+    bool is_screen_off,
+    uint64_t screen_off_bytes,
+    uint64_t last_chunk_ts_ms
+);
+
+/**
+ * Callback invoked by Rust when a chunk succeeds (2xx) to atomically move
+ * its bytes from in_flight_bytes into committed_bytes in C++20 TelemetryEngine.
+ */
+typedef void (*PutAirTelemetryCommitChunkCallback)(
+    const char* session_id,
+    uint64_t clear_in_flight_bytes,
+    uint64_t committed_delta_bytes,
+    uint64_t total_bytes
+);
+
+/**
+ * Callback invoked by Rust before retrying or failing a chunk so C++20
+ * TelemetryEngine subtracts only that chunk's in_flight_bytes cleanly.
+ */
+typedef void (*PutAirTelemetryRollbackCallback)(
+    const char* session_id,
+    uint64_t rollback_bytes
+);
+
+/**
  * Action constants for putair_control_upload.
  */
 enum PutAirControlAction {
@@ -53,7 +92,10 @@ int32_t putair_init(
     const char* adblock_dir,
     PutAirEventCallback event_cb,
     PutAirFdReadCallback fd_read_cb,
-    PutAirFdCloseCallback fd_close_cb
+    PutAirFdCloseCallback fd_close_cb,
+    PutAirTelemetryAddInFlightCallback telemetry_add_cb,
+    PutAirTelemetryCommitChunkCallback telemetry_commit_cb,
+    PutAirTelemetryRollbackCallback telemetry_rollback_cb
 );
 
 char* putair_start_upload(const char* request_json, int32_t fd);
@@ -64,6 +106,7 @@ int32_t putair_notify_session_heartbeat(
 );
 bool putair_has_active_js_session(const char* webview_id);
 int32_t putair_mark_webview_parked(const char* webview_id, bool is_parked);
+int32_t putair_set_screen_off(bool is_screen_off);
 char* putair_get_background_proof_json(void);
 int32_t putair_control_upload(const char* upload_id, int32_t action);
 int32_t putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);

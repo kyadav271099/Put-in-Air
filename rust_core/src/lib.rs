@@ -6,7 +6,10 @@ pub mod upload_engine;
 
 use crate::adblock_engine::AdblockEngine;
 use crate::history_db::HistoryDb;
-use crate::upload_engine::{EventEmitFn, FdCloseFn, FdReadFn, TorConfig, UploadEngine};
+use crate::upload_engine::{
+    EventEmitFn, FdCloseFn, FdReadFn, TelemetryAddInFlightFn, TelemetryCommitChunkFn,
+    TelemetryRollbackFn, TorConfig, UploadEngine,
+};
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -24,12 +27,16 @@ pub struct PutAirCore {
 static CORE_INSTANCE: OnceCell<Arc<PutAirCore>> = OnceCell::new();
 
 impl PutAirCore {
+    #[allow(clippy::too_many_arguments)]
     pub fn init(
         db_path: &str,
         adblock_dir: &str,
         emit_event: EventEmitFn,
         fd_read: FdReadFn,
         fd_close: FdCloseFn,
+        telemetry_add_in_flight: TelemetryAddInFlightFn,
+        telemetry_commit_chunk: TelemetryCommitChunkFn,
+        telemetry_rollback_in_flight: TelemetryRollbackFn,
     ) -> Result<Arc<PutAirCore>, String> {
         #[cfg(target_os = "android")]
         {
@@ -68,6 +75,9 @@ impl PutAirCore {
             Arc::clone(&emit_event),
             fd_read,
             fd_close,
+            telemetry_add_in_flight,
+            telemetry_commit_chunk,
+            telemetry_rollback_in_flight,
         ));
 
         let core = Arc::new(PutAirCore {

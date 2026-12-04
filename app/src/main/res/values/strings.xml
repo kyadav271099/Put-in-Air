@@ -108,4 +108,9 @@
     <string name="bg_proof_card_subtitle">Live verified ForegroundService, WakeLock/WifiLock, Parked WebView, and Rust byte telemetry</string>
     <string name="bg_proof_run_test">Run Background Proof Test</string>
     <string name="bg_proof_testing">Running Loopback Proof…</string>
+
+    <!-- Battery Optimization Prompt -->
+    <string name="battery_opt_banner_title">Keep Uploads Running on Home Screen</string>
+    <string name="battery_opt_banner_body">Disable Android battery restrictions so background uploads never pause when you switch apps or lock your phone.</string>
+    <string name="battery_opt_allow_action">Allow Unrestricted Background</string>
 </resources>

@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
         val app = application as? PutInAirApp ?: return
         if (NativeBridge.hasActiveUploadsOrSessions() || app.webViewHolder.hasParkedSessions()) {
             UploadForegroundService.ensureRunning(applicationContext)
-            app.webViewHolder.ensureActiveForBackgroundUpload()
+            app.webViewHolder.pulseActiveUploadWebViews()
         }
     }
 

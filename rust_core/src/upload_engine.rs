@@ -11,6 +11,8 @@ use reqwest::{Body, Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::os::raw::c_char;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-pub const STREAM_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB zero-spike chunks
+pub const STREAM_CHUNK_BYTES: usize = 32 * 1024; // 32 KiB live streaming slices for 120ms real-time telemetry
 const BLOB_BURST_WINDOW_MS: i64 = 120_000; // 120s aggregation window for chunked bursts
 const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s active JS chunker heartbeats
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 4; // Grace wait after reaching expectedTotalBytes
@@ -31,6 +33,37 @@ const MAX_COMPLETION_TOLERANCE_BYTES: u64 = 64 * 1024; // Max framing tolerance:
 pub type FdReadFn = extern "C" fn(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64;
 pub type FdCloseFn = extern "C" fn(fd: i32);
 pub type EventEmitFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type TelemetryAddInFlightFn = extern "C" fn(
+    session_id: *const c_char,
+    delta_bytes: u64,
+    total_bytes: u64,
+    webview_id: *const c_char,
+    request_id: *const c_char,
+    chunk_loaded: u64,
+    chunk_total: u64,
+    is_parked: bool,
+    parked_bytes: u64,
+    is_screen_off: bool,
+    screen_off_bytes: u64,
+    last_chunk_ts_ms: u64,
+);
+pub type TelemetryCommitChunkFn = extern "C" fn(
+    session_id: *const c_char,
+    clear_in_flight_bytes: u64,
+    committed_delta_bytes: u64,
+    total_bytes: u64,
+);
+pub type TelemetryRollbackFn = extern "C" fn(session_id: *const c_char, rollback_bytes: u64);
+
+fn str_to_safe_cstr(s: &str) -> CString {
+    match CString::new(s) {
+        Ok(cs) => cs,
+        Err(err) => {
+            let clean: Vec<u8> = err.into_vec().into_iter().filter(|&b| b != 0).collect();
+            CString::new(clean).unwrap_or_default()
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormTextPart {
@@ -236,6 +269,7 @@ struct UploadSessionState {
     expected_total_bytes: AtomicU64,
     completed_bytes: AtomicU64,
     bytes_uploaded_while_parked: AtomicU64,
+    bytes_uploaded_while_screen_off: AtomicU64,
     last_chunk_timestamp_ms: AtomicI64,
     last_accounted_uploaded: AtomicU64,
     in_flight_chunks: AtomicUsize,
@@ -269,6 +303,7 @@ impl UploadSessionState {
         initial_completed_bytes: u64,
         initial_chunk_count: u32,
         initial_parked_bytes: u64,
+        initial_screen_off_bytes: u64,
         initial_last_chunk_ms: i64,
         idle_timeout_secs: u64,
     ) -> Self {
@@ -289,6 +324,7 @@ impl UploadSessionState {
             expected_total_bytes: AtomicU64::new(expected_total_bytes),
             completed_bytes: AtomicU64::new(initial_completed_bytes),
             bytes_uploaded_while_parked: AtomicU64::new(initial_parked_bytes),
+            bytes_uploaded_while_screen_off: AtomicU64::new(initial_screen_off_bytes),
             last_chunk_timestamp_ms: AtomicI64::new(initial_last_chunk_ms),
             last_accounted_uploaded: AtomicU64::new(initial_completed_bytes),
             in_flight_chunks: AtomicUsize::new(0),
@@ -320,8 +356,15 @@ impl UploadSessionState {
     }
 
     /// Atomically advances the high-water uploaded byte counter and credits any new
-    /// bytes transferred while `is_parked == true` to `bytes_uploaded_while_parked`.
-    fn record_progress_delta(&self, aggregate_uploaded: u64, is_parked: bool, now_ms: i64) -> u64 {
+    /// bytes transferred while `is_parked == true` to `bytes_uploaded_while_parked`
+    /// and while `is_screen_off == true` to `bytes_uploaded_while_screen_off`.
+    fn record_progress_delta(
+        &self,
+        aggregate_uploaded: u64,
+        is_parked: bool,
+        is_screen_off: bool,
+        now_ms: i64,
+    ) -> (u64, u64) {
         self.last_chunk_timestamp_ms.store(now_ms, Ordering::Release);
         let mut prev = self.last_accounted_uploaded.load(Ordering::Acquire);
         while aggregate_uploaded > prev {
@@ -332,19 +375,30 @@ impl UploadSessionState {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if is_parked {
-                        let delta = aggregate_uploaded - prev;
-                        return self
-                            .bytes_uploaded_while_parked
+                    let delta = aggregate_uploaded - prev;
+                    let parked_total = if is_parked {
+                        self.bytes_uploaded_while_parked
                             .fetch_add(delta, Ordering::AcqRel)
-                            .saturating_add(delta);
-                    }
-                    break;
+                            .saturating_add(delta)
+                    } else {
+                        self.bytes_uploaded_while_parked.load(Ordering::Acquire)
+                    };
+                    let screen_off_total = if is_screen_off {
+                        self.bytes_uploaded_while_screen_off
+                            .fetch_add(delta, Ordering::AcqRel)
+                            .saturating_add(delta)
+                    } else {
+                        self.bytes_uploaded_while_screen_off.load(Ordering::Acquire)
+                    };
+                    return (parked_total, screen_off_total);
                 }
                 Err(actual) => prev = actual,
             }
         }
-        self.bytes_uploaded_while_parked.load(Ordering::Acquire)
+        (
+            self.bytes_uploaded_while_parked.load(Ordering::Acquire),
+            self.bytes_uploaded_while_screen_off.load(Ordering::Acquire),
+        )
     }
 
     /// Computes smoothed EWMA speed (alpha = 0.25) and ETA across the unified session.
@@ -376,10 +430,11 @@ impl UploadSessionState {
     }
 }
 
-/// Streams a raw Android `ParcelFileDescriptor` in 64 KB chunks via the C++20
-/// `FdStreamer` callback, updating lock-free progress/watchdog atomics and a
-/// running SHA-256 digest without ever buffering the file in RAM.
-struct FdChunkStream {
+/// Custom `futures_core::Stream` wrapping every outgoing `reqwest::Body` (both single-file
+/// `fd` streams and individual 4 MB `Blob`/chunk uploads). Reads and yields 32 KiB slices
+/// directly from C++20 `FdStreamer`, reporting live `delta_bytes` straight into C++20
+/// `TelemetryEngine` on every slice yielded to the TCP/TLS socket while computing SHA-256.
+struct CountingBodyStream {
     fd: i32,
     fd_read: FdReadFn,
     offset: u64,
@@ -392,16 +447,16 @@ struct FdChunkStream {
     start_instant: Instant,
     hasher: Arc<Mutex<Sha256>>,
     cancel_token: CancellationToken,
-    on_bytes_progress: Arc<dyn Fn(u64) + Send + Sync>,
+    on_slice_sent: Arc<dyn Fn(u64, u64) + Send + Sync>, // (delta_bytes, total_sent_in_chunk)
 }
 
-impl FdChunkStream {
+impl CountingBodyStream {
     fn elapsed_ms(&self) -> u64 {
         self.start_instant.elapsed().as_millis() as u64
     }
 }
 
-impl Stream for FdChunkStream {
+impl Stream for CountingBodyStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -422,7 +477,7 @@ impl Stream for FdChunkStream {
             return Poll::Ready(Some(Ok(prefix)));
         }
 
-        // 2. Stream next 64 KiB slice directly from Android ParcelFileDescriptor
+        // 2. Stream next 32 KiB slice directly from Android ParcelFileDescriptor
         if this.offset < this.end_offset {
             let remaining = this.end_offset - this.offset;
             let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
@@ -440,20 +495,21 @@ impl Stream for FdChunkStream {
                 this.offset = this.end_offset;
             } else {
                 let read_len = n as usize;
+                let delta = read_len as u64;
                 buf.truncate(read_len);
                 {
                     let mut h = this.hasher.lock();
                     h.update(&buf);
                 }
-                this.offset += read_len as u64;
+                this.offset += delta;
                 let total_sent = this
                     .sent_counter
-                    .fetch_add(read_len as u64, Ordering::Relaxed)
-                    + read_len as u64;
+                    .fetch_add(delta, Ordering::Relaxed)
+                    + delta;
                 this.last_activity_ms
                     .store(this.elapsed_ms(), Ordering::Release);
                 this.body_writing_active.store(true, Ordering::Release);
-                (this.on_bytes_progress)(total_sent);
+                (this.on_slice_sent)(delta, total_sent);
                 return Poll::Ready(Some(Ok(Bytes::from(buf))));
             }
         }
@@ -480,6 +536,9 @@ pub struct UploadEngine {
     emit_event: EventEmitFn,
     fd_read: FdReadFn,
     fd_close: FdCloseFn,
+    telemetry_add_in_flight_cb: TelemetryAddInFlightFn,
+    telemetry_commit_chunk_cb: TelemetryCommitChunkFn,
+    telemetry_rollback_cb: TelemetryRollbackFn,
     sessions: Arc<Mutex<HashMap<String, Arc<UploadSessionState>>>>,
     /// Isolated by `(webview_id, parent_session_id)` -> `upload_id`
     session_key_to_upload_id: Arc<Mutex<HashMap<(String, String), String>>>,
@@ -489,9 +548,12 @@ pub struct UploadEngine {
     active_js_heartbeats: Arc<Mutex<HashMap<String, (i32, i64)>>>,
     /// Currently parked background WebView IDs (authoritative proof of website switching)
     parked_webviews: Arc<Mutex<HashSet<String>>>,
+    /// True while Android display is off/locked (authoritative proof of screen-off transfer)
+    screen_is_off: Arc<AtomicBool>,
 }
 
 impl UploadEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<HistoryDb>,
         adblock: Arc<AdblockEngine>,
@@ -499,6 +561,9 @@ impl UploadEngine {
         emit_event: EventEmitFn,
         fd_read: FdReadFn,
         fd_close: FdCloseFn,
+        telemetry_add_in_flight_cb: TelemetryAddInFlightFn,
+        telemetry_commit_chunk_cb: TelemetryCommitChunkFn,
+        telemetry_rollback_cb: TelemetryRollbackFn,
     ) -> Self {
         Self {
             db,
@@ -507,12 +572,40 @@ impl UploadEngine {
             emit_event,
             fd_read,
             fd_close,
+            telemetry_add_in_flight_cb,
+            telemetry_commit_chunk_cb,
+            telemetry_rollback_cb,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_key_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             domain_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             active_js_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             parked_webviews: Arc::new(Mutex::new(HashSet::new())),
+            screen_is_off: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn telemetry_commit_chunk(
+        &self,
+        session_id: &str,
+        clear_in_flight_bytes: u64,
+        committed_delta_bytes: u64,
+        total_bytes: u64,
+    ) {
+        let sid = str_to_safe_cstr(session_id);
+        (self.telemetry_commit_chunk_cb)(
+            sid.as_ptr(),
+            clear_in_flight_bytes,
+            committed_delta_bytes,
+            total_bytes,
+        );
+    }
+
+    fn telemetry_rollback_in_flight(&self, session_id: &str, rollback_bytes: u64) {
+        if rollback_bytes == 0 {
+            return;
+        }
+        let sid = str_to_safe_cstr(session_id);
+        (self.telemetry_rollback_cb)(sid.as_ptr(), rollback_bytes);
     }
 
     pub fn mark_webview_parked(&self, webview_id: &str, is_parked: bool) -> bool {
@@ -537,16 +630,26 @@ impl UploadEngine {
         self.parked_webviews.lock().contains(wvid)
     }
 
+    pub fn set_screen_off(&self, is_off: bool) {
+        self.screen_is_off.store(is_off, Ordering::Release);
+    }
+
+    pub fn is_screen_off(&self) -> bool {
+        self.screen_is_off.load(Ordering::Acquire)
+    }
+
     pub fn get_background_proof_json(&self) -> String {
         let mut parked_ids: Vec<String> = self.parked_webviews.lock().iter().cloned().collect();
         parked_ids.sort();
         let parked_set: HashSet<String> = parked_ids.iter().cloned().collect();
+        let screen_off_now = self.is_screen_off();
 
         let live_sessions: Vec<Arc<UploadSessionState>> =
             self.sessions.lock().values().cloned().collect();
 
         let mut active_parked_session_count: usize = 0;
         let mut live_parked_bytes: u64 = 0;
+        let mut live_screen_off_bytes: u64 = 0;
         let mut latest_chunk_ts: i64 = 0;
         let mut session_entries = Vec::with_capacity(live_sessions.len());
 
@@ -558,8 +661,10 @@ impl UploadEngine {
             let uploaded = sess.total_uploaded_bytes();
             let total = sess.unified_total_bytes(uploaded);
             let parked_bytes = sess.bytes_uploaded_while_parked.load(Ordering::Acquire);
+            let screen_off_bytes = sess.bytes_uploaded_while_screen_off.load(Ordering::Acquire);
             let last_ts = sess.last_chunk_timestamp_ms.load(Ordering::Acquire);
             live_parked_bytes = live_parked_bytes.saturating_add(parked_bytes);
+            live_screen_off_bytes = live_screen_off_bytes.saturating_add(screen_off_bytes);
             if last_ts > latest_chunk_ts {
                 latest_chunk_ts = last_ts;
             }
@@ -570,6 +675,7 @@ impl UploadEngine {
                 "uploaded_bytes": uploaded,
                 "total_bytes": total,
                 "bytes_uploaded_while_parked": parked_bytes,
+                "bytes_uploaded_while_screen_off": screen_off_bytes,
                 "last_chunk_timestamp_ms": last_ts,
                 "chunk_count": sess.chunk_count.load(Ordering::Acquire)
             }));
@@ -577,6 +683,8 @@ impl UploadEngine {
 
         let persisted_parked_bytes = self.db.sum_bytes_uploaded_while_parked();
         let total_parked_bytes = persisted_parked_bytes.max(live_parked_bytes);
+        let persisted_screen_off_bytes = self.db.sum_bytes_uploaded_while_screen_off();
+        let total_screen_off_bytes = persisted_screen_off_bytes.max(live_screen_off_bytes);
 
         serde_json::json!({
             "parked_webview_ids": parked_ids,
@@ -584,6 +692,8 @@ impl UploadEngine {
             "active_session_count": live_sessions.len(),
             "active_parked_session_count": active_parked_session_count,
             "total_bytes_uploaded_while_parked": total_parked_bytes,
+            "screen_is_off": screen_off_now,
+            "total_bytes_uploaded_while_screen_off": total_screen_off_bytes,
             "last_chunk_timestamp_ms": latest_chunk_ts,
             "sessions": session_entries
         })
@@ -746,6 +856,7 @@ impl UploadEngine {
                         existing.uploaded_bytes,
                         next_chunks,
                         existing.bytes_uploaded_while_parked,
+                        existing.bytes_uploaded_while_screen_off,
                         existing.last_chunk_timestamp_ms.max(now),
                         req.idle_timeout_secs,
                     ));
@@ -754,6 +865,13 @@ impl UploadEngine {
                             .explicit_session_complete
                             .store(true, Ordering::Release);
                     }
+                    // Seed C++20 TelemetryEngine with persisted committed bytes on rehydration
+                    self.telemetry_commit_chunk(
+                        &existing.id,
+                        0,
+                        existing.uploaded_bytes,
+                        existing.total_bytes,
+                    );
                     map.insert(existing.id.clone(), Arc::clone(&created));
                     created
                 }
@@ -813,6 +931,7 @@ impl UploadEngine {
                     expected_total
                 )],
                 bytes_uploaded_while_parked: 0,
+                bytes_uploaded_while_screen_off: 0,
                 last_chunk_timestamp_ms: now,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -829,12 +948,15 @@ impl UploadEngine {
                 0,
                 1,
                 0,
+                0,
                 now,
                 req.idle_timeout_secs,
             ));
             if req.session_complete {
                 sess.explicit_session_complete.store(true, Ordering::Release);
             }
+            // Initialize C++20 TelemetryEngine slot with expected total bytes
+            self.telemetry_commit_chunk(&id, 0, 0, expected_total);
             self.sessions.lock().insert(id.clone(), Arc::clone(&sess));
             if !resolved_session_key.is_empty() {
                 self.session_key_to_upload_id
@@ -1207,6 +1329,7 @@ impl UploadEngine {
             let (_speed, avg_bps, _) = session.sample_ewma_speed_and_eta(uploaded, total);
             let chunks = session.chunk_count.load(Ordering::Acquire);
             let parked_bytes = session.bytes_uploaded_while_parked.load(Ordering::Acquire);
+            let screen_off_bytes = session.bytes_uploaded_while_screen_off.load(Ordering::Acquire);
             let last_chunk_ts = session.last_chunk_timestamp_ms.load(Ordering::Acquire);
 
             let _ = engine.db.update_progress(
@@ -1217,6 +1340,7 @@ impl UploadEngine {
                 avg_bps,
                 0,
                 parked_bytes,
+                screen_off_bytes,
                 last_chunk_ts,
             );
 
@@ -1224,7 +1348,22 @@ impl UploadEngine {
             if is_byte_complete(uploaded, expected, explicit_complete) {
                 let sha = session.last_sha256.lock().clone();
                 let final_resp = session.last_response_body.lock().clone();
-                let log_msg = if parked_bytes > 0 {
+                let log_msg = if screen_off_bytes > 0 && parked_bytes > 0 {
+                    format!(
+                        "Unified upload completed ({} chunks, {} — {} while locked, {} while parked)",
+                        chunks,
+                        format_bytes_human(uploaded),
+                        format_bytes_human(screen_off_bytes),
+                        format_bytes_human(parked_bytes)
+                    )
+                } else if screen_off_bytes > 0 {
+                    format!(
+                        "Unified upload completed ({} chunks, {} — {} uploaded while screen off)",
+                        chunks,
+                        format_bytes_human(uploaded),
+                        format_bytes_human(screen_off_bytes)
+                    )
+                } else if parked_bytes > 0 {
                     format!(
                         "Unified upload completed ({} chunks, {} — {} transferred while parked)",
                         chunks,
@@ -1316,8 +1455,8 @@ impl UploadEngine {
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(if is_tor_route { 45 } else { 30 }))
             .read_timeout(Duration::from_secs(if is_tor_route { 120 } else { 90 }))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(20))
+            .pool_idle_timeout(Some(Duration::from_secs(60)))
+            .tcp_keepalive(Some(Duration::from_secs(20)))
             .http2_keep_alive_interval(Duration::from_secs(20))
             .http2_keep_alive_while_idle(true);
 
@@ -1354,6 +1493,7 @@ impl UploadEngine {
         let mut current_offset: u64 = 0;
         let mut chunk_succeeded = false;
         let mut chunk_failed_terminal = false;
+        let chunk_in_flight_reported = Arc::new(AtomicU64::new(0));
         let is_onion_url = Url::parse(&req.target_url)
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase().ends_with(".onion")))
@@ -1497,15 +1637,18 @@ impl UploadEngine {
                 }
             }
 
-            let emit_for_progress = Arc::clone(&self.emit_event);
-            let id_for_progress = upload_id.clone();
+            let tel_add_cb = self.telemetry_add_in_flight_cb;
+            let upload_id_cstr = Arc::new(str_to_safe_cstr(&upload_id));
+            let webview_id_cstr = Arc::new(str_to_safe_cstr(&session.webview_id));
+            let request_id_cstr = Arc::new(str_to_safe_cstr(&req.request_id));
             let wvid_for_progress = session.webview_id.clone();
-            let req_id_for_progress = req.request_id.clone();
             let chunk_key_for_progress = chunk_key.clone();
             let sess_for_progress = Arc::clone(&session);
             let parked_for_progress = Arc::clone(&self.parked_webviews);
+            let screen_off_for_progress = Arc::clone(&self.screen_is_off);
+            let reported_for_progress = Arc::clone(&chunk_in_flight_reported);
 
-            let stream = FdChunkStream {
+            let stream = CountingBodyStream {
                 fd,
                 fd_read: self.fd_read,
                 offset: req.slice_start.saturating_add(current_offset),
@@ -1518,39 +1661,39 @@ impl UploadEngine {
                 start_instant: attempt_start,
                 hasher: Arc::clone(&hasher),
                 cancel_token: attempt_cancel.clone(),
-                on_bytes_progress: Arc::new(move |sent_in_chunk| {
+                on_slice_sent: Arc::new(move |delta_bytes, sent_in_chunk| {
                     {
                         let mut inflight = sess_for_progress.in_flight_bytes.lock();
                         inflight.insert(chunk_key_for_progress.clone(), sent_in_chunk);
                     }
+                    reported_for_progress.fetch_add(delta_bytes, Ordering::AcqRel);
                     let aggregate_sent = sess_for_progress.total_uploaded_bytes();
                     let unified_total = sess_for_progress.unified_total_bytes(aggregate_sent);
                     let now_ms = HistoryDb::now_ms();
                     let is_parked = !wvid_for_progress.is_empty()
                         && parked_for_progress.lock().contains(&wvid_for_progress);
-                    let parked_bytes = sess_for_progress.record_progress_delta(
+                    let is_screen_off = screen_off_for_progress.load(Ordering::Acquire);
+                    let (parked_bytes, screen_off_bytes) = sess_for_progress.record_progress_delta(
                         aggregate_sent,
                         is_parked,
+                        is_screen_off,
                         now_ms,
                     );
-                    let (speed_bps, _avg, eta_sec) =
-                        sess_for_progress.sample_ewma_speed_and_eta(aggregate_sent, unified_total);
-                    let ev = serde_json::json!({
-                        "type": "progress",
-                        "upload_id": id_for_progress,
-                        "webview_id": wvid_for_progress,
-                        "request_id": req_id_for_progress,
-                        "uploaded_bytes": aggregate_sent,
-                        "total_bytes": unified_total,
-                        "chunk_loaded": sent_in_chunk,
-                        "chunk_total": file_len,
-                        "speed_bps": speed_bps,
-                        "eta_seconds": eta_sec,
-                        "is_parked": is_parked,
-                        "bytes_uploaded_while_parked": parked_bytes,
-                        "last_chunk_timestamp_ms": now_ms
-                    });
-                    (emit_for_progress)(&ev.to_string());
+                    // Stream every 32 KiB slice delta directly into lock-free C++20 TelemetryEngine
+                    (tel_add_cb)(
+                        upload_id_cstr.as_ptr(),
+                        delta_bytes,
+                        unified_total,
+                        webview_id_cstr.as_ptr(),
+                        request_id_cstr.as_ptr(),
+                        sent_in_chunk,
+                        file_len,
+                        is_parked,
+                        parked_bytes,
+                        is_screen_off,
+                        screen_off_bytes,
+                        now_ms.max(0) as u64,
+                    );
                 }),
             };
 
@@ -1602,10 +1745,15 @@ impl UploadEngine {
             watchdog_handle.abort();
 
             let Some(req_result) = result else {
+                let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+                if to_rollback > 0 {
+                    self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+                }
                 if control.paused.load(Ordering::SeqCst)
                     || session.user_paused.load(Ordering::SeqCst)
                 {
-                    current_offset = sent_counter.load(Ordering::Relaxed);
+                    session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                    current_offset = 0;
                     continue;
                 }
                 break;
@@ -1634,7 +1782,8 @@ impl UploadEngine {
                             *session.last_response_body.lock() = clipped_resp.clone();
                         }
 
-                        // Commit chunk bytes into unified session completed_bytes atomically
+                        // Atomically move chunk bytes from in_flight_bytes into committed_bytes
+                        let reported_in_flight = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
                         {
                             let mut inflight = session.in_flight_bytes.lock();
                             inflight.remove(&chunk_key);
@@ -1648,11 +1797,19 @@ impl UploadEngine {
                         let explicit_complete =
                             session.explicit_session_complete.load(Ordering::Acquire);
                         let unified_total = session.unified_total_bytes(aggregate_uploaded);
+                        self.telemetry_commit_chunk(
+                            &upload_id,
+                            reported_in_flight,
+                            file_len,
+                            unified_total,
+                        );
                         let now_ms = HistoryDb::now_ms();
                         let is_parked = self.is_webview_parked(&session.webview_id);
-                        let parked_bytes = session.record_progress_delta(
+                        let is_screen_off = self.is_screen_off();
+                        let (parked_bytes, screen_off_bytes) = session.record_progress_delta(
                             aggregate_uploaded,
                             is_parked,
+                            is_screen_off,
                             now_ms,
                         );
                         let (speed_bps, avg_bps, eta_sec) = session
@@ -1674,6 +1831,7 @@ impl UploadEngine {
                             avg_bps,
                             if single_shot_complete { 0 } else { eta_sec },
                             parked_bytes,
+                            screen_off_bytes,
                             now_ms,
                         );
 
@@ -1713,6 +1871,8 @@ impl UploadEngine {
                             "total_bytes": unified_total,
                             "is_parked": is_parked,
                             "bytes_uploaded_while_parked": parked_bytes,
+                            "is_screen_off": is_screen_off,
+                            "bytes_uploaded_while_screen_off": screen_off_bytes,
                             "last_chunk_timestamp_ms": now_ms,
                             "status": status,
                             "headers": flat_headers,
@@ -1730,7 +1890,12 @@ impl UploadEngine {
                         &body_text,
                         &req.target_url,
                     ) {
-                        current_offset = sent_counter.load(Ordering::Relaxed).min(file_len);
+                        let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+                        if to_rollback > 0 {
+                            self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+                        }
+                        session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                        current_offset = server_acked_offset.unwrap_or(0).min(file_len);
                         control.paused.store(true, Ordering::SeqCst);
                         session.user_paused.store(true, Ordering::SeqCst);
                         let log_msg = format!(
@@ -1759,6 +1924,10 @@ impl UploadEngine {
                     }
 
                     // 3. Transient or Terminal HTTP Error (transparent in-Rust chunk retry; never rejects JS Promise while retries remain)
+                    let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+                    if to_rollback > 0 {
+                        self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+                    }
                     attempt += 1;
                     let snippet: String = body_text.chars().take(180).collect();
                     match InspectorFixer::classify_error(
@@ -1809,6 +1978,11 @@ impl UploadEngine {
                     }
                 }
                 Err(e) => {
+                    // Cleanly roll back ONLY this failed attempt's in_flight_bytes before retrying
+                    let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+                    if to_rollback > 0 {
+                        self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+                    }
                     attempt += 1;
                     let err_str = if stall_flag.load(Ordering::SeqCst) {
                         format!(
@@ -1834,14 +2008,23 @@ impl UploadEngine {
                             reason,
                         } => {
                             force_http1 = next_h1;
-                            // Re-stream this exact chunk cleanly from slice_start inside Rust without rejecting JS Promise
+                            // Re-stream this exact chunk cleanly from slice_start inside Rust with a fresh
+                            // connection pool without rejecting JS Promise (survives screen-off Wi-Fi/5G handoff)
                             current_offset = 0;
                             session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                            let screen_tag = if self.is_screen_off() {
+                                " [Screen-Off Fresh Pool]"
+                            } else {
+                                ""
+                            };
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "ACTIVE",
                                 "",
-                                Some(&format!("Auto-Fix #{}: {} | {}", attempt, probe_msg, reason)),
+                                Some(&format!(
+                                    "Auto-Fix #{}{}: {} | {}",
+                                    attempt, screen_tag, probe_msg, reason
+                                )),
                                 None,
                                 None,
                             );
@@ -1869,6 +2052,12 @@ impl UploadEngine {
                     }
                 }
             }
+        }
+
+        // Safety rollback for any uncommitted in-flight bytes if the loop exited via cancel/error
+        let leftover_in_flight = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+        if leftover_in_flight > 0 {
+            self.telemetry_rollback_in_flight(&upload_id, leftover_in_flight);
         }
 
         // Release per-chunk resources & close native fd cleanly via C++20 FdStreamer
