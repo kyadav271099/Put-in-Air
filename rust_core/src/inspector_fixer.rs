@@ -5,13 +5,16 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use url::Url;
 
-pub const STALL_WATCHDOG_DIRECT_SECS: u64 = 45;
-pub const STALL_WATCHDOG_TOR_SECS: u64 = 60;
+pub const STALL_WATCHDOG_DIRECT_SECS: u64 = 20;
+pub const STALL_WATCHDOG_TOR_SECS: u64 = 45;
 pub const STALL_WATCHDOG_SECS: u64 = STALL_WATCHDOG_DIRECT_SECS;
+pub const RESPONSE_HEADER_TIMEOUT_DIRECT_SECS: u64 = 25;
+pub const RESPONSE_HEADER_TIMEOUT_TOR_SECS: u64 = 50;
 pub const MAX_AUTO_RETRIES: u32 = 6;
 
 const RETRY_BASE_DELAY_MS: u64 = 500;
 const RETRY_CAP_DELAY_MS: u64 = 8_000;
+const STRAGGLER_IMMEDIATE_RETRY_MS: u64 = 150;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptchaDetection {
@@ -185,14 +188,20 @@ impl InspectorFixer {
             }
         }
 
-        let is_stall = error_msg.to_ascii_lowercase().contains("stall");
+        let lower_err = error_msg.to_ascii_lowercase();
+        let is_stall = lower_err.contains("stall") || lower_err.contains("header timeout");
         let h2_error = Self::should_fallback_http1(error_msg);
         let need_http1 = already_http1 || h2_error || is_stall || attempt >= 2;
-        let delay = Self::backoff_with_jitter_ms(
-            attempt,
-            RETRY_BASE_DELAY_MS,
-            RETRY_CAP_DELAY_MS,
-        );
+        let delay = if is_stall && attempt == 1 {
+            // Immediately retry the first straggler abort on a fresh TCP/HTTP1.1 socket
+            STRAGGLER_IMMEDIATE_RETRY_MS
+        } else {
+            Self::backoff_with_jitter_ms(
+                attempt,
+                RETRY_BASE_DELAY_MS,
+                RETRY_CAP_DELAY_MS,
+            )
+        };
         let reason = if h2_error && !already_http1 {
             format!(
                 "Socket/HTTP2 reset -> fresh HTTP/1.1 client in {}ms",
@@ -200,7 +209,7 @@ impl InspectorFixer {
             )
         } else if is_stall {
             let proto = if need_http1 && !already_http1 {
-                "fresh HTTP/1.1 socket"
+                "fresh TCP/HTTP1.1 socket"
             } else {
                 "fresh socket"
             };

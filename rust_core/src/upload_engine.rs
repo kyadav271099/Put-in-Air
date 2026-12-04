@@ -1,7 +1,8 @@
 use crate::adblock_engine::AdblockEngine;
 use crate::history_db::{extract_root_domain, normalize_host, HistoryDb, UploadHistoryRecord};
 use crate::inspector_fixer::{
-    InspectorFixer, RecoveryAction, STALL_WATCHDOG_DIRECT_SECS, STALL_WATCHDOG_TOR_SECS,
+    InspectorFixer, RecoveryAction, RESPONSE_HEADER_TIMEOUT_DIRECT_SECS,
+    RESPONSE_HEADER_TIMEOUT_TOR_SECS, STALL_WATCHDOG_DIRECT_SECS, STALL_WATCHDOG_TOR_SECS,
 };
 use bytes::Bytes;
 use futures_core::Stream;
@@ -448,6 +449,7 @@ struct CountingBodyStream {
     sent_counter: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
     body_writing_active: Arc<AtomicBool>,
+    body_finished_ms: Arc<AtomicU64>,
     start_instant: Instant,
     hasher: Arc<Mutex<Sha256>>,
     cancel_token: CancellationToken,
@@ -526,9 +528,16 @@ impl Stream for CountingBodyStream {
             return Poll::Ready(Some(Ok(suffix)));
         }
 
-        // 4. Request body fully streamed to socket; disarm active body-write stall watchdog
-        //    so server-side block verification / HTTP response wait never triggers a false stall.
+        // 4. Request body fully written to socket; stamp body_finished_ms so the straggler
+        //    watchdog transitions to its 25s (Direct) / 50s (Tor) response-header deadline.
         this.body_writing_active.store(false, Ordering::Release);
+        let done_ms = this.elapsed_ms().max(1);
+        let _ = this.body_finished_ms.compare_exchange(
+            0,
+            done_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         Poll::Ready(None)
     }
 }
@@ -1484,8 +1493,8 @@ impl UploadEngine {
         }
 
         let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(if is_tor_route { 45 } else { 30 }))
-            .read_timeout(Duration::from_secs(if is_tor_route { 120 } else { 90 }))
+            .connect_timeout(Duration::from_secs(if is_tor_route { 35 } else { 15 }))
+            .read_timeout(Duration::from_secs(if is_tor_route { 60 } else { 30 }))
             .pool_max_idle_per_host(if is_tor_route {
                 MAX_CONCURRENT_CHUNKS_TOR
             } else {
@@ -1603,9 +1612,14 @@ impl UploadEngine {
             } else {
                 STALL_WATCHDOG_DIRECT_SECS
             };
+            let header_timeout_secs = if tor_route_now {
+                RESPONSE_HEADER_TIMEOUT_TOR_SECS
+            } else {
+                RESPONSE_HEADER_TIMEOUT_DIRECT_SECS
+            };
 
             // Use pooled client on initial attempt; construct a fresh isolated client on retries
-            // so reset/dead sockets from background network handoffs are never reused.
+            // so reset/stalled HTTP/2 streams are immediately replaced by a clean TCP/HTTP1.1 socket.
             let client = match self.build_http_client(force_http1, &req.target_url, attempt > 0) {
                 Ok(c) => c,
                 Err(err) => {
@@ -1626,7 +1640,8 @@ impl UploadEngine {
 
             let sent_counter = Arc::new(AtomicU64::new(current_offset));
             let last_activity_ms = Arc::new(AtomicU64::new(0));
-            let body_writing_active = Arc::new(AtomicBool::new(false));
+            let body_writing_active = Arc::new(AtomicBool::new(true));
+            let body_finished_ms = Arc::new(AtomicU64::new(0));
             let attempt_start = Instant::now();
             let hasher = Arc::new(Mutex::new(Sha256::new()));
 
@@ -1735,6 +1750,7 @@ impl UploadEngine {
                 sent_counter: Arc::clone(&sent_counter),
                 last_activity_ms: Arc::clone(&last_activity_ms),
                 body_writing_active: Arc::clone(&body_writing_active),
+                body_finished_ms: Arc::clone(&body_finished_ms),
                 start_instant: attempt_start,
                 hasher: Arc::clone(&hasher),
                 cancel_token: attempt_cancel.clone(),
@@ -1781,67 +1797,123 @@ impl UploadEngine {
                 .body(Body::wrap_stream(stream))
                 .send();
 
-            // Active body-write stall watchdog (45s Direct / 60s Tor):
-            // ONLY armed while `body_writing_active == true` (chunk body actively writing to socket),
-            // NEVER during inter-chunk WebWorker encryption gaps or server response commit waits.
+            // Per-chunk straggler watchdog started ONLY after acquiring the semaphore permit:
+            // - Active-write progress timeout: 20s Direct / 45s Tor (resets on every 64 KB slice).
+            // - Post-body response-header timeout: 25s Direct / 50s Tor after last byte is sent.
+            // Firing `attempt_cancel` aborts `request_future` immediately via `tokio::select!`
+            // so stalled HTTP/2 tail streams retry on a fresh TCP/HTTP1.1 socket in < 5s.
             let watchdog_activity = Arc::clone(&last_activity_ms);
             let watchdog_writing = Arc::clone(&body_writing_active);
+            let watchdog_finished = Arc::clone(&body_finished_ms);
             let watchdog_cancel = attempt_cancel.clone();
             let stall_flag = Arc::new(AtomicBool::new(false));
             let stall_flag_task = Arc::clone(&stall_flag);
-            let watchdog_threshold_ms = stall_threshold_secs.saturating_mul(1000);
+            let stall_reason = Arc::new(Mutex::new(String::new()));
+            let stall_reason_task = Arc::clone(&stall_reason);
+            let write_stall_ms = stall_threshold_secs.saturating_mul(1000);
+            let header_timeout_ms = header_timeout_secs.saturating_mul(1000);
             let watchdog_handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     ticker.tick().await;
                     if watchdog_cancel.is_cancelled() {
                         break;
                     }
-                    if !watchdog_writing.load(Ordering::Acquire) {
-                        continue;
-                    }
                     let elapsed = attempt_start.elapsed().as_millis() as u64;
-                    let last = watchdog_activity.load(Ordering::Acquire);
-                    if elapsed.saturating_sub(last) >= watchdog_threshold_ms {
-                        stall_flag_task.store(true, Ordering::SeqCst);
-                        watchdog_cancel.cancel();
-                        break;
+                    let finished_at = watchdog_finished.load(Ordering::Acquire);
+                    if finished_at > 0 {
+                        if elapsed.saturating_sub(finished_at) >= header_timeout_ms {
+                            *stall_reason_task.lock() = format!(
+                                "{}s response-header timeout after last byte sent",
+                                header_timeout_secs
+                            );
+                            stall_flag_task.store(true, Ordering::SeqCst);
+                            watchdog_cancel.cancel();
+                            break;
+                        }
+                    } else if watchdog_writing.load(Ordering::Acquire) {
+                        let last = watchdog_activity.load(Ordering::Acquire);
+                        if elapsed.saturating_sub(last) >= write_stall_ms {
+                            *stall_reason_task.lock() = format!(
+                                "{}s active-write stall watchdog triggered (0 B/s socket progress)",
+                                stall_threshold_secs
+                            );
+                            stall_flag_task.store(true, Ordering::SeqCst);
+                            watchdog_cancel.cancel();
+                            break;
+                        }
                     }
                 }
             });
 
-            let result = tokio::select! {
-                res = request_future => Some(res),
+            enum AttemptOutcome {
+                Response(Result<reqwest::Response, reqwest::Error>),
+                WatchdogAborted,
+                ParentCancelled,
+            }
+
+            let outcome = tokio::select! {
+                biased;
                 _ = parent_cancel.cancelled() => {
                     attempt_cancel_for_parent.cancel();
-                    None
+                    AttemptOutcome::ParentCancelled
                 }
+                _ = attempt_cancel.cancelled() => {
+                    AttemptOutcome::WatchdogAborted
+                }
+                res = request_future => AttemptOutcome::Response(res),
             };
 
             attempt_cancel.cancel();
             watchdog_handle.abort();
 
-            let Some(req_result) = result else {
-                drop(chunk_permit);
-                let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
-                if to_rollback > 0 {
-                    self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+            let req_result: Result<reqwest::Response, String> = match outcome {
+                AttemptOutcome::ParentCancelled => {
+                    drop(chunk_permit);
+                    let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
+                    if to_rollback > 0 {
+                        self.telemetry_rollback_in_flight(&upload_id, to_rollback);
+                    }
+                    if control.paused.load(Ordering::SeqCst)
+                        || session.user_paused.load(Ordering::SeqCst)
+                    {
+                        session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                        current_offset = 0;
+                        continue;
+                    }
+                    break;
                 }
-                if control.paused.load(Ordering::SeqCst)
-                    || session.user_paused.load(Ordering::SeqCst)
-                {
-                    session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
-                    current_offset = 0;
-                    continue;
+                AttemptOutcome::WatchdogAborted => {
+                    let msg = stall_reason.lock().clone();
+                    Err(if msg.is_empty() {
+                        format!(
+                            "{}s active-write stall watchdog triggered (aborted stale stream)",
+                            stall_threshold_secs
+                        )
+                    } else {
+                        msg
+                    })
                 }
-                break;
+                AttemptOutcome::Response(Ok(resp)) => Ok(resp),
+                AttemptOutcome::Response(Err(e)) => {
+                    let reason = stall_reason.lock().clone();
+                    if stall_flag.load(Ordering::SeqCst) && !reason.is_empty() {
+                        Err(reason)
+                    } else {
+                        Err(e.to_string())
+                    }
+                }
             };
 
             match req_result {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let resp_headers = resp.headers().clone();
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_read_timeout = Duration::from_secs(if tor_route_now { 45 } else { 20 });
+                    let body_text = match tokio::time::timeout(body_read_timeout, resp.text()).await {
+                        Ok(Ok(txt)) => txt,
+                        _ => String::new(),
+                    };
                     // Release socket permit as soon as HTTP response body has been read
                     drop(chunk_permit);
 
@@ -2055,8 +2127,8 @@ impl UploadEngine {
                         }
                     }
                 }
-                Err(e) => {
-                    // Immediately release socket concurrency permit before backoff sleep
+                Err(err_str) => {
+                    // Immediately release socket concurrency permit before retrying on a fresh socket
                     drop(chunk_permit);
 
                     // Cleanly roll back ONLY this failed attempt's in_flight_bytes before retrying
@@ -2065,14 +2137,6 @@ impl UploadEngine {
                         self.telemetry_rollback_in_flight(&upload_id, to_rollback);
                     }
                     attempt += 1;
-                    let err_str = if stall_flag.load(Ordering::SeqCst) {
-                        format!(
-                            "{}s write-stall watchdog triggered (0 B/s during active body write)",
-                            stall_threshold_secs
-                        )
-                    } else {
-                        e.to_string()
-                    };
 
                     match InspectorFixer::classify_error(attempt, &err_str, None, force_http1) {
                         RecoveryAction::RetryWithBackoff {
