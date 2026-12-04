@@ -599,7 +599,7 @@ private suspend fun executeBackgroundProofLoopbackTest(
         val targetUrl = "http://127.0.0.1:$port/storage/blocks"
 
         // --- TEST 1: Parked 100% completion proof ---
-        UploadForegroundService.ensureRunning(context)
+        UploadForegroundService.start(context)
         val pfdA = ParcelFileDescriptor.open(chunkAFile, ParcelFileDescriptor.MODE_READ_ONLY)
         val reqA = JSONObject()
             .put("request_id", "req_a_${UUID.randomUUID().toString().take(6)}")
@@ -739,13 +739,17 @@ private suspend fun executeBackgroundProofLoopbackTest(
     } finally {
         NativeBridge.markWebViewParked(testWvId, false)
         NativeBridge.markWebViewParked(truncWvId, false)
-        createdUploadIds.forEach { NativeBridge.deleteHistory(it) }
+        createdUploadIds.forEach { NativeBridge.cancelAndDeleteSync(it) }
         serverRunning.set(false)
         runCatching { serverSocket.close() }
         runCatching { serverThread.interrupt() }
         runCatching { chunkAFile.delete() }
         runCatching { chunkBFile.delete() }
         runCatching { truncFile.delete() }
+        runCatching { NativeBridge.refreshHistoryFromNative() }
+        if (!NativeBridge.hasActiveUploadsOrSessions()) {
+            UploadForegroundService.stop(context)
+        }
     }
 }
 

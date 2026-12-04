@@ -539,6 +539,7 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
             (view.find("\"type\":\"status\"") != std::string_view::npos) &&
             (view.find("\"status\":\"COMPLETED\"") != std::string_view::npos ||
              view.find("\"status\":\"CANCELLED\"") != std::string_view::npos ||
+             view.find("\"status\":\"DELETED\"") != std::string_view::npos ||
              view.find("\"status\":\"FAILED\"") != std::string_view::npos);
         if (isFinalComplete || isTerminalStatus ||
             view.find("\"type\":\"error\"") != std::string_view::npos) {

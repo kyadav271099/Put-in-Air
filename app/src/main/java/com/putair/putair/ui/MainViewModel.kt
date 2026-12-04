@@ -41,7 +41,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
 
-    private val _selectedSection = MutableStateFlow(UploadSection.ACTIVE)
+    private val _selectedSection = MutableStateFlow(UploadSection.UPLOADING)
     val selectedSection: StateFlow<UploadSection> = _selectedSection.asStateFlow()
 
     private val _orbotInstalled = MutableStateFlow(checkOrbotInstalled())
@@ -57,14 +57,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uploads,
         selectedSection
     ) { list, section ->
+        val userList = list.filterNot { NativeBridge.isSyntheticProofRecord(it) }
         when (section) {
-            UploadSection.ACTIVE -> list.filter { it.status == "ACTIVE" }
-            UploadSection.QUEUED_PAUSED -> list.filter {
-                it.status == "QUEUED" || it.status == "PAUSED" || it.status == "CAPTCHA_REQUIRED"
-            }
-            UploadSection.COMPLETED -> list.filter { it.status == "COMPLETED" }
-            UploadSection.FAILED -> list.filter { it.status == "FAILED" || it.status == "CANCELLED" }
-            UploadSection.ALL -> list
+            UploadSection.UPLOADING -> userList
+                .filter {
+                    it.status == "ACTIVE" ||
+                        it.status == "QUEUED" ||
+                        it.status == "PAUSED" ||
+                        it.status == "CAPTCHA_REQUIRED"
+                }
+                .sortedWith(
+                    compareByDescending<UploadRecord> { it.status == "ACTIVE" }
+                        .thenByDescending { it.updatedAtMs }
+                )
+            UploadSection.COMPLETED -> userList
+                .filter { it.status == "COMPLETED" }
+                .sortedByDescending { it.updatedAtMs }
+            UploadSection.FAILED -> userList
+                .filter { it.status == "FAILED" || it.status == "CANCELLED" }
+                .sortedByDescending { it.updatedAtMs }
         }
     }.stateIn(
         scope = viewModelScope,
@@ -201,12 +212,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteHistory(uploadId: String) = NativeBridge.deleteHistory(uploadId)
 
+    fun clearCompletedHistory() = NativeBridge.clearCompletedHistory()
+
     fun resumeAfterCaptcha(uploadId: String, freshCookies: String) =
         NativeBridge.resumeAfterCaptcha(uploadId, freshCookies)
 
     fun dismissCaptcha() = NativeBridge.dismissCaptchaBanner()
 
-    fun refreshHistory() = NativeBridge.refreshHistoryFromNative(UploadSection.ALL)
+    fun refreshHistory() = NativeBridge.refreshHistoryFromNative("ALL")
 
     private fun checkOrbotInstalled(): Boolean {
         return runCatching {

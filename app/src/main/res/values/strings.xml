@@ -41,13 +41,15 @@
     <!-- Uploads -->
     <string name="uploads_title">put in air</string>
     <string name="uploads_subtitle">Rust + C++20 Zero-Copy Relay</string>
-    <string name="tab_active">Active</string>
-    <string name="tab_queued_paused">Queued / Paused</string>
+    <string name="tab_uploading">Uploading</string>
     <string name="tab_completed">Completed</string>
     <string name="tab_failed">Failed</string>
-    <string name="tab_all">All History</string>
     <string name="uploads_empty_title">Airspace Clear</string>
     <string name="uploads_empty_body">Upload files on any website inside the Chromium browser or launch a direct background transfer streamed via native ParcelFileDescriptor.</string>
+    <string name="uploads_empty_completed_title">No Completed Uploads</string>
+    <string name="uploads_empty_completed_body">Finished transfers appear here newest-first with SHA-256 verification and background transfer proof badges.</string>
+    <string name="uploads_empty_failed_title">No Failed Uploads</string>
+    <string name="uploads_empty_failed_body">Interrupted or failed uploads appear here so you can retry or remove them.</string>
     <string name="uploads_quick_add">New Upload</string>
 
     <!-- Upload Card Labels -->
@@ -65,6 +67,7 @@
     <string name="action_resume">Resume</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_delete">Remove</string>
+    <string name="action_clear_history">Clear History</string>
     <string name="action_retry">Retry</string>
     <string name="action_copy_hash">Copy SHA-256</string>
     <string name="action_open_browser">Open Browser</string>

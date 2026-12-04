@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
@@ -161,6 +162,7 @@ fun UploadTaskCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
+    onRetry: () -> Unit = {},
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -451,6 +453,20 @@ fun UploadTaskCard(
                                     .padding(end = 4.dp)
                                     .size(20.dp)
                             )
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.testTag("delete_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                            }
+                        }
+                        "FAILED", "CANCELLED" -> {
+                            IconButton(
+                                onClick = onRetry,
+                                modifier = Modifier.testTag("retry_upload_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.action_retry))
+                            }
                             IconButton(
                                 onClick = onDelete,
                                 modifier = Modifier.testTag("delete_upload_${record.id}")

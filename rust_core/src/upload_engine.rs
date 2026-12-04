@@ -1164,74 +1164,128 @@ impl UploadEngine {
     }
 
     pub fn control_upload(&self, upload_id: &str, action: i32) -> bool {
-        let maybe_session = self.sessions.lock().get(upload_id).cloned();
-        let Some(session) = maybe_session else {
+        let clean_id = upload_id.trim();
+        if clean_id.is_empty() {
             return false;
-        };
-        let controls: Vec<Arc<ActiveTaskControl>> =
-            session.active_controls.lock().values().cloned().collect();
+        }
+        let maybe_session = self.sessions.lock().get(clean_id).cloned();
 
         match action {
             0 => {
-                // PAUSE entire unified session
-                session.user_paused.store(true, Ordering::SeqCst);
-                for ctrl in &controls {
-                    ctrl.paused.store(true, Ordering::SeqCst);
-                    ctrl.cancel_token.cancel();
+                // PAUSE entire unified session (keeps card in-place inside Uploading tab)
+                if let Some(session) = maybe_session {
+                    session.user_paused.store(true, Ordering::SeqCst);
+                    let controls: Vec<Arc<ActiveTaskControl>> =
+                        session.active_controls.lock().values().cloned().collect();
+                    for ctrl in &controls {
+                        ctrl.paused.store(true, Ordering::SeqCst);
+                        ctrl.cancel_token.cancel();
+                    }
                 }
-                let _ = self.db.update_status_and_log(
-                    upload_id,
-                    "PAUSED",
-                    "",
-                    Some("Paused by user — offset preserved"),
-                    None,
-                    None,
-                );
-                self.emit_status_event(upload_id, "PAUSED", "Paused by user");
-                true
+                let updated = self
+                    .db
+                    .update_status_and_log(
+                        clean_id,
+                        "PAUSED",
+                        "",
+                        Some("Paused by user — offset preserved"),
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some();
+                self.emit_status_event(clean_id, "PAUSED", "Paused by user");
+                updated
             }
             1 => {
-                // RESUME entire unified session
-                session.user_paused.store(false, Ordering::SeqCst);
-                for ctrl in &controls {
-                    ctrl.paused.store(false, Ordering::SeqCst);
-                    ctrl.resume_notify.notify_waiters();
+                // RESUME entire unified session (keeps card in-place inside Uploading tab)
+                if let Some(session) = maybe_session {
+                    session.user_paused.store(false, Ordering::SeqCst);
+                    let controls: Vec<Arc<ActiveTaskControl>> =
+                        session.active_controls.lock().values().cloned().collect();
+                    for ctrl in &controls {
+                        ctrl.paused.store(false, Ordering::SeqCst);
+                        ctrl.resume_notify.notify_waiters();
+                    }
                 }
-                let _ = self.db.update_status_and_log(
-                    upload_id,
-                    "ACTIVE",
-                    "",
-                    Some("Resumed by user"),
-                    None,
-                    None,
-                );
-                self.emit_status_event(upload_id, "ACTIVE", "Resumed");
-                true
+                let updated = self
+                    .db
+                    .update_status_and_log(
+                        clean_id,
+                        "ACTIVE",
+                        "",
+                        Some("Resumed by user"),
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some();
+                self.emit_status_event(clean_id, "ACTIVE", "Resumed");
+                updated
             }
             2 => {
-                // CANCEL entire unified session
-                session.user_paused.store(false, Ordering::SeqCst);
-                session.user_cancelled.store(true, Ordering::SeqCst);
-                for ctrl in &controls {
-                    ctrl.paused.store(false, Ordering::SeqCst);
-                    ctrl.cancel_token.cancel();
-                    ctrl.resume_notify.notify_waiters();
-                }
-                let _ = self.db.update_status_and_log(
-                    upload_id,
-                    "CANCELLED",
-                    "Cancelled by user",
-                    Some("Upload cancelled by user"),
-                    None,
-                    None,
-                );
-                self.cleanup_session_maps(&session);
-                self.emit_status_event(upload_id, "CANCELLED", "Cancelled");
-                self.maybe_emit_webview_session_done(&session.webview_id);
-                true
+                // CANCEL & REMOVE: guaranteed to stop any active Tokio tasks AND delete
+                // active or orphaned/stuck rows from SQLite immediately.
+                self.cancel_and_delete_upload(clean_id, "Cancelled by user")
             }
             _ => false,
         }
+    }
+
+    /// Aborts any in-flight tasks for `upload_id` (if active in memory), purges all
+    /// session routing maps, deletes the record from SQLite (even if orphaned from a
+    /// prior run), clears its C++20 telemetry slot, and notifies listeners immediately.
+    pub fn cancel_and_delete_upload(&self, upload_id: &str, reason: &str) -> bool {
+        let clean_id = upload_id.trim();
+        if clean_id.is_empty() {
+            return false;
+        }
+
+        let maybe_session = self.sessions.lock().get(clean_id).cloned();
+        let mut resolved_webview_id = String::new();
+
+        if let Some(session) = maybe_session {
+            resolved_webview_id = session.webview_id.clone();
+            session.user_paused.store(false, Ordering::SeqCst);
+            session.user_cancelled.store(true, Ordering::SeqCst);
+            session.finalize_gen.fetch_add(1, Ordering::AcqRel);
+            let controls: Vec<Arc<ActiveTaskControl>> =
+                session.active_controls.lock().values().cloned().collect();
+            for ctrl in &controls {
+                ctrl.paused.store(false, Ordering::SeqCst);
+                ctrl.cancel_token.cancel();
+                ctrl.resume_notify.notify_waiters();
+            }
+            self.cleanup_session_maps(&session);
+        }
+
+        // Sweep any residual map references pointing to this upload_id
+        self.sessions.lock().remove(clean_id);
+        self.session_key_to_upload_id
+            .lock()
+            .retain(|_, v| v.as_str() != clean_id);
+        self.domain_to_upload_id
+            .lock()
+            .retain(|_, (v, _)| v.as_str() != clean_id);
+
+        if resolved_webview_id.is_empty() {
+            if let Ok(Some(rec)) = self.db.get_by_id(clean_id) {
+                resolved_webview_id = rec.webview_id;
+            }
+        }
+
+        let _ = self.db.delete(clean_id);
+        self.emit_status_event(clean_id, "DELETED", reason);
+        if !resolved_webview_id.is_empty() {
+            self.maybe_emit_webview_session_done(&resolved_webview_id);
+        }
+        true
+    }
+
+    pub fn delete_upload(&self, upload_id: &str) -> bool {
+        self.cancel_and_delete_upload(upload_id, "Removed by user")
     }
 
     pub fn resume_after_captcha(&self, upload_id: &str, fresh_cookies: &str) -> bool {

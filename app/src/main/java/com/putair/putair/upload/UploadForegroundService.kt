@@ -1,5 +1,6 @@
 package com.putair.putair.upload
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,6 +20,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -115,6 +117,9 @@ class UploadForegroundService : Service() {
     private var lastWakeLockAcquireElapsedMs: Long = 0L
 
     @Volatile
+    private var lastStartCommandElapsedMs: Long = 0L
+
+    @Volatile
     private var isInForeground: Boolean = false
 
     @Volatile
@@ -186,7 +191,12 @@ class UploadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // CRITICAL Android 12–17 contract: create notification channels and promote to
+        // foreground unconditionally at the very top of onCreate() before launching any
+        // coroutines or observers that could call stopSelf().
         ensureNotificationChannels(this)
+        lastStartCommandElapsedMs = SystemClock.elapsedRealtime()
+        promoteToForegroundUnconditional()
 
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         isScreenOff = pm != null && !pm.isInteractive
@@ -198,7 +208,30 @@ class UploadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // CRITICAL Android 12–17 contract: ALWAYS satisfy Context.startForegroundService()
+        // unconditionally at the very top of onStartCommand() BEFORE any action checks,
+        // early returns, coroutine launches, or stopSelf() calls.
+        ensureNotificationChannels(this)
+        lastStartCommandElapsedMs = SystemClock.elapsedRealtime()
+        promoteToForegroundUnconditional()
+
         when (intent?.action) {
+            ACTION_STOP -> {
+                cancelPendingNotification()
+                stopWebViewKeepAliveLoop()
+                unregisterConnectivityCallback()
+                releaseTransferLocks()
+                (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
+                if (isInForeground) {
+                    runCatching {
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    }
+                    isInForeground = false
+                }
+                publishRuntimeProof()
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_PAUSE -> {
                 val id = intent.getStringExtra(EXTRA_UPLOAD_ID)
                 if (!id.isNullOrBlank()) {
@@ -218,20 +251,43 @@ class UploadForegroundService : Service() {
                 }
             }
             else -> {
-                if (!isInForeground) {
-                    // Android requires startForeground() promptly after startForegroundService().
-                    val active = NativeBridge.uploads.value.filter { it.status == "ACTIVE" }
-                    val content = computeNotificationContent(active)
-                    val notification = buildProgressNotification(content)
-                    promoteToForegroundImmediate(
-                        notification = notification,
-                        content = content,
-                        stateSignature = buildStateSignature(active, NativeBridge.uploads.value)
-                    )
+                // Already promoted unconditionally above; refresh locks if work is present.
+                val app = application as? PutInAirApp
+                if (hasActiveTransferWork(app)) {
+                    registerConnectivityCallback()
+                    acquireTransferLocks(forceRenew = false)
+                    startWebViewKeepAliveLoop(app)
                 }
             }
         }
         return START_STICKY
+    }
+
+    private fun promoteToForegroundUnconditional() {
+        val active = NativeBridge.uploads.value.filter { it.status == "ACTIVE" }
+        val content = computeNotificationContent(active)
+        val notification = buildProgressNotification(content)
+        val stateSig = buildStateSignature(active, NativeBridge.uploads.value)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(notifyLock) {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID_PROGRESS,
+                notification,
+                fgsType
+            )
+            isInForeground = true
+            lastNotifyElapsedMs = nowElapsed
+            lastRenderedPercent = content.percent
+            lastRenderedText = content.contentKey
+            lastStateSignature = stateSig
+        }
+        publishRuntimeProof()
     }
 
     /**
@@ -349,6 +405,16 @@ class UploadForegroundService : Service() {
                     val stateSig = buildStateSignature(active, list)
                     scheduleOrDispatchNotification(active, stateSig)
                 } else {
+                    // Allow a brief grace window after start()/onStartCommand() so newly initiated
+                    // uploads or Diagnostics loopback tests can register before auto-shutdown.
+                    val sinceStartMs = SystemClock.elapsedRealtime() - lastStartCommandElapsedMs
+                    if (sinceStartMs < STARTUP_IDLE_GRACE_MS) {
+                        delay((STARTUP_IDLE_GRACE_MS - sinceStartMs).coerceAtLeast(100L))
+                        if (hasActiveTransferWork(app)) {
+                            return@collectLatest
+                        }
+                    }
+
                     cancelPendingNotification()
                     stopWebViewKeepAliveLoop()
                     unregisterConnectivityCallback()
@@ -357,7 +423,12 @@ class UploadForegroundService : Service() {
                     val pausedCaptcha = list.any { it.status == "CAPTCHA_REQUIRED" }
                     if (!pausedCaptcha) {
                         if (isInForeground) {
-                            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                            runCatching {
+                                ServiceCompat.stopForeground(
+                                    this@UploadForegroundService,
+                                    ServiceCompat.STOP_FOREGROUND_REMOVE
+                                )
+                            }
                             isInForeground = false
                         }
                         synchronized(notifyLock) {
@@ -686,7 +757,9 @@ class UploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "UploadForegroundService"
         private const val NOTIFY_MIN_INTERVAL_MS = 1_000L // Hard 1 Hz cap (5x below Android's 5.0/sec limit)
+        private const val STARTUP_IDLE_GRACE_MS = 1_500L
         private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 5_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L // Renewable 30-min WakeLock window
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L // Refresh every 10 min while active
@@ -700,6 +773,7 @@ class UploadForegroundService : Service() {
         const val NOTIF_ID_CAPTCHA = 1002
 
         const val ACTION_START = "com.putair.putair.upload.ACTION_START"
+        const val ACTION_STOP = "com.putair.putair.upload.ACTION_STOP"
         const val ACTION_PAUSE = "com.putair.putair.upload.ACTION_PAUSE"
         const val ACTION_RESUME = "com.putair.putair.upload.ACTION_RESUME"
         const val ACTION_CANCEL = "com.putair.putair.upload.ACTION_CANCEL"
@@ -708,14 +782,47 @@ class UploadForegroundService : Service() {
         const val EXTRA_CAPTCHA_URL = "extra_captcha_url"
         const val EXTRA_CAPTCHA_UPLOAD_ID = "extra_captcha_upload_id"
 
-        fun ensureRunning(context: Context) {
-            if (_runtimeState.value.serviceActive) return
-            ensureNotificationChannels(context)
-            val intent = Intent(context, UploadForegroundService::class.java).apply {
+        /**
+         * Safely starts [UploadForegroundService] via `ContextCompat.startForegroundService(...)`,
+         * catching `ForegroundServiceStartNotAllowedException` gracefully on Android 12–17.
+         */
+        fun start(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            ensureNotificationChannels(appCtx)
+            val intent = Intent(appCtx, UploadForegroundService::class.java).apply {
                 action = ACTION_START
             }
+            return try {
+                ContextCompat.startForegroundService(appCtx, intent)
+                true
+            } catch (e: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(TAG, "Foreground service start deferred by OS background restriction: ${e.message}")
+                } else {
+                    Log.w(TAG, "Unable to start UploadForegroundService: ${e.message}")
+                }
+                false
+            }
+        }
+
+        /**
+         * Ensures the foreground service is running when active transfers exist.
+         */
+        fun ensureRunning(context: Context) {
+            if (_runtimeState.value.serviceActive) return
+            start(context)
+        }
+
+        /**
+         * Stops [UploadForegroundService] safely using `context.stopService(...)`.
+         * NEVER calls `startForegroundService(...)` to deliver a stop command.
+         */
+        fun stop(context: Context) {
+            val appCtx = context.applicationContext
             runCatching {
-                ContextCompat.startForegroundService(context, intent)
+                appCtx.stopService(Intent(appCtx, UploadForegroundService::class.java))
             }
         }
 

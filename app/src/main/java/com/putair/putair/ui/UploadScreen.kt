@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
@@ -34,11 +35,11 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -98,11 +99,9 @@ fun UploadScreen(
 
     val sections = remember {
         listOf(
-            UploadSection.ACTIVE to R.string.tab_active,
-            UploadSection.QUEUED_PAUSED to R.string.tab_queued_paused,
+            UploadSection.UPLOADING to R.string.tab_uploading,
             UploadSection.COMPLETED to R.string.tab_completed,
-            UploadSection.FAILED to R.string.tab_failed,
-            UploadSection.ALL to R.string.tab_all
+            UploadSection.FAILED to R.string.tab_failed
         )
     }
 
@@ -258,10 +257,10 @@ fun UploadScreen(
             }
 
             val selectedIndex = sections.indexOfFirst { it.first == selectedSection }.coerceAtLeast(0)
-            ScrollableTabRow(
+            TabRow(
                 selectedTabIndex = selectedIndex,
-                edgePadding = 12.dp,
-                containerColor = MaterialTheme.colorScheme.background
+                containerColor = MaterialTheme.colorScheme.background,
+                modifier = Modifier.fillMaxWidth()
             ) {
                 sections.forEach { (section, labelRes) ->
                     Tab(
@@ -273,7 +272,40 @@ fun UploadScreen(
                 }
             }
 
+            if (selectedSection == UploadSection.COMPLETED && filteredUploads.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { viewModel.clearCompletedHistory() },
+                        modifier = Modifier.testTag("clear_completed_history_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_clear_history))
+                    }
+                }
+            }
+
             if (filteredUploads.isEmpty()) {
+                val emptyTitleRes = when (selectedSection) {
+                    UploadSection.UPLOADING -> R.string.uploads_empty_title
+                    UploadSection.COMPLETED -> R.string.uploads_empty_completed_title
+                    UploadSection.FAILED -> R.string.uploads_empty_failed_title
+                }
+                val emptyBodyRes = when (selectedSection) {
+                    UploadSection.UPLOADING -> R.string.uploads_empty_body
+                    UploadSection.COMPLETED -> R.string.uploads_empty_completed_body
+                    UploadSection.FAILED -> R.string.uploads_empty_failed_body
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -282,13 +314,13 @@ fun UploadScreen(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text(
-                        text = stringResource(R.string.uploads_empty_title),
+                        text = stringResource(emptyTitleRes),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = stringResource(R.string.uploads_empty_body),
+                        text = stringResource(emptyBodyRes),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -305,6 +337,13 @@ fun UploadScreen(
                             onPause = { viewModel.pauseUpload(record.id) },
                             onResume = { viewModel.resumeUpload(record.id) },
                             onCancel = { viewModel.cancelUpload(record.id) },
+                            onRetry = {
+                                if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
+                                    onOpenUrlInBrowser(record.targetUrl)
+                                } else {
+                                    viewModel.resumeUpload(record.id)
+                                }
+                            },
                             onDelete = { viewModel.deleteHistory(record.id) }
                         )
                     }

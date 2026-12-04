@@ -262,9 +262,27 @@ impl HistoryDb {
             ",
         )?;
 
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        // Startup auto-purge: remove any orphaned Background Proof Test / loopback test rows
+        // so synthetic test artifacts never linger in the user's Uploads list.
+        let _ = db.purge_synthetic_test_records();
+        Ok(db)
+    }
+
+    /// Removes any synthetic Background Proof Test or localhost loopback test rows
+    /// from `upload_history`.
+    pub fn purge_synthetic_test_records(&self) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM upload_history
+             WHERE file_name LIKE 'bg_proof_%'
+                OR file_name LIKE 'truncated_%'
+                OR target_url LIKE 'http://127.0.0.1:%'
+                OR target_url LIKE 'http://localhost:%'",
+            [],
+        )
     }
 
     pub fn now_ms() -> i64 {
@@ -757,11 +775,12 @@ impl HistoryDb {
         }
     }
 
-    /// Queries uploads for one of the 5 sections:
-    /// `ACTIVE`, `QUEUED_PAUSED`, `COMPLETED`, `FAILED`, or `ALL`.
+    /// Queries uploads for the 3-tab model (`UPLOADING`, `COMPLETED`, `FAILED`) or `ALL`.
     pub fn query_section(&self, section: &str) -> rusqlite::Result<Vec<UploadHistoryRecord>> {
         let where_clause = match section.to_ascii_uppercase().as_str() {
-            "ACTIVE" => "WHERE status = 'ACTIVE'",
+            "UPLOADING" | "ACTIVE" => {
+                "WHERE status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED')"
+            }
             "QUEUED_PAUSED" | "QUEUED" | "PAUSED" => {
                 "WHERE status IN ('QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED')"
             }

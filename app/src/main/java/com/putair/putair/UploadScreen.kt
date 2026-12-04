@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
@@ -67,11 +69,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -113,7 +115,7 @@ fun UploadScreen(
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
     val activeCaptcha by NativeBridge.activeCaptcha.collectAsStateWithLifecycle()
 
-    var selectedTab by remember { mutableStateOf(UploadSection.ACTIVE) }
+    var selectedTab by remember { mutableStateOf(UploadSection.UPLOADING) }
     var showQuickUploadSheet by remember { mutableStateOf(false) }
     var showOrbotDialog by remember { mutableStateOf(false) }
 
@@ -129,14 +131,25 @@ fun UploadScreen(
 
     val filteredUploads by remember(allUploads, selectedTab) {
         derivedStateOf {
+            val userUploads = allUploads.filterNot { NativeBridge.isSyntheticProofRecord(it) }
             when (selectedTab) {
-                UploadSection.ACTIVE -> allUploads.filter { it.status == "ACTIVE" }
-                UploadSection.QUEUED_PAUSED -> allUploads.filter {
-                    it.status == "QUEUED" || it.status == "PAUSED" || it.status == "CAPTCHA_REQUIRED"
-                }
-                UploadSection.COMPLETED -> allUploads.filter { it.status == "COMPLETED" }
-                UploadSection.FAILED -> allUploads.filter { it.status == "FAILED" || it.status == "CANCELLED" }
-                UploadSection.ALL -> allUploads
+                UploadSection.UPLOADING -> userUploads
+                    .filter {
+                        it.status == "ACTIVE" ||
+                            it.status == "QUEUED" ||
+                            it.status == "PAUSED" ||
+                            it.status == "CAPTCHA_REQUIRED"
+                    }
+                    .sortedWith(
+                        compareByDescending<UploadRecord> { it.status == "ACTIVE" }
+                            .thenByDescending { it.updatedAtMs }
+                    )
+                UploadSection.COMPLETED -> userUploads
+                    .filter { it.status == "COMPLETED" }
+                    .sortedByDescending { it.updatedAtMs }
+                UploadSection.FAILED -> userUploads
+                    .filter { it.status == "FAILED" || it.status == "CANCELLED" }
+                    .sortedByDescending { it.updatedAtMs }
             }
         }
     }
@@ -312,33 +325,61 @@ fun UploadScreen(
                 }
             }
 
-            // 5 Categorized History Tabs
+            // Exactly 3 evenly spaced tabs: Uploading | Completed | Failed
             val tabs = remember {
                 listOf(
-                    UploadSection.ACTIVE to R.string.tab_active,
-                    UploadSection.QUEUED_PAUSED to R.string.tab_queued_paused,
+                    UploadSection.UPLOADING to R.string.tab_uploading,
                     UploadSection.COMPLETED to R.string.tab_completed,
-                    UploadSection.FAILED to R.string.tab_failed,
-                    UploadSection.ALL to R.string.tab_all
+                    UploadSection.FAILED to R.string.tab_failed
                 )
             }
-            ScrollableTabRow(
+            TabRow(
                 selectedTabIndex = tabs.indexOfFirst { it.first == selectedTab }.coerceAtLeast(0),
-                edgePadding = 12.dp,
-                containerColor = MaterialTheme.colorScheme.surface
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
             ) {
                 tabs.forEach { (section, labelRes) ->
                     Tab(
                         selected = selectedTab == section,
                         onClick = { selectedTab = section },
-                        text = { Text(stringResource(labelRes)) },
+                        text = {
+                            Text(
+                                text = stringResource(labelRes),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("tab_${section.nativeKey.lowercase()}")
                     )
                 }
             }
 
+            if (selectedTab == UploadSection.COMPLETED && filteredUploads.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { NativeBridge.clearCompletedHistory() },
+                        modifier = Modifier.testTag("clear_completed_history_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_clear_history))
+                    }
+                }
+            }
+
             if (filteredUploads.isEmpty()) {
                 EmptyUploadsView(
+                    section = selectedTab,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(24.dp)
@@ -361,6 +402,13 @@ fun UploadScreen(
                             onPause = { NativeBridge.pauseUpload(record.id) },
                             onResume = { NativeBridge.resumeUpload(record.id) },
                             onCancel = { NativeBridge.cancelUpload(record.id) },
+                            onRetry = {
+                                if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
+                                    onOpenUrlInBrowser(record.targetUrl)
+                                } else {
+                                    NativeBridge.resumeUpload(record.id)
+                                }
+                            },
                             onDelete = { NativeBridge.deleteHistory(record.id) }
                         )
                     }
@@ -374,7 +422,7 @@ fun UploadScreen(
             onDismiss = { showQuickUploadSheet = false },
             onStarted = {
                 showQuickUploadSheet = false
-                selectedTab = UploadSection.ACTIVE
+                selectedTab = UploadSection.UPLOADING
             }
         )
     }
@@ -399,6 +447,7 @@ private fun UploadCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
+    onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
     val semanticColors = LocalPutAirColors.current
@@ -598,23 +647,56 @@ private fun UploadCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (record.status == "ACTIVE") {
-                        IconButton(onClick = onPause) {
-                            Icon(Icons.Default.Pause, contentDescription = stringResource(R.string.action_pause))
+                    when (record.status) {
+                        "ACTIVE" -> {
+                            IconButton(
+                                onClick = onPause,
+                                modifier = Modifier.testTag("upload_pause_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Pause, contentDescription = stringResource(R.string.action_pause))
+                            }
+                            IconButton(
+                                onClick = onCancel,
+                                modifier = Modifier.testTag("upload_cancel_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
+                            }
                         }
-                        IconButton(onClick = onCancel) {
-                            Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
+                        "PAUSED", "QUEUED", "CAPTCHA_REQUIRED" -> {
+                            IconButton(
+                                onClick = onResume,
+                                modifier = Modifier.testTag("upload_resume_${record.id}")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.action_resume))
+                            }
+                            IconButton(
+                                onClick = onCancel,
+                                modifier = Modifier.testTag("upload_cancel_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
+                            }
                         }
-                    } else if (record.status == "PAUSED" || record.status == "QUEUED") {
-                        IconButton(onClick = onResume) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.action_resume))
+                        "FAILED", "CANCELLED" -> {
+                            IconButton(
+                                onClick = onRetry,
+                                modifier = Modifier.testTag("upload_retry_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.action_retry))
+                            }
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.testTag("upload_delete_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                            }
                         }
-                        IconButton(onClick = onCancel) {
-                            Icon(Icons.Default.Close, contentDescription = stringResource(R.string.action_cancel))
-                        }
-                    } else {
-                        IconButton(onClick = onDelete) {
-                            Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                        else -> {
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.testTag("upload_delete_${record.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.action_delete))
+                            }
                         }
                     }
                 }
@@ -757,7 +839,20 @@ private fun QuickUploadSheet(
 }
 
 @Composable
-private fun EmptyUploadsView(modifier: Modifier = Modifier) {
+private fun EmptyUploadsView(
+    section: UploadSection,
+    modifier: Modifier = Modifier
+) {
+    val titleRes = when (section) {
+        UploadSection.UPLOADING -> R.string.uploads_empty_title
+        UploadSection.COMPLETED -> R.string.uploads_empty_completed_title
+        UploadSection.FAILED -> R.string.uploads_empty_failed_title
+    }
+    val bodyRes = when (section) {
+        UploadSection.UPLOADING -> R.string.uploads_empty_body
+        UploadSection.COMPLETED -> R.string.uploads_empty_completed_body
+        UploadSection.FAILED -> R.string.uploads_empty_failed_body
+    }
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.Center,
@@ -765,7 +860,7 @@ private fun EmptyUploadsView(modifier: Modifier = Modifier) {
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_empty_uplink),
-            contentDescription = stringResource(R.string.uploads_empty_title),
+            contentDescription = stringResource(titleRes),
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(160.dp)
@@ -773,12 +868,12 @@ private fun EmptyUploadsView(modifier: Modifier = Modifier) {
         )
         Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = stringResource(R.string.uploads_empty_title),
+            text = stringResource(titleRes),
             style = MaterialTheme.typography.titleLarge
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = stringResource(R.string.uploads_empty_body),
+            text = stringResource(bodyRes),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

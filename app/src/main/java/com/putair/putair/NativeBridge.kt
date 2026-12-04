@@ -25,11 +25,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 
 enum class UploadSection(val nativeKey: String) {
-    ACTIVE("ACTIVE"),
-    QUEUED_PAUSED("QUEUED_PAUSED"),
+    UPLOADING("UPLOADING"),
     COMPLETED("COMPLETED"),
-    FAILED("FAILED"),
-    ALL("ALL")
+    FAILED("FAILED")
 }
 
 @Immutable
@@ -880,11 +878,12 @@ object NativeBridge {
     }
 
     fun pauseUpload(uploadId: String) {
+        updateLocalStatus(uploadId, "PAUSED")
         if (isNativeLoaded) {
-            putair_pause_resume_cancel(uploadId, ACTION_PAUSE)
-            scope.launch { refreshHistoryFromNative() }
-        } else {
-            updateLocalStatus(uploadId, "PAUSED")
+            scope.launch {
+                runCatching { putair_pause_resume_cancel(uploadId, ACTION_PAUSE) }
+                refreshHistoryFromNative()
+            }
         }
     }
 
@@ -898,47 +897,60 @@ object NativeBridge {
             .filter { it.status == "ACTIVE" }
             .map { it.id }
         if (activeIds.isEmpty()) return
+        for (id in activeIds) {
+            updateLocalStatus(id, "PAUSED")
+        }
         if (isNativeLoaded) {
             for (id in activeIds) {
                 runCatching { putair_pause_resume_cancel(id, ACTION_PAUSE) }
             }
             scope.launch { refreshHistoryFromNative() }
-        } else {
-            for (id in activeIds) {
-                updateLocalStatus(id, "PAUSED")
-            }
         }
     }
 
     fun resumeUpload(uploadId: String) {
+        updateLocalStatus(uploadId, "ACTIVE")
         if (isNativeLoaded) {
-            putair_pause_resume_cancel(uploadId, ACTION_RESUME)
-            scope.launch { refreshHistoryFromNative() }
-        } else {
-            updateLocalStatus(uploadId, "ACTIVE")
+            scope.launch {
+                runCatching { putair_pause_resume_cancel(uploadId, ACTION_RESUME) }
+                refreshHistoryFromNative()
+            }
         }
     }
 
     fun cancelUpload(uploadId: String) {
+        val targetWvid = _uploads.value.firstOrNull { it.id == uploadId }?.webviewId.orEmpty()
+        _uploads.update { list -> list.filterNot { it.id == uploadId } }
         if (isNativeLoaded) {
-            putair_pause_resume_cancel(uploadId, ACTION_CANCEL)
-            scope.launch { refreshHistoryFromNative() }
-        } else {
-            val targetWvid = _uploads.value.firstOrNull { it.id == uploadId }?.webviewId.orEmpty()
-            updateLocalStatus(uploadId, "CANCELLED")
-            if (targetWvid.isNotEmpty() && !isJsSessionActive(targetWvid)) {
-                _webviewSessionDoneEvents.tryEmit(targetWvid)
+            scope.launch {
+                runCatching { putair_pause_resume_cancel(uploadId, ACTION_CANCEL) }
+                refreshHistoryFromNative()
             }
+        } else if (targetWvid.isNotEmpty() && !isJsSessionActive(targetWvid)) {
+            _webviewSessionDoneEvents.tryEmit(targetWvid)
+        }
+    }
+
+    /**
+     * Synchronously cancels any active native session and deletes its SQLite row.
+     * Must be invoked from a background thread (e.g., Diagnostics proof test cleanup).
+     */
+    fun cancelAndDeleteSync(uploadId: String) {
+        if (uploadId.isBlank()) return
+        _uploads.update { list -> list.filterNot { it.id == uploadId } }
+        if (isNativeLoaded) {
+            runCatching { putair_delete_history(uploadId) }
         }
     }
 
     fun resumeAfterCaptcha(uploadId: String, freshCookies: String) {
         _activeCaptcha.value = null
+        updateLocalStatus(uploadId, "ACTIVE")
         if (isNativeLoaded) {
-            putair_resume_after_captcha(uploadId, freshCookies)
-            scope.launch { refreshHistoryFromNative() }
-        } else {
-            updateLocalStatus(uploadId, "ACTIVE")
+            scope.launch {
+                runCatching { putair_resume_after_captcha(uploadId, freshCookies) }
+                refreshHistoryFromNative()
+            }
         }
     }
 
@@ -954,19 +966,35 @@ object NativeBridge {
     }
 
     fun deleteHistory(uploadId: String) {
+        _uploads.update { list -> list.filterNot { it.id == uploadId } }
         if (isNativeLoaded) {
             scope.launch {
-                putair_delete_history(uploadId)
+                runCatching { putair_delete_history(uploadId) }
                 refreshHistoryFromNative()
             }
-        } else {
-            _uploads.update { list -> list.filterNot { it.id == uploadId } }
         }
     }
 
-    fun refreshHistoryFromNative(section: UploadSection = UploadSection.ALL) {
+    fun clearCompletedHistory() {
+        val completedIds = _uploads.value
+            .filter { it.status == "COMPLETED" }
+            .map { it.id }
+        if (completedIds.isEmpty()) return
+        val idSet = completedIds.toHashSet()
+        _uploads.update { list -> list.filterNot { it.id in idSet } }
+        if (isNativeLoaded) {
+            scope.launch {
+                for (id in completedIds) {
+                    runCatching { putair_delete_history(id) }
+                }
+                refreshHistoryFromNative()
+            }
+        }
+    }
+
+    fun refreshHistoryFromNative(sectionKey: String = "ALL") {
         if (!isNativeLoaded) return
-        val raw = putair_get_history_json(section.nativeKey)
+        val raw = putair_get_history_json(sectionKey)
         val freshList = parseHistoryArray(raw)
         val existingById = _uploads.value.associateBy { it.id }
         _uploads.value = freshList.map { fresh ->
@@ -991,6 +1019,17 @@ object NativeBridge {
                 fresh
             }
         }
+    }
+
+    fun refreshHistoryFromNative(section: UploadSection) {
+        refreshHistoryFromNative(section.nativeKey)
+    }
+
+    fun isSyntheticProofRecord(record: UploadRecord): Boolean {
+        return record.fileName.startsWith("bg_proof_") ||
+            record.fileName.startsWith("truncated_") ||
+            record.targetUrl.startsWith("http://127.0.0.1:") ||
+            record.targetUrl.startsWith("http://localhost:")
     }
 
     fun adblockCheck(url: String, sourceUrl: String, requestType: String): AdblockDecision {
@@ -1227,6 +1266,18 @@ object NativeBridge {
             }
 
             "status" -> {
+                val id = obj.optString("upload_id")
+                val status = obj.optString("status")
+                if (id.isNotEmpty()) {
+                    when (status) {
+                        "DELETED", "CANCELLED" -> {
+                            _uploads.update { list -> list.filterNot { it.id == id } }
+                        }
+                        "PAUSED", "ACTIVE" -> {
+                            updateLocalStatus(id, status)
+                        }
+                    }
+                }
                 scope.launch { refreshHistoryFromNative() }
             }
         }

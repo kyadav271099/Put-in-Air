@@ -547,9 +547,10 @@ pub unsafe extern "C" fn putair_delete_history(upload_id: *const c_char) -> i32 
             return -1;
         };
         let id = cstr_to_string(upload_id);
-        match core.db.delete(&id) {
-            Ok(_) => 0,
-            Err(_) => -2,
+        if core.uploader.delete_upload(&id) {
+            0
+        } else {
+            -2
         }
     })
     .unwrap_or(-3)
