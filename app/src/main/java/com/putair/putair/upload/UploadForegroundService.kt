@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -96,6 +97,7 @@ class UploadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val notifyLock = Any()
+    private val resourceLock = Any()
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -136,6 +138,7 @@ class UploadForegroundService : Service() {
                     isScreenOff = true
                     NativeBridge.setScreenOffState(true)
                     if (hasActiveTransferWork(app)) {
+                        registerConnectivityCallback()
                         acquireTransferLocks(forceRenew = true)
                         startWebViewKeepAliveLoop(app)
                         if (app?.isWebViewRetained() == true) {
@@ -190,7 +193,6 @@ class UploadForegroundService : Service() {
         NativeBridge.setScreenOffState(isScreenOff)
 
         registerScreenStateReceiver()
-        registerConnectivityCallback()
         observeNativeTelemetry()
         observeCaptchaChallenges()
     }
@@ -242,6 +244,7 @@ class UploadForegroundService : Service() {
         NativeBridge.pauseAllActiveUploads()
         cancelPendingNotification()
         stopWebViewKeepAliveLoop()
+        unregisterConnectivityCallback()
         releaseTransferLocks()
         (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
         if (isInForeground) {
@@ -284,22 +287,35 @@ class UploadForegroundService : Service() {
         screenReceiverRegistered = false
     }
 
+    /**
+     * Pins active process network access on Android 17 / Vivo OriginOS via an explicit
+     * `NetworkRequest` (`NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_NOT_RESTRICTED`) while
+     * uploads are active so background sockets are never revoked (`OfflineError`).
+     */
     private fun registerConnectivityCallback() {
-        if (networkCallbackRegistered) return
-        runCatching {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            cm.registerDefaultNetworkCallback(networkCallback)
-            networkCallbackRegistered = true
+        synchronized(resourceLock) {
+            if (networkCallbackRegistered) return
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .build()
+                cm.registerNetworkCallback(request, networkCallback)
+                networkCallbackRegistered = true
+            }
         }
     }
 
     private fun unregisterConnectivityCallback() {
-        if (!networkCallbackRegistered) return
-        runCatching {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            cm.unregisterNetworkCallback(networkCallback)
+        synchronized(resourceLock) {
+            if (!networkCallbackRegistered) return
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(networkCallback)
+            }
+            networkCallbackRegistered = false
         }
-        networkCallbackRegistered = false
     }
 
     private fun observeNativeTelemetry() {
@@ -327,6 +343,7 @@ class UploadForegroundService : Service() {
                 val hasActiveWork = active.isNotEmpty() || webActiveCount > 0 || parkedCount > 0
 
                 if (hasActiveWork) {
+                    registerConnectivityCallback()
                     acquireTransferLocks(forceRenew = false)
                     startWebViewKeepAliveLoop(app)
                     val stateSig = buildStateSignature(active, list)
@@ -334,6 +351,7 @@ class UploadForegroundService : Service() {
                 } else {
                     cancelPendingNotification()
                     stopWebViewKeepAliveLoop()
+                    unregisterConnectivityCallback()
                     releaseTransferLocks()
                     app?.keepWebViewAliveForUpload(false)
                     val pausedCaptcha = list.any { it.status == "CAPTCHA_REQUIRED" }
@@ -594,43 +612,47 @@ class UploadForegroundService : Service() {
 
     private fun acquireTransferLocks(forceRenew: Boolean = false) {
         val nowElapsed = SystemClock.elapsedRealtime()
-        runCatching {
-            if (wakeLock == null) {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "putair:native_upload_wl")
-                    .apply { setReferenceCounted(false) }
-            }
-            val needsRenew = forceRenew ||
-                wakeLock?.isHeld != true ||
-                (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKE_LOCK_RENEW_INTERVAL_MS
-            if (needsRenew) {
-                wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-                lastWakeLockAcquireElapsedMs = nowElapsed
-            }
-        }
-        runCatching {
-            if (wifiLock == null) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        synchronized(resourceLock) {
+            runCatching {
+                if (wakeLock == null) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "putair:native_upload_wl")
+                        .apply { setReferenceCounted(false) }
                 }
-                wifiLock = wm.createWifiLock(mode, "putair:native_upload_wifi")
-                    .apply { setReferenceCounted(false) }
+                val needsRenew = forceRenew ||
+                    wakeLock?.isHeld != true ||
+                    (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKE_LOCK_RENEW_INTERVAL_MS
+                if (needsRenew) {
+                    wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+                    lastWakeLockAcquireElapsedMs = nowElapsed
+                }
             }
-            if (wifiLock?.isHeld == false) {
-                wifiLock?.acquire()
+            runCatching {
+                if (wifiLock == null) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(mode, "putair:native_upload_wifi")
+                        .apply { setReferenceCounted(false) }
+                }
+                if (wifiLock?.isHeld == false) {
+                    wifiLock?.acquire()
+                }
             }
         }
         publishRuntimeProof()
     }
 
     private fun releaseTransferLocks() {
-        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
-        lastWakeLockAcquireElapsedMs = 0L
+        synchronized(resourceLock) {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+            lastWakeLockAcquireElapsedMs = 0L
+        }
         publishRuntimeProof()
     }
 

@@ -18,12 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, 
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
 pub const STREAM_CHUNK_BYTES: usize = 32 * 1024; // 32 KiB live streaming slices for 120ms real-time telemetry
+const MAX_CONCURRENT_CHUNKS_DIRECT: usize = 4; // Cap simultaneous HTTP chunk sockets on Direct uplink
+const MAX_CONCURRENT_CHUNKS_TOR: usize = 3; // Cap simultaneous HTTP chunk streams on Tor SOCKS5h
 const BLOB_BURST_WINDOW_MS: i64 = 120_000; // 120s aggregation window for chunked bursts
 const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s active JS chunker heartbeats
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 4; // Grace wait after reaching expectedTotalBytes
@@ -550,6 +552,12 @@ pub struct UploadEngine {
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
     screen_is_off: Arc<AtomicBool>,
+    /// Bounded concurrency semaphore capping simultaneous Direct chunk HTTP sockets to 4
+    direct_chunk_semaphore: Arc<Semaphore>,
+    /// Bounded concurrency semaphore capping simultaneous Tor chunk HTTP streams to 3
+    tor_chunk_semaphore: Arc<Semaphore>,
+    /// Pooled Reqwest clients keyed by (is_tor, http1_only, socks_host, socks_port)
+    client_pool: Mutex<HashMap<(bool, bool, String, u16), Client>>,
 }
 
 impl UploadEngine {
@@ -581,6 +589,9 @@ impl UploadEngine {
             active_js_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             parked_webviews: Arc::new(Mutex::new(HashSet::new())),
             screen_is_off: Arc::new(AtomicBool::new(false)),
+            direct_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_DIRECT)),
+            tor_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_TOR)),
+            client_pool: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1444,23 +1455,46 @@ impl UploadEngine {
         });
     }
 
-    fn build_http_client(&self, force_http1: bool, target_url: &str) -> Result<Client, String> {
+    fn build_http_client(
+        &self,
+        force_http1: bool,
+        target_url: &str,
+        fresh_client: bool,
+    ) -> Result<Client, String> {
         let tor = self.tor_cfg.read().clone();
         let is_onion = Url::parse(target_url)
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase().ends_with(".onion")))
             .unwrap_or(false);
         let is_tor_route = tor.enabled || is_onion;
+        let use_http1 = force_http1 || is_onion;
+        let pool_key = (
+            is_tor_route,
+            use_http1,
+            if is_tor_route { tor.socks_host.clone() } else { String::new() },
+            if is_tor_route { tor.socks_port } else { 0 },
+        );
+
+        if !fresh_client {
+            if let Some(existing) = self.client_pool.lock().get(&pool_key).cloned() {
+                return Ok(existing);
+            }
+        }
 
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(if is_tor_route { 45 } else { 30 }))
             .read_timeout(Duration::from_secs(if is_tor_route { 120 } else { 90 }))
+            .pool_max_idle_per_host(if is_tor_route {
+                MAX_CONCURRENT_CHUNKS_TOR
+            } else {
+                MAX_CONCURRENT_CHUNKS_DIRECT
+            })
             .pool_idle_timeout(Some(Duration::from_secs(60)))
-            .tcp_keepalive(Some(Duration::from_secs(20)))
-            .http2_keep_alive_interval(Duration::from_secs(20))
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
             .http2_keep_alive_while_idle(true);
 
-        if force_http1 || is_onion {
+        if use_http1 {
             builder = builder.http1_only();
         }
 
@@ -1472,9 +1506,14 @@ impl UploadEngine {
             builder = builder.proxy(proxy);
         }
 
-        builder
+        let built = builder
             .build()
-            .map_err(|e| format!("Reqwest client build failed: {}", e))
+            .map_err(|e| format!("Reqwest client build failed: {}", e))?;
+
+        if !fresh_client {
+            self.client_pool.lock().insert(pool_key, built.clone());
+        }
+        Ok(built)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1504,7 +1543,7 @@ impl UploadEngine {
                 break;
             }
 
-            // Handle user pause / CAPTCHA pause wait loop without discarding offset
+            // Handle user pause / CAPTCHA pause wait loop without discarding offset or holding a permit
             if control.paused.load(Ordering::SeqCst) || session.user_paused.load(Ordering::SeqCst) {
                 control.resume_notify.notified().await;
                 if let Some(fresh) = control.updated_cookies.lock().take() {
@@ -1520,19 +1559,51 @@ impl UploadEngine {
                 }
             }
 
+            // Acquire bounded socket concurrency permit (4 Direct / 3 Tor) BEFORE arming
+            // `attempt_start` or the stall watchdog so queued chunks never trigger false stalls.
+            let tor_route_now = self.tor_cfg.read().enabled || is_onion_url;
+            let active_semaphore = if tor_route_now {
+                Arc::clone(&self.tor_chunk_semaphore)
+            } else {
+                Arc::clone(&self.direct_chunk_semaphore)
+            };
+            let parent_cancel = control.cancel_token.clone();
+            let acquired_permit = tokio::select! {
+                res = active_semaphore.acquire_owned() => res.ok(),
+                _ = parent_cancel.cancelled() => None,
+            };
+            let Some(chunk_permit) = acquired_permit else {
+                if control.paused.load(Ordering::SeqCst)
+                    || session.user_paused.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                break;
+            };
+
+            if session.user_cancelled.load(Ordering::SeqCst) {
+                drop(chunk_permit);
+                break;
+            }
+            if control.paused.load(Ordering::SeqCst) || session.user_paused.load(Ordering::SeqCst) {
+                drop(chunk_permit);
+                continue;
+            }
+
             let attempt_cancel = CancellationToken::new();
             let attempt_cancel_for_parent = attempt_cancel.clone();
-            let parent_cancel = control.cancel_token.clone();
-            let tor_route_now = self.tor_cfg.read().enabled || is_onion_url;
             let stall_threshold_secs = if tor_route_now {
                 STALL_WATCHDOG_TOR_SECS
             } else {
                 STALL_WATCHDOG_DIRECT_SECS
             };
 
-            let client = match self.build_http_client(force_http1, &req.target_url) {
+            // Use pooled client on initial attempt; construct a fresh isolated client on retries
+            // so reset/dead sockets from background network handoffs are never reused.
+            let client = match self.build_http_client(force_http1, &req.target_url, attempt > 0) {
                 Ok(c) => c,
                 Err(err) => {
+                    drop(chunk_permit);
                     chunk_failed_terminal = true;
                     let _ = self.db.update_status_and_log(
                         &upload_id,
@@ -1745,6 +1816,7 @@ impl UploadEngine {
             watchdog_handle.abort();
 
             let Some(req_result) = result else {
+                drop(chunk_permit);
                 let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
                 if to_rollback > 0 {
                     self.telemetry_rollback_in_flight(&upload_id, to_rollback);
@@ -1764,6 +1836,8 @@ impl UploadEngine {
                     let status = resp.status().as_u16();
                     let resp_headers = resp.headers().clone();
                     let body_text = resp.text().await.unwrap_or_default();
+                    // Release socket permit as soon as HTTP response body has been read
+                    drop(chunk_permit);
 
                     let server_acked_offset = InspectorFixer::parse_resumed_offset(&resp_headers);
                     if let Some(acked) = server_acked_offset {
@@ -1923,7 +1997,10 @@ impl UploadEngine {
                         continue;
                     }
 
-                    // 3. Transient or Terminal HTTP Error (transparent in-Rust chunk retry; never rejects JS Promise while retries remain)
+                    // 3. Transient or Terminal HTTP Error:
+                    //    Retry silently inside Rust (up to 6 attempts, 500ms -> 8s jittered backoff,
+                    //    fresh client + HTTP/1.1 fallback) without failing the JS Promise or logging
+                    //    noisy false errors unless retries are exhausted.
                     let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
                     if to_rollback > 0 {
                         self.telemetry_rollback_in_flight(&upload_id, to_rollback);
@@ -1939,22 +2016,17 @@ impl UploadEngine {
                         RecoveryAction::RetryWithBackoff {
                             delay_ms,
                             force_http1: next_h1,
-                            reason,
+                            reason: _,
                         } => {
                             force_http1 = next_h1;
                             if server_acked_offset.is_none() {
                                 current_offset = 0;
                                 session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
                             }
-                            let _ = self.db.update_status_and_log(
-                                &upload_id,
-                                "ACTIVE",
-                                "",
-                                Some(&format!("Auto-Fix #{}: {}", attempt, reason)),
-                                None,
-                                None,
-                            );
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = parent_cancel.cancelled() => {}
+                            }
                         }
                         RecoveryAction::FailTerminal(err)
                         | RecoveryAction::PauseForCaptcha(_, err) => {
@@ -1978,6 +2050,9 @@ impl UploadEngine {
                     }
                 }
                 Err(e) => {
+                    // Immediately release socket concurrency permit before backoff sleep
+                    drop(chunk_permit);
+
                     // Cleanly roll back ONLY this failed attempt's in_flight_bytes before retrying
                     let to_rollback = chunk_in_flight_reported.swap(0, Ordering::AcqRel);
                     if to_rollback > 0 {
@@ -1993,45 +2068,32 @@ impl UploadEngine {
                         e.to_string()
                     };
 
-                    let tor = self.tor_cfg.read().clone();
-                    let (_healthy, probe_msg) = InspectorFixer::probe_route_health(
-                        tor.enabled,
-                        &tor.socks_host,
-                        tor.socks_port,
-                    )
-                    .await;
-
                     match InspectorFixer::classify_error(attempt, &err_str, None, force_http1) {
                         RecoveryAction::RetryWithBackoff {
                             delay_ms,
                             force_http1: next_h1,
-                            reason,
+                            reason: _,
                         } => {
                             force_http1 = next_h1;
-                            // Re-stream this exact chunk cleanly from slice_start inside Rust with a fresh
-                            // connection pool without rejecting JS Promise (survives screen-off Wi-Fi/5G handoff)
+                            // Re-stream this exact chunk silently from slice_start inside Rust with a
+                            // fresh client/HTTP1.1 fallback without rejecting the JS Promise or logging
+                            // noisy false errors during brief background network handoffs.
                             current_offset = 0;
                             session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
-                            let screen_tag = if self.is_screen_off() {
-                                " [Screen-Off Fresh Pool]"
-                            } else {
-                                ""
-                            };
-                            let _ = self.db.update_status_and_log(
-                                &upload_id,
-                                "ACTIVE",
-                                "",
-                                Some(&format!(
-                                    "Auto-Fix #{}{}: {} | {}",
-                                    attempt, screen_tag, probe_msg, reason
-                                )),
-                                None,
-                                None,
-                            );
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = parent_cancel.cancelled() => {}
+                            }
                         }
                         RecoveryAction::FailTerminal(err)
                         | RecoveryAction::PauseForCaptcha(_, err) => {
+                            let tor = self.tor_cfg.read().clone();
+                            let (_healthy, probe_msg) = InspectorFixer::probe_route_health(
+                                tor.enabled,
+                                &tor.socks_host,
+                                tor.socks_port,
+                            )
+                            .await;
                             chunk_failed_terminal = true;
                             let _ = self.db.update_status_and_log(
                                 &upload_id,

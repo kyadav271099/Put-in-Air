@@ -8,7 +8,10 @@ use url::Url;
 pub const STALL_WATCHDOG_DIRECT_SECS: u64 = 45;
 pub const STALL_WATCHDOG_TOR_SECS: u64 = 60;
 pub const STALL_WATCHDOG_SECS: u64 = STALL_WATCHDOG_DIRECT_SECS;
-pub const MAX_AUTO_RETRIES: u32 = 5;
+pub const MAX_AUTO_RETRIES: u32 = 6;
+
+const RETRY_BASE_DELAY_MS: u64 = 500;
+const RETRY_CAP_DELAY_MS: u64 = 8_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptchaDetection {
@@ -104,8 +107,9 @@ impl InspectorFixer {
         })
     }
 
-    /// Detects HTTP/2 stream reset / framing / protocol errors (very common on
-    /// `.onion` hidden services and strict reverse proxies) so we downgrade to HTTP/1.1.
+    /// Detects HTTP/2 stream reset / framing / protocol errors (common on
+    /// mobile network handoffs, `.onion` hidden services, and strict reverse proxies)
+    /// so retries downgrade cleanly to HTTP/1.1 on a fresh client.
     pub fn should_fallback_http1(error_message: &str) -> bool {
         let lower = error_message.to_ascii_lowercase();
         lower.contains("stream reset")
@@ -116,27 +120,35 @@ impl InspectorFixer {
             || lower.contains("goaway")
             || lower.contains("refused_stream")
             || lower.contains("internal_error")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("broken pipe")
+            || lower.contains("connection reset")
     }
 
-    /// Computes exponential backoff with full jitter for retry attempt `attempt` (1-based).
+    /// Computes exponential backoff with jitter (`500ms -> 8s`) for 1-based retry `attempt`.
     pub fn backoff_with_jitter_ms(attempt: u32, base_ms: u64, cap_ms: u64) -> u64 {
-        let exp = 1u64.checked_shl(attempt.min(10)).unwrap_or(1024);
-        let max_delay = base_ms.saturating_mul(exp).min(cap_ms);
+        let shift = attempt.saturating_sub(1).min(8);
+        let exp = 1u64.checked_shl(shift).unwrap_or(256);
+        let target = base_ms.saturating_mul(exp).min(cap_ms);
+        let jitter_span = (target / 4).max(1);
         let mut rng = rand::thread_rng();
-        let jitter = rng.gen_range(0..=(max_delay / 3).max(1));
-        (max_delay / 2).saturating_add(jitter).min(cap_ms)
+        let jitter = rng.gen_range(0..=jitter_span);
+        target
+            .saturating_sub(jitter_span / 2)
+            .saturating_add(jitter)
+            .clamp(base_ms, cap_ms)
     }
 
     /// Classifies an upload failure or stall and selects the exact Auto-Fix action.
-    /// Up to `MAX_AUTO_RETRIES` (5) transparent in-Rust chunk retries are performed
-    /// with exponential backoff + HTTP/2 -> HTTP/1.1 fallback before any error is surfaced.
+    /// Performs up to `MAX_AUTO_RETRIES` (6) silent in-Rust chunk retries with jittered
+    /// backoff (`500ms -> 8s`) + fresh client / HTTP/1.1 fallback before surfacing any error.
     pub fn classify_error(
         attempt: u32,
         error_msg: &str,
         http_status: Option<u16>,
         already_http1: bool,
     ) -> RecoveryAction {
-        if attempt >= MAX_AUTO_RETRIES {
+        if attempt > MAX_AUTO_RETRIES {
             return RecoveryAction::FailTerminal(format!(
                 "Exhausted {} Auto-Fix attempts: {}",
                 MAX_AUTO_RETRIES, error_msg
@@ -151,8 +163,12 @@ impl InspectorFixer {
                 ));
             }
             if code == 408 || code == 429 || (500..=599).contains(&code) {
-                let delay = Self::backoff_with_jitter_ms(attempt, 1200, 30_000);
-                let next_http1 = already_http1 || attempt >= 2;
+                let delay = Self::backoff_with_jitter_ms(
+                    attempt,
+                    RETRY_BASE_DELAY_MS,
+                    RETRY_CAP_DELAY_MS,
+                );
+                let next_http1 = already_http1 || code == 502 || code == 503 || code == 504 || attempt >= 2;
                 let proto_note = if next_http1 && !already_http1 {
                     " + HTTP/1.1 fallback"
                 } else {
@@ -162,7 +178,7 @@ impl InspectorFixer {
                     delay_ms: delay,
                     force_http1: next_http1,
                     reason: format!(
-                        "Transient HTTP {}{} -> retrying chunk in {}ms",
+                        "Transient HTTP {}{} -> silent retry in {}ms",
                         code, proto_note, delay
                     ),
                 };
@@ -172,27 +188,26 @@ impl InspectorFixer {
         let is_stall = error_msg.to_ascii_lowercase().contains("stall");
         let h2_error = Self::should_fallback_http1(error_msg);
         let need_http1 = already_http1 || h2_error || is_stall || attempt >= 2;
-        let delay = Self::backoff_with_jitter_ms(attempt, 1000, 25_000);
+        let delay = Self::backoff_with_jitter_ms(
+            attempt,
+            RETRY_BASE_DELAY_MS,
+            RETRY_CAP_DELAY_MS,
+        );
         let reason = if h2_error && !already_http1 {
             format!(
-                "HTTP/2 StreamReset/Protocol error -> downgrading to HTTP/1.1 in {}ms",
+                "Socket/HTTP2 reset -> fresh HTTP/1.1 client in {}ms",
                 delay
             )
         } else if is_stall {
             let proto = if need_http1 && !already_http1 {
-                "HTTP/1.1 fallback socket"
+                "fresh HTTP/1.1 socket"
             } else {
                 "fresh socket"
             };
             format!("{} -> {} in {}ms", error_msg, proto, delay)
-        } else if need_http1 && !already_http1 {
-            format!(
-                "Socket interruption ({}) -> downgrading to HTTP/1.1 in {}ms",
-                error_msg, delay
-            )
         } else {
             format!(
-                "Socket/route interruption ({}) -> retrying in {}ms",
+                "Transient network handoff ({}) -> silent retry in {}ms",
                 error_msg, delay
             )
         };
@@ -204,7 +219,7 @@ impl InspectorFixer {
         }
     }
 
-    /// Probes Orbot SOCKS5 loopback or direct TCP connectivity before retrying.
+    /// Probes Orbot SOCKS5 loopback or direct TCP connectivity for terminal diagnostics.
     pub async fn probe_route_health(tor_enabled: bool, socks_host: &str, socks_port: u16) -> (bool, String) {
         if tor_enabled {
             let addr = format!("{}:{}", socks_host, socks_port);
@@ -214,7 +229,6 @@ impl InspectorFixer {
                 Err(_) => (false, format!("Orbot SOCKS5 timed out ({})", addr)),
             }
         } else {
-            // Probe Cloudflare/Google anycast 443 socket to verify active uplink without DNS dependency
             match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect("1.1.1.1:443")).await {
                 Ok(Ok(_)) => (true, "Direct network uplink healthy".to_string()),
                 Ok(Err(e)) => (false, format!("Direct uplink probe failed: {}", e)),

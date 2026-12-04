@@ -265,18 +265,20 @@ class WebViewHolder(private val appContext: Context) {
 
     /**
      * Decouples EVERY live [KeepAliveWebView] back to `applicationContext` when `MainActivity`
-     * stops (`wm_on_stop_called`) WITHOUT detaching or pausing any WebView.
+     * stops (`wm_on_stop_called`) WITHOUT detaching, pausing, or competing with the Home-screen
+     * exit animation frame.
      */
     fun detachActivityContext(activity: Activity) {
         if (currentActivityRef?.get() === activity) {
             currentActivityRef = null
         }
-        mainHandler.post {
+        mainHandler.postDelayed({
+            if (currentActivityRef?.get() != null) return@postDelayed
             _activeWebView.value?.webView?.detachToApplicationContext(appContext)
             _parkedWebViews.value.forEach { parked ->
                 parked.webView.detachToApplicationContext(appContext)
             }
-        }
+        }, 150L)
     }
 
     /**
