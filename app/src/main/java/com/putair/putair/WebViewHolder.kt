@@ -14,10 +14,12 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ServiceWorkerController
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -1190,6 +1192,8 @@ class WebViewHolder(private val appContext: Context) {
                 }
             }
 
+            override fun getDefaultVideoPoster(): Bitmap = defaultVideoPosterBitmap
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -1201,6 +1205,76 @@ class WebViewHolder(private val appContext: Context) {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    false
+                }
+                val causeLabel = if (didCrash) "renderer crash" else "OOM / system kill"
+                Log.w(
+                    TAG,
+                    "onRenderProcessGone ($causeLabel) for webviewId=${managed.webviewId}, host=${managed.currentHost}"
+                )
+
+                val hadActiveUpload = NativeBridge.onWebViewRenderProcessGone(
+                    managed.webviewId,
+                    didCrash
+                )
+
+                val isForeground = _activeWebView.value?.webviewId == managed.webviewId
+                val lastUrl = managed.lastObservedUrl
+
+                // Detach and destroy the dead WebView cleanly so Chromium doesn't crash the app
+                runCatching {
+                    val deadView = view ?: managed.webView
+                    (deadView.parent as? ViewGroup)?.removeView(deadView)
+                    deadView.destroy()
+                }
+
+                if (_parkedWebViews.value.any { it.webviewId == managed.webviewId }) {
+                    _parkedWebViews.value = _parkedWebViews.value.filterNot {
+                        it.webviewId == managed.webviewId
+                    }
+                    syncAllLiveWebViews()
+                    if (hadActiveUpload) {
+                        val siteLabel = managed.currentHost.ifBlank { "background site" }
+                        _poolNotice.value =
+                            "Background tab ($siteLabel) closed by OS ($causeLabel). Native Rust streams continue if already buffered."
+                    }
+                }
+
+                if (isForeground) {
+                    val fresh = createAndActivateFreshWebView()
+                    if (hadActiveUpload) {
+                        val siteLabel = managed.currentHost.ifBlank { "current site" }
+                        _poolNotice.value =
+                            "Browser renderer recovered from $causeLabel on $siteLabel."
+                    }
+                    if (!_uiState.value.isOnHomeScreen &&
+                        (lastUrl.startsWith("http://") || lastUrl.startsWith("https://"))
+                    ) {
+                        val host = NativeBridge.normalizeHost(lastUrl)
+                        fresh.currentHost = host
+                        fresh.lastObservedUrl = lastUrl
+                        _uiState.update {
+                            it.copy(
+                                currentUrl = lastUrl,
+                                currentHost = host,
+                                activeWebViewId = fresh.webviewId,
+                                isLoading = true,
+                                progress = 10
+                            )
+                        }
+                        fresh.webView.loadUrl(lastUrl)
+                    }
+                }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -1374,10 +1448,20 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     companion object {
+        private const val TAG = "PutAirWebViewHolder"
         const val MAX_PARKED_WEBVIEWS = 2
         private const val PARKED_IDLE_TIMEOUT_MS = 5 * 60 * 1000L // 5-minute safety timeout
         private const val PULSE_MIN_INTERVAL_MS = 2_000L // Prevent redundant main-thread pulse bursts
         private const val JANITOR_SWEEP_INTERVAL_MS = 30_000L
+
+        /**
+         * Single cached 1x1 transparent Bitmap returned by [WebChromeClient.getDefaultVideoPoster]
+         * so Chromium never runs background `PipedOutputStream` PNG compression on `<video>` tags
+         * (eliminates `java.io.IOException: Pipe closed` and `android-webview-video-poster` CORS errors).
+         */
+        private val defaultVideoPosterBitmap: Bitmap by lazy {
+            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        }
 
         private val jsAssetCache = ConcurrentHashMap<String, String>()
 

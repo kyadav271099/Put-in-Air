@@ -374,6 +374,38 @@ object NativeBridge {
     }
 
     /**
+     * Invoked from `WebViewClient.onRenderProcessGone` when Chromium's child renderer process
+     * crashes or is OOM-killed. Clears stale JS heartbeat and parked state for [webviewId] and
+     * notifies Rust so parked session tracking recovers cleanly without crashing the app.
+     */
+    fun onWebViewRenderProcessGone(webviewId: String, didCrash: Boolean): Boolean {
+        val clean = webviewId.trim()
+        if (clean.isEmpty()) return false
+        val hadActiveSession = isJsSessionActive(clean) ||
+            _uploads.value.any { it.webviewId == clean && it.status == "ACTIVE" }
+        webviewJsHeartbeats.remove(clean)
+        parkedWebViewIdsLocal.remove(clean)
+        recomputeTotalWebActiveCount()
+        _uploads.update { list ->
+            list.map { rec ->
+                if (rec.webviewId == clean) rec.copy(isParked = false) else rec
+            }
+        }
+        Log.w(
+            TAG,
+            "WebView renderer gone (webviewId=$clean, cause=${if (didCrash) "CRASH" else "OOM_OR_SYSTEM_KILL"}, hadActiveSession=$hadActiveSession)"
+        )
+        if (isNativeLoaded) {
+            scope.launch {
+                runCatching { putair_mark_webview_parked(clean, false) }
+                runCatching { putair_notify_session_heartbeat(clean, "", 0) }
+                refreshHistoryFromNative()
+            }
+        }
+        return hadActiveSession
+    }
+
+    /**
      * Synchronously informs Rust `UploadEngine` whether the Android display is locked/off so
      * Rust tracks verifiable `bytes_uploaded_while_screen_off` across all active sessions.
      */

@@ -15,14 +15,17 @@ import android.webkit.WebView
  * after `wm_on_stop_called`, Home-screen minimization, app switching, or screen-off / lock.
  *
  * - Always constructed with a [MutableContextWrapper] anchored to `applicationContext`.
+ * - Explicitly sets `setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)`
+ *   (`waivedWhenNotVisible = false`) on every instance (foreground and parked) so Android 17
+ *   never downgrades the child renderer binding to `W` (waived) and OOM-kills it when
+ *   `MainActivity` becomes invisible.
  * - Call [attachActivityContext] in `MainActivity.onResume()` so `<input type="file">` pickers
  *   and window dialogs have a live Activity context, and [detachToApplicationContext] in
  *   `MainActivity.onStop()` without detaching or pausing the WebView while uploads run.
  * - When [keepAliveActive] is `true`, overrides [onScreenStateChanged],
  *   [onWindowVisibilityChanged], [onWindowFocusChanged], and [onVisibilityChanged] to report
- *   an active, visible, screen-on state and pins [WebView.RENDERER_PRIORITY_IMPORTANT].
- * - Resets immediately to real visibility/screen/focus states and normal renderer priority once
- *   all uploads complete or are cancelled so Android Doze sleeps normally when idle.
+ *   an active, visible, screen-on state. Resets screen/visibility/focus propagation immediately
+ *   when idle so Android Doze sleeps normally.
  */
 class KeepAliveWebView @JvmOverloads constructor(
     context: Context,
@@ -51,8 +54,8 @@ class KeepAliveWebView @JvmOverloads constructor(
         set(value) {
             val previous = _keepAliveActive
             _keepAliveActive = value
+            applyImportantRendererPriority()
             if (value) {
-                applyRendererPriority(important = true)
                 if (!previous) {
                     runCatching {
                         super.onScreenStateChanged(View.SCREEN_STATE_ON)
@@ -63,9 +66,8 @@ class KeepAliveWebView @JvmOverloads constructor(
                     }
                 }
             } else if (previous) {
-                // Immediately restore real OS visibility, focus, screen state, and normal priority
-                // when idle so Android power management and Doze sleep normally.
-                applyRendererPriority(important = false)
+                // Immediately restore real OS visibility, focus, and screen state when idle
+                // while keeping waivedWhenNotVisible = false to prevent background OOM kills.
                 runCatching {
                     if (lastRealScreenState != View.SCREEN_STATE_ON) {
                         super.onScreenStateChanged(lastRealScreenState)
@@ -82,7 +84,7 @@ class KeepAliveWebView @JvmOverloads constructor(
         }
 
     init {
-        applyRendererPriority(important = false)
+        applyImportantRendererPriority()
     }
 
     /**
@@ -142,15 +144,16 @@ class KeepAliveWebView @JvmOverloads constructor(
     }
 
     /**
-     * Re-asserts important renderer priority, screen-on / visible / focused state, active
-     * JS timers, and triggers `window.__putairScreenPulse()` so Chromium's event loop and
-     * WebWorkers keep pumping chunks continuously even after `wm_on_stop_called` or lock.
+     * Re-asserts important renderer priority (`waivedWhenNotVisible = false`), screen-on /
+     * visible / focused state, active JS timers, and triggers `window.__putairScreenPulse()` so
+     * Chromium's event loop and WebWorkers keep pumping chunks continuously even after
+     * `wm_on_stop_called` or lock.
      */
     fun pulseKeepAlive() {
         if (!keepAliveActive) {
             keepAliveActive = true
         } else {
-            applyRendererPriority(important = true)
+            applyImportantRendererPriority()
         }
         runCatching {
             if (visibility != View.VISIBLE) {
@@ -165,14 +168,10 @@ class KeepAliveWebView @JvmOverloads constructor(
         }
     }
 
-    private fun applyRendererPriority(important: Boolean) {
+    fun applyImportantRendererPriority() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
-                if (important) {
-                    setRendererPriorityPolicy(RENDERER_PRIORITY_IMPORTANT, false)
-                } else {
-                    setRendererPriorityPolicy(RENDERER_PRIORITY_BOUND, true)
-                }
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             }
         }
     }
