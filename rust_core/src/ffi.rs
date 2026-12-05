@@ -1,7 +1,7 @@
 use crate::adblock_engine::AdblockEngine;
 use crate::upload_engine::{
     FdCloseFn, FdReadFn, StartUploadRequest, TelemetryAddInFlightFn, TelemetryCommitChunkFn,
-    TelemetryRollbackFn,
+    TelemetryRollbackFn, TelemetrySetActiveFlagsFn,
 };
 use crate::PutAirCore;
 use std::ffi::{CStr, CString};
@@ -92,6 +92,12 @@ extern "C" fn fallback_telemetry_rollback_in_flight(
 ) {
 }
 
+extern "C" fn fallback_telemetry_set_active_flags(
+    _active_session_count: u32,
+    _has_pending_picked_file: bool,
+) {
+}
+
 #[no_mangle]
 pub extern "C" fn putair_rust_version() -> *mut c_char {
     catch_unwind(|| {
@@ -115,6 +121,7 @@ pub unsafe extern "C" fn putair_init(
     telemetry_add_cb: Option<TelemetryAddInFlightFn>,
     telemetry_commit_cb: Option<TelemetryCommitChunkFn>,
     telemetry_rollback_cb: Option<TelemetryRollbackFn>,
+    telemetry_set_active_flags_cb: Option<TelemetrySetActiveFlagsFn>,
 ) -> i32 {
     catch_unwind(|| {
         let db = cstr_to_string(db_path);
@@ -134,6 +141,7 @@ pub unsafe extern "C" fn putair_init(
         let tel_add = telemetry_add_cb.unwrap_or(fallback_telemetry_add_in_flight);
         let tel_commit = telemetry_commit_cb.unwrap_or(fallback_telemetry_commit_chunk);
         let tel_rollback = telemetry_rollback_cb.unwrap_or(fallback_telemetry_rollback_in_flight);
+        let tel_flags = telemetry_set_active_flags_cb.unwrap_or(fallback_telemetry_set_active_flags);
 
         match PutAirCore::init(
             &db,
@@ -144,6 +152,7 @@ pub unsafe extern "C" fn putair_init(
             tel_add,
             tel_commit,
             tel_rollback,
+            tel_flags,
         ) {
             Ok(_) => 0,
             Err(_) => -1,
@@ -599,6 +608,48 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
     })
     .unwrap_or_else(|_| {
         string_to_cstr(r#"{"error":"panic in putair_report_external_upload_progress"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_observe_http_upload(
+    webview_id: *const c_char,
+    method: *const c_char,
+    url: *const c_char,
+    content_length: i64,
+    content_type: *const c_char,
+    content_range: *const c_char,
+    upload_offset: i64,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"error":"PutAirCore not initialized"}"#.to_string());
+        };
+        let wvid = cstr_to_string(webview_id);
+        let m = cstr_to_string(method);
+        let u = cstr_to_string(url);
+        let ct = cstr_to_string(content_type);
+        let cr = cstr_to_string(content_range);
+        let rt_handle = core.runtime.handle().clone();
+        match core.uploader.observe_http_upload(
+            &rt_handle,
+            &wvid,
+            &m,
+            &u,
+            content_length,
+            &ct,
+            &cr,
+            upload_offset,
+        ) {
+            Ok(Some(upload_id)) => {
+                string_to_cstr(serde_json::json!({ "upload_id": upload_id }).to_string())
+            }
+            Ok(None) => string_to_cstr(r#"{"ignored":true}"#.to_string()),
+            Err(err) => string_to_cstr(serde_json::json!({ "error": err }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"error":"panic in putair_observe_http_upload"}"#.to_string())
     })
 }
 

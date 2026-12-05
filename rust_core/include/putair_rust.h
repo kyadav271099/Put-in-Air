@@ -73,6 +73,16 @@ typedef void (*PutAirTelemetryRollbackCallback)(
 );
 
 /**
+ * Callback invoked by Rust whenever active upload session count or pending
+ * picked-file state changes so C++20 exposes lock-free std::atomic queries
+ * (<0.01 ms, zero mutex contention) to Android lifecycle hooks.
+ */
+typedef void (*PutAirTelemetrySetActiveFlagsCallback)(
+    uint32_t active_session_count,
+    bool has_pending_picked_file
+);
+
+/**
  * Action constants for putair_control_upload.
  */
 enum PutAirControlAction {
@@ -95,7 +105,8 @@ int32_t putair_init(
     PutAirFdCloseCallback fd_close_cb,
     PutAirTelemetryAddInFlightCallback telemetry_add_cb,
     PutAirTelemetryCommitChunkCallback telemetry_commit_cb,
-    PutAirTelemetryRollbackCallback telemetry_rollback_cb
+    PutAirTelemetryRollbackCallback telemetry_rollback_cb,
+    PutAirTelemetrySetActiveFlagsCallback telemetry_set_active_flags_cb
 );
 
 char* putair_start_upload(const char* request_json, int32_t fd);
@@ -110,6 +121,15 @@ char* putair_report_external_upload_progress(
     bool is_single_shot,
     bool is_done,
     bool is_failed
+);
+char* putair_observe_http_upload(
+    const char* webview_id,
+    const char* method,
+    const char* url,
+    int64_t content_length,
+    const char* content_type,
+    const char* content_range,
+    int64_t upload_offset
 );
 char* putair_on_native_upload_observed(
     const char* webview_id,

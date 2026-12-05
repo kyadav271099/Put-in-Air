@@ -47,7 +47,13 @@ class KeepAliveWebView @JvmOverloads constructor(
     private var lastRealScreenState: Int = View.SCREEN_STATE_ON
 
     @Volatile
+    private var lastRealWindowVisibility: Int = View.VISIBLE
+
+    @Volatile
     private var lastRealWindowFocus: Boolean = true
+
+    @Volatile
+    private var suppressedHideOrBlur: Boolean = false
 
     @Volatile
     private var importantPriorityApplied: Boolean = false
@@ -61,21 +67,31 @@ class KeepAliveWebView @JvmOverloads constructor(
             if (value) {
                 if (!previous) {
                     runCatching {
-                        super.onScreenStateChanged(View.SCREEN_STATE_ON)
-                        super.onWindowVisibilityChanged(View.VISIBLE)
-                        super.onWindowFocusChanged(true)
+                        if (lastRealScreenState != View.SCREEN_STATE_ON) {
+                            super.onScreenStateChanged(View.SCREEN_STATE_ON)
+                            suppressedHideOrBlur = true
+                        }
+                        if (lastRealWindowVisibility != View.VISIBLE) {
+                            super.onWindowVisibilityChanged(View.VISIBLE)
+                            suppressedHideOrBlur = true
+                        }
+                        if (!lastRealWindowFocus) {
+                            super.onWindowFocusChanged(true)
+                            suppressedHideOrBlur = true
+                        }
                         onResume()
                         resumeTimers()
                     }
                 }
-            } else if (previous) {
-                // Immediately restore real OS visibility, focus, and screen state when idle
+            } else if (previous && suppressedHideOrBlur) {
+                suppressedHideOrBlur = false
+                // Restore real OS visibility, focus, and screen state once all uploads finish
                 // while keeping waivedWhenNotVisible = false to prevent background OOM kills.
                 runCatching {
                     if (lastRealScreenState != View.SCREEN_STATE_ON) {
                         super.onScreenStateChanged(lastRealScreenState)
                     }
-                    val realWindowVis = windowVisibility
+                    val realWindowVis = lastRealWindowVisibility
                     if (realWindowVis != View.VISIBLE) {
                         super.onWindowVisibilityChanged(realWindowVis)
                     }
@@ -115,42 +131,45 @@ class KeepAliveWebView @JvmOverloads constructor(
     override fun onScreenStateChanged(screenState: Int) {
         lastRealScreenState = screenState
         if (screenState == View.SCREEN_STATE_OFF && keepAliveActive) {
-            super.onScreenStateChanged(View.SCREEN_STATE_ON)
-        } else {
-            super.onScreenStateChanged(screenState)
+            // Suppress hide transition with ZERO re-entrant Chromium IPC (already SCREEN_STATE_ON)
+            suppressedHideOrBlur = true
+            return
         }
+        super.onScreenStateChanged(screenState)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
+        lastRealWindowVisibility = visibility
         if (visibility != View.VISIBLE && keepAliveActive) {
-            super.onWindowVisibilityChanged(View.VISIBLE)
-        } else {
-            super.onWindowVisibilityChanged(visibility)
+            // Suppress visibilityChanged=false with ZERO re-entrant AwContents IPC so ViewRootImpl
+            // surface teardown never stalls the main thread (~1050ms GPU/compositor wait).
+            suppressedHideOrBlur = true
+            return
         }
+        super.onWindowVisibilityChanged(visibility)
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         lastRealWindowFocus = hasWindowFocus
         if (!hasWindowFocus && keepAliveActive) {
-            super.onWindowFocusChanged(true)
-        } else {
-            super.onWindowFocusChanged(hasWindowFocus)
+            suppressedHideOrBlur = true
+            return
         }
+        super.onWindowFocusChanged(hasWindowFocus)
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         if (visibility != View.VISIBLE && keepAliveActive) {
-            super.onVisibilityChanged(changedView, View.VISIBLE)
-        } else {
-            super.onVisibilityChanged(changedView, visibility)
+            suppressedHideOrBlur = true
+            return
         }
+        super.onVisibilityChanged(changedView, visibility)
     }
 
     /**
-     * Re-asserts important renderer priority (`waivedWhenNotVisible = false`), screen-on /
-     * visible / focused state, active JS timers, and triggers `window.__putairScreenPulse()` so
-     * Chromium's event loop and WebWorkers keep pumping chunks continuously even after
-     * `wm_on_stop_called` or lock.
+     * Re-asserts important renderer priority (`waivedWhenNotVisible = false`), active JS timers,
+     * and triggers `window.__putairScreenPulse()` without forcing synchronous compositor visibility
+     * re-entry while `ViewRootImpl` is hiding.
      */
     fun pulseKeepAlive() {
         if (!keepAliveActive) {
@@ -162,9 +181,6 @@ class KeepAliveWebView @JvmOverloads constructor(
             if (visibility != View.VISIBLE) {
                 visibility = View.VISIBLE
             }
-            super.onScreenStateChanged(View.SCREEN_STATE_ON)
-            super.onWindowVisibilityChanged(View.VISIBLE)
-            super.onWindowFocusChanged(true)
             onResume()
             resumeTimers()
             evaluateJavascript("window.__putairScreenPulse && window.__putairScreenPulse()", null)

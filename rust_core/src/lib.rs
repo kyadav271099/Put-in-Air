@@ -8,7 +8,7 @@ use crate::adblock_engine::AdblockEngine;
 use crate::history_db::HistoryDb;
 use crate::upload_engine::{
     EventEmitFn, FdCloseFn, FdReadFn, TelemetryAddInFlightFn, TelemetryCommitChunkFn,
-    TelemetryRollbackFn, TorConfig, UploadEngine,
+    TelemetryRollbackFn, TelemetrySetActiveFlagsFn, TorConfig, UploadEngine,
 };
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
@@ -37,6 +37,7 @@ impl PutAirCore {
         telemetry_add_in_flight: TelemetryAddInFlightFn,
         telemetry_commit_chunk: TelemetryCommitChunkFn,
         telemetry_rollback_in_flight: TelemetryRollbackFn,
+        telemetry_set_active_flags: TelemetrySetActiveFlagsFn,
     ) -> Result<Arc<PutAirCore>, String> {
         #[cfg(target_os = "android")]
         {
@@ -78,6 +79,7 @@ impl PutAirCore {
             telemetry_add_in_flight,
             telemetry_commit_chunk,
             telemetry_rollback_in_flight,
+            telemetry_set_active_flags,
         ));
 
         let core = Arc::new(PutAirCore {

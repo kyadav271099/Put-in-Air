@@ -3,7 +3,6 @@ package com.putair.putair
 import android.content.Intent
 import android.os.Bundle
 import android.view.Choreographer
-import android.webkit.CookieManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -43,7 +42,6 @@ import androidx.lifecycle.lifecycleScope
 import com.putair.putair.ui.theme.PutInAirTheme
 import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -94,18 +92,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Zero blocking work on the main thread (<2ms): defer CookieManager flush off-frame
-        // on Dispatchers.IO so Chromium's cookie lock never contends with the IApplicationThread
-        // visibility transition.
-        keepUploadsAliveIfBackgroundedAsync(flushCookies = true, pulseWebViews = false)
+        // Zero main-thread IPC, zero CookieManager.flush() lock contention.
+        // Only touch background service if lock-free C++20 atomic reports an active upload.
+        ensureBackgroundUploadServiceIfActive(pulseWebViews = false)
     }
 
     override fun onStop() {
         super.onStop()
-        // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext WITHOUT
-        // detaching, pausing, or running blocking JNI/Binder work on the main thread (<2ms).
+        // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext off-frame
+        // WITHOUT detaching, pausing, flushing cookies, or stalling the visibility transition (<1ms).
         (application as? PutInAirApp)?.onActivityStopped(this)
-        keepUploadsAliveIfBackgroundedAsync(flushCookies = false, pulseWebViews = true, pulseDelayMs = 300L)
+        ensureBackgroundUploadServiceIfActive(pulseWebViews = true, pulseDelayMs = 300L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -113,24 +110,20 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    private fun keepUploadsAliveIfBackgroundedAsync(
-        flushCookies: Boolean,
+    private fun ensureBackgroundUploadServiceIfActive(
         pulseWebViews: Boolean,
         pulseDelayMs: Long = 300L
     ) {
         val app = application as? PutInAirApp ?: return
+        val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
+        if (!NativeBridge.hasAnyActiveUpload() && !hasParked) {
+            return
+        }
         val appCtx = applicationContext
         lifecycleScope.launch(Dispatchers.IO) {
-            val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
-            if (NativeBridge.hasActiveUploadsOrSessions() || hasParked) {
-                UploadForegroundService.ensureRunning(appCtx)
-                if (pulseWebViews && app.isWebViewRetained()) {
-                    app.webViewHolder.pulseActiveUploadWebViews(force = true, delayMs = pulseDelayMs)
-                }
-            }
-            if (flushCookies && app.isWebViewRetained()) {
-                delay(350L)
-                runCatching { CookieManager.getInstance().flush() }
+            UploadForegroundService.ensureRunning(appCtx)
+            if (pulseWebViews && app.isWebViewRetained()) {
+                app.webViewHolder.pulseActiveUploadWebViews(force = true, delayMs = pulseDelayMs)
             }
         }
     }

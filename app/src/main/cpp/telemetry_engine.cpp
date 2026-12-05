@@ -110,6 +110,12 @@ bool extractJsonBool(std::string_view json, std::string_view key) {
 constexpr int64_t kSpeedSlidingWindowMs = 1500;   // 1.5-second sliding window for smooth speed
 constexpr size_t kSpeedWindowRingCapacity = 24;   // >= 1500ms / 120ms ticks with headroom
 
+// Lock-free hot-path state flags updated by Rust UploadEngine & TelemetryEngine
+// so Android lifecycle hooks (onPause/onStop/shouldInterceptRequest) never acquire mutexes.
+std::atomic<bool> g_has_active_upload{false};
+std::atomic<bool> g_has_pending_picked_file{false};
+std::atomic<uint32_t> g_active_session_count{0};
+
 struct SpeedBucket {
     int64_t timestampMs{0};
     uint64_t deltaBytes{0};
@@ -390,7 +396,32 @@ void TelemetryEngine::setDispatcher(DispatchFn dispatcher) {
     g_dispatcher = std::move(dispatcher);
 }
 
+void TelemetryEngine::setActiveFlags(
+    uint32_t activeSessionCount,
+    bool hasPendingPickedFile
+) noexcept {
+    g_active_session_count.store(activeSessionCount, std::memory_order_release);
+    g_has_active_upload.store(activeSessionCount > 0, std::memory_order_release);
+    g_has_pending_picked_file.store(hasPendingPickedFile, std::memory_order_release);
+}
+
+bool TelemetryEngine::hasAnyActiveUpload() const noexcept {
+    return g_has_active_upload.load(std::memory_order_acquire) ||
+           g_active_session_count.load(std::memory_order_acquire) > 0;
+}
+
+bool TelemetryEngine::hasPendingPickedFile() const noexcept {
+    return g_has_pending_picked_file.load(std::memory_order_acquire);
+}
+
+uint32_t TelemetryEngine::activeSessionCount() const noexcept {
+    return g_active_session_count.load(std::memory_order_acquire);
+}
+
 void TelemetryEngine::reset() {
+    g_has_active_upload.store(false, std::memory_order_release);
+    g_has_pending_picked_file.store(false, std::memory_order_release);
+    g_active_session_count.store(0, std::memory_order_release);
     std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
@@ -425,6 +456,7 @@ void TelemetryEngine::addInFlight(
     const std::string sid(sessionId);
     const int64_t nowMs = steadyNowMs();
 
+    g_has_active_upload.store(true, std::memory_order_release);
     std::shared_ptr<AtomicSessionTelemetry> slot;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
@@ -547,6 +579,10 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
             if (!uid.empty()) {
                 std::lock_guard<std::mutex> lock(g_metricsMutex);
                 g_streamMetrics.erase(uid);
+                if (g_streamMetrics.empty() &&
+                    g_active_session_count.load(std::memory_order_acquire) == 0) {
+                    g_has_active_upload.store(false, std::memory_order_release);
+                }
             }
         }
         DispatchFn cb;
@@ -667,6 +703,15 @@ void putair_cpp_telemetry_rollback_in_flight(
 ) {
     try {
         TelemetryEngine::instance().rollbackInFlight(session_id, rollback_bytes);
+    } catch (...) {}
+}
+
+void putair_cpp_telemetry_set_active_flags(
+    uint32_t active_session_count,
+    bool has_pending_picked_file
+) {
+    try {
+        TelemetryEngine::instance().setActiveFlags(active_session_count, has_pending_picked_file);
     } catch (...) {}
 }
 

@@ -91,6 +91,18 @@ public:
      */
     void onRustEvent(const char* rawJson);
 
+    /** Updates lock-free active-session and pending-picked-file atomics from Rust. */
+    void setActiveFlags(uint32_t activeSessionCount, bool hasPendingPickedFile) noexcept;
+
+    /** Lock-free (<0.01ms) check for whether any upload/JS session is active. */
+    bool hasAnyActiveUpload() const noexcept;
+
+    /** Lock-free (<0.01ms) check for whether a fresh OS-picked file is pending upload. */
+    bool hasPendingPickedFile() const noexcept;
+
+    /** Lock-free (<0.01ms) count of active upload sessions. */
+    uint32_t activeSessionCount() const noexcept;
+
     void reset();
 };
 
@@ -123,6 +135,10 @@ void putair_cpp_telemetry_commit_chunk(
 void putair_cpp_telemetry_rollback_in_flight(
     const char* session_id,
     uint64_t rollback_bytes
+);
+void putair_cpp_telemetry_set_active_flags(
+    uint32_t active_session_count,
+    bool has_pending_picked_file
 );
 }
 

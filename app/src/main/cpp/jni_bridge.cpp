@@ -212,7 +212,8 @@ Java_com_putair_putair_NativeBridge_putair_1init(
             putair::putair_cpp_fd_close,
             putair::putair_cpp_telemetry_add_in_flight,
             putair::putair_cpp_telemetry_commit_chunk,
-            putair::putair_cpp_telemetry_rollback_in_flight
+            putair::putair_cpp_telemetry_rollback_in_flight,
+            putair::putair_cpp_telemetry_set_active_flags
         );
         return static_cast<jint>(rc);
     } catch (...) {
@@ -280,6 +281,40 @@ Java_com_putair_putair_NativeBridge_putair_1report_1external_1upload_1progress(
         return rustStringToJstringAndFree(env, resp);
     } catch (...) {
         LOGE("Exception in putair_report_external_upload_progress");
+        return env->NewStringUTF("{\"error\":\"Native JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1observe_1http_1upload(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jstring method,
+    jstring url,
+    jlong contentLength,
+    jstring contentType,
+    jstring contentRange,
+    jlong uploadOffset
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string httpMethod = jstringToStdString(env, method);
+        const std::string targetUrl = jstringToStdString(env, url);
+        const std::string ct = jstringToStdString(env, contentType);
+        const std::string range = jstringToStdString(env, contentRange);
+        char* resp = putair_observe_http_upload(
+            wvid.c_str(),
+            httpMethod.c_str(),
+            targetUrl.c_str(),
+            static_cast<int64_t>(contentLength),
+            ct.c_str(),
+            range.c_str(),
+            static_cast<int64_t>(uploadOffset)
+        );
+        return rustStringToJstringAndFree(env, resp, "{\"ignored\":true}");
+    } catch (...) {
+        LOGE("Exception in putair_observe_http_upload");
         return env->NewStringUTF("{\"error\":\"Native JNI exception\"}");
     }
 }
@@ -357,12 +392,51 @@ Java_com_putair_putair_NativeBridge_putair_1notify_1session_1heartbeat(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1has_1any_1active_1upload(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return putair::TelemetryEngine::instance().hasAnyActiveUpload() ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1has_1pending_1picked_1file(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return putair::TelemetryEngine::instance().hasPendingPickedFile() ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1active_1session_1count(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return static_cast<jint>(putair::TelemetryEngine::instance().activeSessionCount());
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_putair_putair_NativeBridge_hasActiveJsSession(
     JNIEnv* env,
     jobject /*thiz*/,
     jstring webviewId
 ) {
     try {
+        if (!putair::TelemetryEngine::instance().hasAnyActiveUpload()) {
+            return JNI_FALSE;
+        }
         const std::string wvid = jstringToStdString(env, webviewId);
         return putair_has_active_js_session(wvid.c_str()) ? JNI_TRUE : JNI_FALSE;
     } catch (...) {

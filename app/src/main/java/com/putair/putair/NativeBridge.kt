@@ -269,6 +269,18 @@ object NativeBridge {
         contentLength: Long,
         contentRange: String
     ): String
+    private external fun putair_observe_http_upload(
+        webviewId: String,
+        method: String,
+        url: String,
+        contentLength: Long,
+        contentType: String,
+        contentRange: String,
+        uploadOffset: Long
+    ): String
+    private external fun putair_has_any_active_upload(): Boolean
+    private external fun putair_has_pending_picked_file(): Boolean
+    private external fun putair_active_session_count(): Int
     private external fun putair_register_picked_file(
         webviewId: String,
         pickedFileId: String,
@@ -327,15 +339,39 @@ object NativeBridge {
     }
 
     /**
-     * Returns true when any Rust upload is ACTIVE or any WebView JS chunk session
-     * heartbeat reports in-flight chunk work.
+     * Lock-free O(1) (<0.01ms) check backed by C++20 `std::atomic` flags updated directly by
+     * Rust `UploadEngine`. Safe to call on the main thread during `onPause()` / `onStop()` /
+     * `BackHandler` without acquiring any mutex or scanning upload lists.
      */
-    fun hasActiveUploadsOrSessions(): Boolean {
+    fun hasAnyActiveUpload(): Boolean {
+        if (isNativeLoaded) {
+            return runCatching { putair_has_any_active_upload() }.getOrDefault(false) ||
+                _webUploadActiveCount.value > 0
+        }
         return _webUploadActiveCount.value > 0 ||
             _uploads.value.any { it.status == "ACTIVE" }
     }
 
-    fun hasAnyActiveUpload(): Boolean = hasActiveUploadsOrSessions()
+    fun hasActiveUploadsOrSessions(): Boolean = hasAnyActiveUpload()
+
+    /**
+     * Lock-free O(1) (<0.01ms) check backed by C++20 `std::atomic` indicating whether Rust
+     * currently holds a fresh OS-picked file or active upload session. Gates HTTP upload
+     * observation in `shouldInterceptRequest` / `ServiceWorkerClient` with near-zero overhead.
+     */
+    fun hasPendingPickedFile(): Boolean {
+        if (isNativeLoaded) {
+            return runCatching { putair_has_pending_picked_file() }.getOrDefault(false)
+        }
+        return hasFreshPickedFile("")
+    }
+
+    fun activeSessionCount(): Int {
+        if (isNativeLoaded) {
+            return runCatching { putair_active_session_count() }.getOrDefault(0)
+        }
+        return _uploads.value.count { it.status == "ACTIVE" }
+    }
 
     /**
      * Safe Kotlin query checking whether `webviewId` currently has an active JS-chunked
@@ -1097,34 +1133,27 @@ object NativeBridge {
     }
 
     /**
-     * Native upload-request observation bridge invoked off the main thread from
-     * `WebViewClient.shouldInterceptRequest` whenever a WebView (or isolated WebWorker)
-     * dispatches a `POST`/`PUT` upload after a file pick. Immediately creates or updates the
-     * single unified card keyed by `(webviewId, pickedFileId)` in Rust SQLite WAL so the upload
-     * ALWAYS appears in the Uploads tab even if JS hooks miss a worker or custom stream.
+     * Thin JNI pass-through forwarding raw HTTP `POST`/`PUT`/`PATCH` request metadata observed
+     * from `WebViewClient.shouldInterceptRequest` or `ServiceWorkerClient.shouldInterceptRequest`
+     * straight into Rust `putair_observe_http_upload`.
+     *
+     * ALL URL/host/header classification, thumbnail/analytics filtering, TUS `Upload-Offset` /
+     * `Content-Range` parsing, omitted `Content-Length` handling, and `(webview_id, picked_file_id)`
+     * 1-file deduplication execute exclusively inside Rust (`rust_core/src/upload_engine.rs`).
      */
-    fun onNativeUploadRequestObserved(
+    fun observeHttpUpload(
         webviewId: String,
-        url: String,
         method: String,
+        url: String,
         contentLength: Long,
-        contentRange: String
+        contentType: String,
+        contentRange: String,
+        uploadOffset: Long
     ): String? {
         val cleanWvid = webviewId.trim()
-        if (cleanWvid.isEmpty() || url.isBlank()) return null
-        val safeLen = contentLength.coerceAtLeast(0L)
+        if (url.isBlank()) return null
         val cleanMethod = method.trim().ifBlank { "POST" }.uppercase()
         val now = System.currentTimeMillis()
-
-        markJsSessionStarting(cleanWvid)
-        val prevLog = lastNativeObservedLogMs[cleanWvid] ?: 0L
-        if (prevLog == 0L || (now - prevLog) >= 2_000L) {
-            lastNativeObservedLogMs[cleanWvid] = now
-            Log.i(
-                "PutAirUpload",
-                "native_observed wvid=$cleanWvid method=$cleanMethod len=$safeLen range=${contentRange.ifBlank { "-" }} url=${url.take(120)}"
-            )
-        }
 
         if (!isNativeLoaded) {
             val meta = getLatestPickedFileMeta(cleanWvid) ?: return null
@@ -1133,8 +1162,17 @@ object NativeBridge {
                 rec.status != "CANCELLED" && rec.parentSessionId == sessKey
             }
             val parsedRange = parseContentRangePreview(contentRange)
+            val safeLen = contentLength.coerceAtLeast(0L)
+            val safeOffset = uploadOffset.coerceAtLeast(0L)
             val total = maxOf(existing?.totalBytes ?: 0L, meta.sizeBytes, parsedRange?.third ?: 0L, safeLen)
-            val monotonicUploaded = maxOf(existing?.uploadedBytes ?: 0L, parsedRange?.first ?: 0L).coerceAtMost(total)
+            val monotonicUploaded = maxOf(
+                existing?.uploadedBytes ?: 0L,
+                parsedRange?.first ?: 0L,
+                safeOffset
+            ).coerceAtMost(total)
+            if (cleanWvid.isNotEmpty()) {
+                markJsSessionStarting(cleanWvid)
+            }
             if (existing != null) {
                 val updated = existing.copy(
                     status = if (existing.status == "COMPLETED") existing.status else "ACTIVE",
@@ -1174,24 +1212,58 @@ object NativeBridge {
         }
 
         val respRaw = runCatching {
-            putair_on_native_upload_observed(
+            putair_observe_http_upload(
                 cleanWvid,
-                url,
                 cleanMethod,
-                safeLen,
-                contentRange
+                url,
+                contentLength,
+                contentType,
+                contentRange,
+                uploadOffset
             )
         }.getOrDefault("")
-        val obj = runCatching { JSONObject(respRaw) }.getOrNull()
-        val uploadId = obj?.optString("upload_id")?.takeIf { it.isNotEmpty() }
-        if (uploadId != null) {
-            val isNewCard = _uploads.value.none { it.id == uploadId }
-            if (isNewCard) {
-                scope.launch { refreshHistoryFromNative() }
-            }
+        val obj = runCatching { JSONObject(respRaw) }.getOrNull() ?: return null
+        if (obj.optBoolean("ignored", false)) {
+            return null
+        }
+        val uploadId = obj.optString("upload_id").takeIf { it.isNotEmpty() } ?: return null
+        val ownerWvid = cleanWvid.ifEmpty {
+            _uploads.value.firstOrNull { it.id == uploadId }?.webviewId.orEmpty()
+        }
+        if (ownerWvid.isNotEmpty()) {
+            markJsSessionStarting(ownerWvid)
+        }
+        val logKey = ownerWvid.ifEmpty { uploadId }
+        val prevLog = lastNativeObservedLogMs[logKey] ?: 0L
+        if (prevLog == 0L || (now - prevLog) >= 2_000L) {
+            lastNativeObservedLogMs[logKey] = now
+            Log.i(
+                "PutAirUpload",
+                "native_observed id=$uploadId wvid=${ownerWvid.ifEmpty { "sw" }} method=$cleanMethod len=$contentLength offset=$uploadOffset range=${contentRange.ifBlank { "-" }} url=${url.take(120)}"
+            )
+        }
+        val isNewCard = _uploads.value.none { it.id == uploadId }
+        if (isNewCard) {
+            scope.launch { refreshHistoryFromNative() }
         }
         return uploadId
     }
+
+    fun onNativeUploadRequestObserved(
+        webviewId: String,
+        url: String,
+        method: String,
+        contentLength: Long,
+        contentRange: String
+    ): String? = observeHttpUpload(
+        webviewId = webviewId,
+        method = method,
+        url = url,
+        contentLength = contentLength,
+        contentType = "",
+        contentRange = contentRange,
+        uploadOffset = -1L
+    )
 
     private fun parseContentRangePreview(raw: String): Triple<Long, Long, Long>? {
         val trimmed = raw.trim()
