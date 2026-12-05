@@ -207,6 +207,29 @@ impl AdblockEngine {
             return Some("presigned_upload_url");
         }
 
+        // 3b. First-party Mega sibling/storage domains & SpaceByte storage subdomains:
+        //     Never allow third-party filter lists to block Mega WebWorkers, API, or encrypted
+        //     userstorage chunk uploads even when Referrer-Policy omits source_url.
+        let path_lower = parsed.path().to_ascii_lowercase();
+        let is_explicit_ad_path = path_lower.contains("/ads/")
+            || path_lower.contains("/adserver")
+            || path_lower.contains("/doubleclick")
+            || path_lower.contains("/pagead");
+        if !is_explicit_ad_path
+            && (host == "mega.nz"
+                || host.ends_with(".mega.nz")
+                || host == "mega.co.nz"
+                || host.ends_with(".mega.co.nz")
+                || host == "mega.io"
+                || host.ends_with(".mega.io")
+                || host == "spacebyte.in"
+                || host.ends_with(".spacebyte.in")
+                || host == "spacebyte.cloud"
+                || host.ends_with(".spacebyte.cloud"))
+        {
+            return Some("first_party_cloud_storage_allowlist");
+        }
+
         // 4. First-party / same-site & WebWorker / WASM / auth safety:
         //    Never block same-site scripts, WASM crypto modules, WebWorkers, or SSO endpoints
         //    (e.g., account.proton.me <-> drive.proton.me, *.protonmail.com, mega.nz, drive.google.com)

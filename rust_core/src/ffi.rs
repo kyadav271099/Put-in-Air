@@ -716,6 +716,56 @@ pub unsafe extern "C" fn putair_register_picked_file(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_clear_picked_file(webview_id: *const c_char) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let wvid = cstr_to_string(webview_id);
+        if core.uploader.clear_picked_file(&wvid) {
+            0
+        } else {
+            1
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_has_pending_picked_file_for_webview(
+    webview_id: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return false;
+        };
+        let wvid = cstr_to_string(webview_id);
+        core.uploader.has_pending_picked_file_for_webview(&wvid)
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_set_webview_host(
+    webview_id: *const c_char,
+    host: *const c_char,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let wvid = cstr_to_string(webview_id);
+        let h = cstr_to_string(host);
+        if core.uploader.set_webview_host(&wvid, &h) {
+            0
+        } else {
+            -2
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_free_string(ptr_in: *mut c_char) {
     let _ = catch_unwind(|| {
         if !ptr_in.is_null() {

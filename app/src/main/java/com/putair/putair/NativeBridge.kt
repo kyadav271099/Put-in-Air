@@ -287,6 +287,9 @@ object NativeBridge {
         fileName: String,
         totalBytes: Long
     ): Int
+    private external fun putair_clear_picked_file(webviewId: String): Int
+    private external fun putair_has_pending_picked_file_for_webview(webviewId: String): Boolean
+    private external fun putair_set_webview_host(webviewId: String, host: String): Int
     private external fun putair_notify_session_heartbeat(
         webviewId: String,
         sessionId: String,
@@ -1292,6 +1295,7 @@ object NativeBridge {
         fileSizeBytes: Long
     ) {
         val cleanWvid = webviewId.trim()
+        if (cleanWvid.isEmpty()) return
         val cleanPid = pickedFileId.trim().ifEmpty { UUID.randomUUID().toString() }
         val cleanName = fileName.trim()
         val safeSize = fileSizeBytes.coerceAtLeast(0L)
@@ -1303,33 +1307,74 @@ object NativeBridge {
             sizeBytes = safeSize,
             timestampMs = now
         )
-        if (cleanWvid.isNotEmpty()) {
-            pickedFilesByWebView[cleanWvid] = meta
-        }
-        pickedFilesByWebView[""] = meta
+        pickedFilesByWebView[cleanWvid] = meta
         if (isNativeLoaded) {
             runCatching { putair_register_picked_file(cleanWvid, cleanPid, cleanName, safeSize) }
         }
     }
 
-    fun getLatestPickedFileMeta(webviewId: String): PickedFileMeta? {
-        val now = System.currentTimeMillis()
+    /**
+     * Immediately clears any pending picked file bound to [webviewId] in both Kotlin and Rust
+     * (e.g., on cross-origin navigation when no upload is active, or on upload completion).
+     */
+    fun clearPickedFile(webviewId: String) {
         val cleanWvid = webviewId.trim()
-        val entry = (if (cleanWvid.isNotEmpty()) pickedFilesByWebView[cleanWvid] else null)
-            ?: pickedFilesByWebView[""]
-        return if (entry != null && (now - entry.timestampMs) <= 30L * 60L * 1000L) {
+        if (cleanWvid.isEmpty()) return
+        pickedFilesByWebView.remove(cleanWvid)
+        if (isNativeLoaded) {
+            runCatching { putair_clear_picked_file(cleanWvid) }
+        }
+    }
+
+    /**
+     * Records the current normalized host for [webviewId] in Rust so Gate 4 rejects any
+     * cross-origin requests if the tab navigates away from the file-picker origin host.
+     */
+    fun setWebViewHost(webviewId: String, hostOrUrl: String) {
+        val cleanWvid = webviewId.trim()
+        val host = normalizeHost(hostOrUrl)
+        if (cleanWvid.isEmpty() || host.isEmpty()) return
+        if (isNativeLoaded) {
+            runCatching { putair_set_webview_host(cleanWvid, host) }
+        }
+    }
+
+    fun getLatestPickedFileMeta(webviewId: String): PickedFileMeta? {
+        val cleanWvid = webviewId.trim()
+        if (cleanWvid.isEmpty()) return null
+        val entry = pickedFilesByWebView[cleanWvid] ?: return null
+        val now = System.currentTimeMillis()
+        return if ((now - entry.timestampMs) <= 3L * 60L * 1000L) {
             entry
         } else {
+            pickedFilesByWebView.remove(cleanWvid, entry)
             null
         }
     }
 
-    fun hasFreshPickedFile(webviewId: String, maxAgeMs: Long = 30L * 60L * 1000L): Boolean {
+    fun hasFreshPickedFile(webviewId: String, maxAgeMs: Long = 3L * 60L * 1000L): Boolean {
         val meta = getLatestPickedFileMeta(webviewId) ?: return false
         return (System.currentTimeMillis() - meta.timestampMs) <= maxAgeMs
     }
 
-    fun hasPickedFile(webviewId: String): Boolean = hasFreshPickedFile(webviewId)
+    /**
+     * Authoritative per-WebView gate for `WebViewClient.shouldInterceptRequest`.
+     * Fast-rejects globally via C++20 lock-free atomic when zero picked files exist anywhere,
+     * then queries Rust `putair_has_pending_picked_file_for_webview(webviewId)` for exact
+     * per-WebView ownership so other tabs (e.g. DuckDuckGo) NEVER invoke `observeHttpUpload`.
+     */
+    fun hasPendingPickedFileForWebView(webviewId: String): Boolean {
+        val cleanWvid = webviewId.trim()
+        if (cleanWvid.isEmpty()) return false
+        if (isNativeLoaded) {
+            if (!hasPendingPickedFile()) return false
+            return runCatching { putair_has_pending_picked_file_for_webview(cleanWvid) }
+                .getOrDefault(false)
+        }
+        return hasFreshPickedFile(cleanWvid)
+    }
+
+    fun hasPickedFile(webviewId: String): Boolean = hasPendingPickedFileForWebView(webviewId)
 
     fun getLatestPickedFile(webviewId: String): Pair<String, Long>? {
         val meta = getLatestPickedFileMeta(webviewId) ?: return null
@@ -1696,6 +1741,9 @@ object NativeBridge {
                     _jsReplayEvents.tryEmit(JsReplayEvent(wvid, reqId, jsMsg))
                 }
                 if (sessionCompleted) {
+                    if (wvid.isNotEmpty()) {
+                        pickedFilesByWebView.remove(wvid)
+                    }
                     scope.launch { refreshHistoryFromNative() }
                 }
             }
@@ -1703,6 +1751,9 @@ object NativeBridge {
             "error" -> {
                 val wvid = obj.optString("webview_id")
                 val reqId = obj.optString("request_id")
+                if (wvid.isNotEmpty()) {
+                    pickedFilesByWebView.remove(wvid)
+                }
                 if (reqId.isNotEmpty()) {
                     val jsMsg = JSONObject()
                         .put("requestId", reqId)
@@ -1717,6 +1768,7 @@ object NativeBridge {
             "WEBVIEW_SESSION_DONE" -> {
                 val wvid = obj.optString("webview_id")
                 if (wvid.isNotEmpty()) {
+                    pickedFilesByWebView.remove(wvid)
                     webviewJsHeartbeats.remove(wvid)
                     parkedWebViewIdsLocal.remove(wvid)
                     recomputeTotalWebActiveCount()
@@ -1738,10 +1790,17 @@ object NativeBridge {
                 if (id.isNotEmpty()) {
                     when (status) {
                         "DELETED", "CANCELLED" -> {
+                            val removed = _uploads.value.firstOrNull { it.id == id }
+                            if (!removed?.webviewId.isNullOrEmpty()) {
+                                pickedFilesByWebView.remove(removed!!.webviewId)
+                            }
                             _uploads.update { list -> list.filterNot { it.id == id } }
                         }
                         "COMPLETED" -> {
                             val finished = _uploads.value.firstOrNull { it.id == id }
+                            if (!finished?.webviewId.isNullOrEmpty()) {
+                                pickedFilesByWebView.remove(finished!!.webviewId)
+                            }
                             val fullBytes = maxOf(finished?.uploadedBytes ?: 0L, finished?.totalBytes ?: 0L)
                             Log.i(
                                 "PutAirUpload",
@@ -1766,6 +1825,9 @@ object NativeBridge {
                         }
                         "FAILED" -> {
                             val failed = _uploads.value.firstOrNull { it.id == id }
+                            if (!failed?.webviewId.isNullOrEmpty()) {
+                                pickedFilesByWebView.remove(failed!!.webviewId)
+                            }
                             Log.i(
                                 "PutAirUpload",
                                 "upload_done id=$id wvid=${failed?.webviewId.orEmpty()} status=FAILED uploaded=${failed?.uploadedBytes ?: 0L} total=${failed?.totalBytes ?: 0L}"

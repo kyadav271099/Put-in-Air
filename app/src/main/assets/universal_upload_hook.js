@@ -6,6 +6,7 @@
 
   var BRIDGE_NAME = 'PutAirBridge';
   var SMALL_TEXT_SKIP_BYTES = 16 * 1024; // Only skip tiny < 16 KiB JSON/text when no File/Blob is present
+  var BINARY_OBSERVE_MIN_BYTES = 32 * 1024; // 32 KiB threshold for binary POST/PUT when __putairPickedFile is set
   var BINARY_THRESHOLD_BYTES = 64 * 1024; // 64 KiB baseline threshold for legacy Mode A fallback
   var TWO_MB_BYTES = 2 * 1024 * 1024;
   var HALF_MB_BYTES = 512 * 1024;
@@ -13,6 +14,7 @@
   var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (paced to prevent GC spikes)
   var MAX_CONCURRENT_BLOB_HANDOFFS = 4; // Cap simultaneous Blob.arrayBuffer() handoffs so bursts never spike heap
   var CHUNK_BURST_WINDOW_MS = 120000; // 120s window for multi-chunk / encrypted block bursts
+  var PICKED_FILE_UNSTARTED_TTL_MS = 180 * 1000; // 3-minute expiry for unstarted OS-picked files
   var FILE_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes max retention for active file sessions
   var HEARTBEAT_INTERVAL_MS = 10000; // 10s keep-alive heartbeat pulse for parked WebViews
   var WEBLOCK_NAME = 'putair_active_upload';
@@ -113,6 +115,11 @@
   var hookReadyLogged = false;
   function emitHookReadyOnce() {
     if (hookReadyLogged) return;
+    try {
+      if (window !== window.top) return;
+    } catch (e) {
+      return;
+    }
     var b = getBridge();
     if (b && typeof b.logUploadDebug === 'function') {
       hookReadyLogged = true;
@@ -211,11 +218,39 @@
     return '';
   }
 
+  function getBinaryBufferByteLength(body) {
+    if (!body || typeof body !== 'object') return -1;
+    try {
+      if (typeof ArrayBuffer !== 'undefined') {
+        if (body instanceof ArrayBuffer) return body.byteLength || 0;
+        if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body)) {
+          return body.byteLength || 0;
+        }
+      }
+      if (typeof SharedArrayBuffer !== 'undefined' && body instanceof SharedArrayBuffer) {
+        return body.byteLength || 0;
+      }
+      if (typeof body.byteLength === 'number') {
+        var tag = Object.prototype.toString.call(body);
+        if (tag === '[object ArrayBuffer]' ||
+            tag === '[object SharedArrayBuffer]' ||
+            tag === '[object DataView]' ||
+            /^\[object [A-Za-z0-9]+Array\]$/.test(tag)) {
+          return body.byteLength || 0;
+        }
+      }
+    } catch (e) {}
+    return -1;
+  }
+
   function isMegaUserStorageUrl(absUrl) {
     try {
       var u = new URL(absUrl);
       var host = (u.hostname || '').toLowerCase();
-      return host.indexOf('userstorage.mega.co.nz') >= 0;
+      var path = (u.pathname || '').toLowerCase();
+      return host.indexOf('userstorage.mega.co.nz') >= 0 ||
+        ((host === 'mega.co.nz' || host.endsWith('.mega.co.nz') || host === 'mega.nz' || host.endsWith('.mega.nz')) &&
+          path.indexOf('/ul/') >= 0);
     } catch (e) {
       return false;
     }
@@ -239,6 +274,40 @@
     }
   }
 
+  function isIgnoredTelemetryOrSearchUrl(absUrl) {
+    try {
+      var u = new URL(absUrl);
+      var host = (u.hostname || '').toLowerCase();
+      var path = (u.pathname || '').toLowerCase();
+      if (host === 'duckduckgo.com' || host.endsWith('.duckduckgo.com') ||
+          host.indexOf('google-analytics.com') >= 0 ||
+          host.indexOf('googletagmanager.com') >= 0 ||
+          host.indexOf('cloudflareinsights.com') >= 0 ||
+          host.indexOf('recaptcha') >= 0 ||
+          host.indexOf('razorpay.com') >= 0 ||
+          host.indexOf('sentry.io') >= 0 ||
+          host.indexOf('doubleclick.net') >= 0 ||
+          host.indexOf('unleash') >= 0) {
+        return true;
+      }
+      if (path === '/cs' || path === '/sc' || path === '/wsc' || path.indexOf('/cs/') === 0 ||
+          path.indexOf('/t/perf') >= 0 ||
+          path.indexOf('/t/webvitals') >= 0 ||
+          path.indexOf('/t/apss_') >= 0 ||
+          path.indexOf('/t/atbsi_') >= 0 ||
+          path.indexOf('/t/tqpae') >= 0 ||
+          path.indexOf('/telemetry') >= 0 ||
+          path.indexOf('/metrics') >= 0 ||
+          path.indexOf('/analytics') >= 0 ||
+          path.indexOf('/beacon') >= 0 ||
+          path.indexOf('/csp-report') >= 0 ||
+          path === '/ping' || path === '/log') {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function isCloudStorageUploadUrl(absUrl) {
     try {
       var u = new URL(absUrl);
@@ -249,6 +318,8 @@
         return false;
       }
       if (host.indexOf('userstorage.mega.co.nz') >= 0 ||
+          host === 'storage.spacebyte.cloud' ||
+          host.endsWith('.spacebyte.cloud') ||
           host.indexOf('storage.proton.me') >= 0 ||
           host.indexOf('r2.cloudflarestorage.com') >= 0 ||
           host.indexOf('amazonaws.com') >= 0 ||
@@ -265,7 +336,7 @@
           search.indexOf('uploadid=') >= 0) {
         return true;
       }
-      if (path.indexOf('/ul/') >= 0 || path.indexOf('/storage/blocks') >= 0) {
+      if (path.indexOf('/ul/') >= 0 || path.indexOf('/storage/blocks') >= 0 || path.indexOf('/tus/') >= 0) {
         return true;
       }
     } catch (e) {}
@@ -414,7 +485,8 @@
         return true;
       }
       // SpaceByte direct & presigned uploads
-      if (host === 'spacebyte.in' || host.endsWith('.spacebyte.in')) {
+      if (host === 'spacebyte.in' || host.endsWith('.spacebyte.in') ||
+          host === 'spacebyte.cloud' || host.endsWith('.spacebyte.cloud')) {
         return true;
       }
       // Proton Drive encrypted block storage
@@ -457,7 +529,7 @@
     if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
       return null;
     }
-    if (isThumbnailOrPreviewUrl(absUrl)) return null;
+    if (isIgnoredTelemetryOrSearchUrl(absUrl) || isThumbnailOrPreviewUrl(absUrl)) return null;
 
     var reqCt = getHeaderCaseInsensitive(headersMap, 'content-type');
     var isApiEndpoint = isSmallAuthOrApiEndpoint(absUrl, headersMap);
@@ -515,9 +587,8 @@
       bodyName = hasExplicitFile ? String(body.name || '') : '';
       sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
       isBinaryLike = !bodyMime || bodyMime.indexOf('application/octet-stream') === 0;
-    } else if (typeof ArrayBuffer !== 'undefined' &&
-               (body instanceof ArrayBuffer || (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body)))) {
-      bodySize = body.byteLength || 0;
+    } else if (getBinaryBufferByteLength(body) >= 0) {
+      bodySize = getBinaryBufferByteLength(body);
       bodyMime = reqCt || 'application/octet-stream';
       bodyName = '';
       isBinaryLike = true;
@@ -654,12 +725,37 @@
     } catch (e) {}
   }
 
+  function clearPickedFileState() {
+    try {
+      window.__putairPickedFile = null;
+      window.__putairPickedFiles = null;
+    } catch (e) {}
+    try {
+      fileSessions = fileSessions.filter(function (s) {
+        return s && (activeInFlightBySession[s.sessionId] || 0) > 0;
+      });
+    } catch (e) {}
+  }
+
+  defineSafeMethod(window, '__putairClearPickedFile', clearPickedFileState);
+
+  try {
+    window.addEventListener('beforeunload', clearPickedFileState);
+    window.addEventListener('pagehide', clearPickedFileState);
+  } catch (e) {}
+
   function getFreshOsPickedFile() {
     try {
       var pf = window.__putairPickedFile;
       if (!pf || typeof pf !== 'object') return null;
       var ts = Number(pf.ts || 0);
-      if (ts > 0 && (Date.now() - ts) > FILE_SESSION_TTL_MS) return null;
+      var maxAge = (activeUploadsTotal > 0 || computeTotalActiveCount() > 0)
+        ? FILE_SESSION_TTL_MS
+        : PICKED_FILE_UNSTARTED_TTL_MS;
+      if (ts > 0 && (Date.now() - ts) > maxAge) {
+        window.__putairPickedFile = null;
+        return null;
+      }
       var name = String(pf.name || '').trim();
       var size = Number(pf.size || 0);
       if (!name && size <= 0) return null;
@@ -1936,7 +2032,11 @@
       }
 
       delete pendingRequests[msg.requestId];
-      markChunkFinished(entry.sessionId, entry.isChunk, msg.event === 'error' || msg.sessionCompleted === true);
+      var terminalDone = msg.event === 'error' || msg.sessionCompleted === true;
+      markChunkFinished(entry.sessionId, entry.isChunk, terminalDone);
+      if (terminalDone) {
+        clearPickedFileState();
+      }
 
       if (msg.event === 'complete') {
         if (entry.type === 'fetch') {
@@ -2125,22 +2225,31 @@
         return Reflect.apply(origXhrSend, xhr, arguments);
       }
 
-      var shouldInspect =
-        (typeof FormData !== 'undefined' && body instanceof FormData) ||
-        (typeof File !== 'undefined' && body instanceof File) ||
-        (typeof Blob !== 'undefined' && body instanceof Blob) ||
-        (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || (ArrayBuffer.isView && ArrayBuffer.isView(body))));
+      var binaryLen = getBinaryBufferByteLength(body);
+      var isBlobOrFile = (typeof File !== 'undefined' && body instanceof File) ||
+        (typeof Blob !== 'undefined' && body instanceof Blob);
+      var isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+      var isMegaUrl = isMegaUserStorageUrl(absUrl);
+      var rawBodyLen = binaryLen >= 0 ? binaryLen : (isBlobOrFile ? (body.size || 0) : 0);
+      var hasExplicitBinaryWithPicked = (binaryLen >= BINARY_OBSERVE_MIN_BYTES ||
+        (isBlobOrFile && rawBodyLen >= BINARY_OBSERVE_MIN_BYTES)) &&
+        (method === 'POST' || method === 'PUT') &&
+        !!getFreshOsPickedFile();
 
-      if (!shouldInspect) {
+      var shouldInspect = isFormData || isBlobOrFile || binaryLen >= 0 || isMegaUrl;
+
+      if (!shouldInspect || isIgnoredTelemetryOrSearchUrl(absUrl)) {
         return Reflect.apply(origXhrSend, xhr, arguments);
       }
 
       // MODE B: Observed Native XHR for ALL POST/PUT/PATCH binary, TUS, presigned & file streams
-      // (Mega.nz *.userstorage.mega.co.nz, SpaceByte, Proton Drive, S3/R2/GCS/B2, TUS PATCH, etc.).
-      // Streams directly via Chromium with live upload.onprogress deltas into PutAirBridge -> Rust/C++20.
-      var obs = inspectObservedUploadBody(body, headersMap, absUrl, method);
+      // (Mega.nz *.userstorage.mega.co.nz/ul/..., SpaceByte, Proton Drive, S3/R2/GCS/B2, TUS PATCH, etc.).
+      // Streams directly via Chromium with live upload.onprogress deltas into PutAirBridge -> Rust/C++20
+      // without blocking or altering the site's native request/response.
+      var obs = inspectObservedUploadBody(body, headersMap, absUrl, method, isMegaUrl ? Math.max(rawBodyLen, 1) : 0);
       if (obs && (shouldUseObservedNativeMode(absUrl, method, headersMap) ||
-                  obs.isMegaUrl || obs.isChunked || obs.bodySize >= SMALL_TEXT_SKIP_BYTES ||
+                  obs.isMegaUrl || isMegaUrl || hasExplicitBinaryWithPicked ||
+                  obs.isChunked || obs.bodySize >= SMALL_TEXT_SKIP_BYTES ||
                   isCloudStorageUploadUrl(absUrl) || hasFreshPickedFile())) {
         obs.absUrl = absUrl;
         var lastReportedLoaded = 0;
@@ -2150,7 +2259,7 @@
         logUploadDebugOnce(
           bridge,
           'xhr_' + obs.sessionKey,
-          'js_upload_seen|' + method + '|' + absUrl.slice(0, 140) + '|' + obs.bodySize
+          'js_upload_seen|XHR|' + method + '|' + absUrl.slice(0, 140) + '|' + obs.bodySize
         );
         markChunkStarted(obs.sessionKey, true);
         reportExternalProgressSafe(bridge, obs, 0, false, false);
@@ -2179,15 +2288,31 @@
             var remaining = Math.max(0, obs.bodySize - lastReportedLoaded);
             if (ok) {
               var respIsMegaDone = false;
-              if (obs.isMegaUrl && (!xhr.responseType || xhr.responseType === 'text')) {
-                try { respIsMegaDone = isMegaFinalHandleResponse(xhr.responseText); } catch (e) {}
+              if (obs.isMegaUrl) {
+                try {
+                  if (!xhr.responseType || xhr.responseType === 'text') {
+                    respIsMegaDone = isMegaFinalHandleResponse(xhr.responseText);
+                  } else if (xhr.responseType === 'arraybuffer' && xhr.response &&
+                             xhr.response.byteLength >= 20 && xhr.response.byteLength <= 128) {
+                    var bytes = new Uint8Array(xhr.response);
+                    var ascii = '';
+                    for (var bi = 0; bi < bytes.length; bi++) {
+                      ascii += String.fromCharCode(bytes[bi]);
+                    }
+                    respIsMegaDone = isMegaFinalHandleResponse(ascii);
+                  }
+                } catch (e) {}
               }
               var isDone = obs.isSingleShot || respIsMegaDone;
               reportExternalProgressSafe(bridge, obs, remaining, isDone, false);
               markChunkFinished(obs.sessionKey, true, isDone);
+              if (isDone) {
+                clearPickedFileState();
+              }
             } else {
               reportExternalProgressSafe(bridge, obs, 0, false, true);
               markChunkFinished(obs.sessionKey, true, true);
+              clearPickedFileState();
             }
           } catch (e) {
             markChunkFinished(obs.sessionKey, true, false);
@@ -2199,6 +2324,7 @@
           finalized = true;
           reportExternalProgressSafe(bridge, obs, 0, false, true);
           markChunkFinished(obs.sessionKey, true, true);
+          clearPickedFileState();
         });
 
         xhr.addEventListener('abort', function () {
@@ -2206,6 +2332,7 @@
           finalized = true;
           reportExternalProgressSafe(bridge, obs, 0, false, true);
           markChunkFinished(obs.sessionKey, true, true);
+          clearPickedFileState();
         });
 
         return Reflect.apply(origXhrSend, xhr, arguments);
@@ -2343,6 +2470,7 @@
               var megaDone = isMegaFinalHandleResponse(txt);
               reportExternalProgressSafe(bridge, obs, obs.bodySize, megaDone, false);
               markChunkFinished(obs.sessionKey, true, megaDone);
+              if (megaDone) clearPickedFileState();
             }).catch(function () {
               reportExternalProgressSafe(bridge, obs, obs.bodySize, false, false);
               markChunkFinished(obs.sessionKey, true, false);
@@ -2354,15 +2482,18 @@
         } else {
           reportExternalProgressSafe(bridge, obs, obs.bodySize, obs.isSingleShot, false);
           markChunkFinished(obs.sessionKey, true, obs.isSingleShot);
+          if (obs.isSingleShot) clearPickedFileState();
         }
       } else {
         reportExternalProgressSafe(bridge, obs, 0, false, true);
         markChunkFinished(obs.sessionKey, true, true);
+        clearPickedFileState();
       }
       return resp;
     }, function (err) {
       reportExternalProgressSafe(bridge, obs, 0, false, true);
       markChunkFinished(obs.sessionKey, true, true);
+      clearPickedFileState();
       throw err;
     });
   }
@@ -2461,9 +2592,11 @@
             var isDone = obs.isSingleShot || respIsMegaDone;
             reportExternalProgressSafe(bridge, obs, remaining, isDone, false);
             markChunkFinished(obs.sessionKey, true, isDone);
+            if (isDone) clearPickedFileState();
           } else {
             reportExternalProgressSafe(bridge, obs, 0, false, true);
             markChunkFinished(obs.sessionKey, true, true);
+            clearPickedFileState();
           }
 
           var bodyInit = (status === 204 || status === 205 || status === 304) ? null : xhr.response;
@@ -2484,6 +2617,7 @@
         cleanupSignal();
         reportExternalProgressSafe(bridge, obs, 0, false, true);
         markChunkFinished(obs.sessionKey, true, true);
+        clearPickedFileState();
         reject(new TypeError('Failed to fetch'));
       });
 
@@ -2493,6 +2627,7 @@
         cleanupSignal();
         reportExternalProgressSafe(bridge, obs, 0, false, true);
         markChunkFinished(obs.sessionKey, true, true);
+        clearPickedFileState();
         reject(new TypeError('Failed to fetch'));
       });
 
@@ -2502,6 +2637,7 @@
         cleanupSignal();
         reportExternalProgressSafe(bridge, obs, 0, false, true);
         markChunkFinished(obs.sessionKey, true, true);
+        clearPickedFileState();
         reject(new DOMException('The user aborted a request.', 'AbortError'));
       });
 
@@ -2538,7 +2674,8 @@
         'GET'
       ).toUpperCase();
 
-      if (!isHttpUrl(absUrl) || !isUploadMethod(method) || isThumbnailOrPreviewUrl(absUrl)) {
+      if (!isHttpUrl(absUrl) || !isUploadMethod(method) ||
+          isIgnoredTelemetryOrSearchUrl(absUrl) || isThumbnailOrPreviewUrl(absUrl)) {
         return Reflect.apply(origFetch, this, arguments);
       }
 
@@ -2553,13 +2690,16 @@
 
       // Universal Fetch-via-XHR real-time upload streaming for ALL binary/file/TUS POST/PUT/PATCH
       // uploads (File, Blob, FormData with File/Blob, ArrayBuffer, ArrayBufferView).
-      // Falls back seamlessly to origFetch for no-cors, same-origin omit, or ReadableStream.
+      // For Mega userstorage, observe directly via origFetch so request/response remain 100% native.
       if (body && !(typeof ReadableStream !== 'undefined' && body instanceof ReadableStream)) {
-        var obsFetch = inspectObservedUploadBody(body, mergedHeaders, absUrl, method);
+        var isMegaFetch = isMegaUserStorageUrl(absUrl);
+        var binFetchLen = getBinaryBufferByteLength(body);
+        var obsFetch = inspectObservedUploadBody(body, mergedHeaders, absUrl, method, isMegaFetch ? Math.max(binFetchLen, 1) : 0);
         if (obsFetch) {
           obsFetch.absUrl = absUrl;
           obsFetch.credentials = fetchCreds;
-          var canUseXhr = fetchMode !== 'no-cors' &&
+          var canUseXhr = !isMegaFetch &&
+            fetchMode !== 'no-cors' &&
             !(fetchCreds === 'omit' && isSameOriginUrl(absUrl));
           if (canUseXhr) {
             return executeObservedFetchViaXhr(

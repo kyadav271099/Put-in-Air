@@ -144,6 +144,9 @@ int32_t putair_register_picked_file(
     const char* file_name,
     uint64_t total_bytes
 );
+int32_t putair_clear_picked_file(const char* webview_id);
+bool putair_has_pending_picked_file_for_webview(const char* webview_id);
+int32_t putair_set_webview_host(const char* webview_id, const char* host);
 int32_t putair_notify_session_heartbeat(
     const char* webview_id,
     const char* session_id,

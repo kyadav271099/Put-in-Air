@@ -222,9 +222,19 @@ class WebViewHolder(private val appContext: Context) {
                 }
             }
         }
-        // Immediately destroy parked background WebViews once Rust reports WEBVIEW_SESSION_DONE
+        // Immediately clear JS picked-file state and destroy parked background WebViews once Rust reports WEBVIEW_SESSION_DONE
         scope.launch {
             NativeBridge.webviewSessionDoneEvents.collect { doneWebViewId ->
+                findManagedWebViewById(doneWebViewId)?.webView?.let { wv ->
+                    wv.post {
+                        runCatching {
+                            wv.evaluateJavascript(
+                                "if(typeof window.__putairClearPickedFile==='function'){window.__putairClearPickedFile();}else{window.__putairPickedFile=null;window.__putairPickedFiles=null;}",
+                                null
+                            )
+                        }
+                    }
+                }
                 reclaimParkedWebView(doneWebViewId)
             }
         }
@@ -374,7 +384,14 @@ class WebViewHolder(private val appContext: Context) {
             ?: lastFileChooserWebViewId?.takeIf { it.isNotBlank() }
             ?: _activeWebView.value?.webviewId.orEmpty()
 
+        val originHost = findManagedWebViewById(targetWvid)?.let { managed ->
+            managed.currentHost.ifBlank { NativeBridge.normalizeHost(managed.lastObservedUrl) }
+        }.orEmpty()
+
         ioScope.launch {
+            if (originHost.isNotEmpty()) {
+                NativeBridge.setWebViewHost(targetWvid, originHost)
+            }
             val metas = ArrayList<RegisteredFile>(uris.size)
             for (uri in uris) {
                 runCatching {
@@ -482,6 +499,16 @@ class WebViewHolder(private val appContext: Context) {
         val targetManaged = if (hasActiveJs && (isDifferentHost || isDifferentUrl) && current != null) {
             parkAndSwapForegroundWebView(current)
         } else {
+            if (!hasActiveJs && isDifferentHost && current != null) {
+                val clearedWvid = current.webviewId
+                ioScope.launch { NativeBridge.clearPickedFile(clearedWvid) }
+                runCatching {
+                    current.webView.evaluateJavascript(
+                        "if(typeof window.__putairClearPickedFile==='function'){window.__putairClearPickedFile();}else{window.__putairPickedFile=null;window.__putairPickedFiles=null;}",
+                        null
+                    )
+                }
+            }
             getOrCreateManagedWebView()
         }
 
@@ -492,6 +519,10 @@ class WebViewHolder(private val appContext: Context) {
         targetManaged.currentHost = targetHost
         targetManaged.lastObservedUrl = clean
         targetManaged.lastActivityMs = System.currentTimeMillis()
+        if (targetHost.isNotEmpty()) {
+            val boundId = targetManaged.webviewId
+            ioScope.launch { NativeBridge.setWebViewHost(boundId, targetHost) }
+        }
         currentFaviconBitmap = null
 
         _uiState.update {
@@ -1019,7 +1050,12 @@ class WebViewHolder(private val appContext: Context) {
         if (method != "POST" && method != "PUT" && method != "PATCH") {
             return false
         }
-        if (!NativeBridge.hasPendingPickedFile()) {
+        val hasPending = if (webviewId.isNotEmpty()) {
+            NativeBridge.hasPendingPickedFileForWebView(webviewId)
+        } else {
+            NativeBridge.hasPendingPickedFile()
+        }
+        if (!hasPending) {
             return false
         }
         val url = request.url?.toString() ?: return false
@@ -1623,6 +1659,24 @@ class WebViewHolder(private val appContext: Context) {
                 }
                 if (favicon != null && _activeWebView.value?.webviewId == managed.webviewId) {
                     currentFaviconBitmap = favicon
+                }
+                val prevHost = managed.currentHost
+                val newHost = NativeBridge.normalizeHost(url.orEmpty())
+                if (newHost.isNotEmpty()) {
+                    ioScope.launch { NativeBridge.setWebViewHost(managed.webviewId, newHost) }
+                }
+                if (prevHost.isNotEmpty() &&
+                    newHost.isNotEmpty() &&
+                    !prevHost.equals(newHost, ignoreCase = true) &&
+                    !NativeBridge.isJsSessionActive(managed.webviewId)
+                ) {
+                    ioScope.launch { NativeBridge.clearPickedFile(managed.webviewId) }
+                    runCatching {
+                        view?.evaluateJavascript(
+                            "if(typeof window.__putairClearPickedFile==='function'){window.__putairClearPickedFile();}else{window.__putairPickedFile=null;window.__putairPickedFiles=null;}",
+                            null
+                        )
+                    }
                 }
                 syncNavigationState(managed = managed, url = url, isLoading = true, progress = 15)
                 if (!url.isNullOrBlank()) {

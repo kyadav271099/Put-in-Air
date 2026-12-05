@@ -280,17 +280,27 @@ impl HistoryDb {
         Ok(db)
     }
 
-    /// Removes any synthetic Background Proof Test or localhost loopback test rows
-    /// from `upload_history`.
+    /// Removes any synthetic Background Proof Test, localhost loopback test rows,
+    /// leftover fake analytics/beacon cards, and stale 0-byte stuck cards from `upload_history`.
     pub fn purge_synthetic_test_records(&self) -> rusqlite::Result<usize> {
         let conn = self.conn.lock();
+        let stale_cutoff_ms = Self::now_ms().saturating_sub(180_000);
         conn.execute(
             "DELETE FROM upload_history
              WHERE file_name LIKE 'bg_proof_%'
                 OR file_name LIKE 'truncated_%'
                 OR target_url LIKE 'http://127.0.0.1:%'
-                OR target_url LIKE 'http://localhost:%'",
-            [],
+                OR target_url LIKE 'http://localhost:%'
+                OR target_url LIKE '%duckduckgo.com%'
+                OR target_url LIKE '%/t/perf%'
+                OR target_url LIKE '%/t/webvitals%'
+                OR target_url LIKE '%/t/apss_%'
+                OR target_url LIKE '%/t/atbsi_%'
+                OR target_url LIKE '%/t/tqpae%'
+                OR ((status = 'ACTIVE' OR status = 'QUEUED' OR status = 'Uploading')
+                    AND uploaded_bytes = 0
+                    AND created_at_ms < ?1)",
+            params![stale_cutoff_ms],
         )
     }
 

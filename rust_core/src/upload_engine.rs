@@ -11,7 +11,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTEN
 use reqwest::{Body, Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::pin::Pin;
@@ -34,7 +34,8 @@ const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s activ
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 2; // Grace wait after reaching expectedTotalBytes
 const SESSION_IDLE_TIMEOUT_SECS: u64 = 180; // 180s (3 min) incomplete chunk stream idle timeout -> FAILED (NEVER Completed)
 const MIN_COMPLETION_TOLERANCE_BYTES: u64 = 1024; // Floor for 1% framing tolerance
-const PICKED_FILE_TTL_MS: i64 = 30 * 60 * 1000; // 30m TTL for OS-picked file metadata fallback
+const PICKED_FILE_TTL_MS: i64 = 180_000; // 3-minute expiry for unstarted OS-picked file metadata
+const MAX_COMPLETED_PICKED_IDS: usize = 100; // Bounded FIFO set of terminal picked_file_ids
 
 pub type FdReadFn = extern "C" fn(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64;
 pub type FdCloseFn = extern "C" fn(fd: i32);
@@ -698,8 +699,13 @@ pub struct UploadEngine {
     domain_to_upload_id: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
     /// Active JS chunker heartbeats per `webview_id` -> `(active_count, last_heartbeat_ms)`
     active_js_heartbeats: Arc<Mutex<HashMap<String, (i32, i64)>>>,
-    /// Latest OS-picked file metadata per `webview_id` -> `(picked_file_id, file_name, total_bytes, picked_at_ms)`
-    picked_files_by_webview: Arc<Mutex<HashMap<String, (String, String, u64, i64)>>>,
+    /// Strict per-`webview_id` pending OS-picked file metadata (NEVER shared globally across WebViews)
+    pending_picked_files: Arc<Mutex<HashMap<String, PendingPickedFile>>>,
+    /// Bounded FIFO set (last 100 IDs) of finished/failed/cancelled `picked_file_id`s so trailing
+    /// HTTP pings or later browsing can NEVER resurrect or duplicate a card
+    completed_picked_ids: Arc<Mutex<BoundedIdSet>>,
+    /// Latest normalized page host per `webview_id` for Gate 4 cross-origin hijack protection
+    webview_current_hosts: Arc<Mutex<HashMap<String, String>>>,
     /// Currently parked background WebView IDs (authoritative proof of website switching)
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
@@ -710,6 +716,50 @@ pub struct UploadEngine {
     tor_chunk_semaphore: Arc<Semaphore>,
     /// Pooled Reqwest clients keyed by (is_tor, http1_only, socks_host, socks_port)
     client_pool: Mutex<HashMap<(bool, bool, String, u16), Client>>,
+}
+
+#[derive(Debug, Default)]
+struct BoundedIdSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    fn insert(&mut self, id: String) {
+        if id.is_empty() || !self.set.insert(id.clone()) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_COMPLETED_PICKED_IDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        !id.is_empty() && self.set.contains(id)
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.set.remove(id) {
+            self.order.retain(|v| v != id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingPickedFile {
+    picked_file_id: String,
+    file_name: String,
+    total_bytes: u64,
+    origin_host: String,
+    created_at_ms: i64,
 }
 
 impl UploadEngine {
@@ -743,7 +793,9 @@ impl UploadEngine {
             session_key_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             domain_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             active_js_heartbeats: Arc::new(Mutex::new(HashMap::new())),
-            picked_files_by_webview: Arc::new(Mutex::new(HashMap::new())),
+            pending_picked_files: Arc::new(Mutex::new(HashMap::new())),
+            completed_picked_ids: Arc::new(Mutex::new(BoundedIdSet::default())),
+            webview_current_hosts: Arc::new(Mutex::new(HashMap::new())),
             parked_webviews: Arc::new(Mutex::new(HashSet::new())),
             screen_is_off: Arc::new(AtomicBool::new(false)),
             direct_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_DIRECT)),
@@ -752,9 +804,25 @@ impl UploadEngine {
         }
     }
 
+    /// Updates the current normalized host for `webview_id` so Gate 4 can reject cross-origin
+    /// requests after navigating away from the `origin_host` where `file_picked` occurred.
+    pub fn set_webview_host(&self, webview_id: &str, raw_host_or_url: &str) -> bool {
+        let wvid = webview_id.trim();
+        if wvid.is_empty() {
+            return false;
+        }
+        let host = normalize_host(raw_host_or_url);
+        if host.is_empty() {
+            return false;
+        }
+        self.webview_current_hosts
+            .lock()
+            .insert(wvid.to_string(), host);
+        true
+    }
+
     /// Registers the latest OS-layer picked file metadata (`onShowFileChooser` / `ContentResolver`)
-    /// with a unique `picked_file_id` for `webview_id` so detached `<input type="file">` uploads
-    /// (SpaceByte, Mega.nz) strictly bind to 1 card and resolve authoritative filename + byte size.
+    /// strictly keyed by `webview_id` (NEVER globally or shared across WebViews).
     pub fn register_picked_file(
         &self,
         webview_id: &str,
@@ -762,6 +830,10 @@ impl UploadEngine {
         file_name: &str,
         total_bytes: u64,
     ) -> bool {
+        let wvid = webview_id.trim().to_string();
+        if wvid.is_empty() {
+            return false;
+        }
         let clean_name = file_name.trim().to_string();
         let clean_pid = if picked_file_id.trim().is_empty() {
             Uuid::new_v4().to_string()
@@ -771,21 +843,100 @@ impl UploadEngine {
         if clean_name.is_empty() && total_bytes == 0 {
             return false;
         }
-        let wvid = webview_id.trim().to_string();
         let now = HistoryDb::now_ms();
+        let origin_host = self
+            .webview_current_hosts
+            .lock()
+            .get(&wvid)
+            .cloned()
+            .unwrap_or_default();
         {
-            let mut guard = self.picked_files_by_webview.lock();
-            guard.retain(|_, (_, _, _, ts)| now.saturating_sub(*ts) <= PICKED_FILE_TTL_MS);
-            if !wvid.is_empty() {
-                guard.insert(
-                    wvid,
-                    (clean_pid.clone(), clean_name.clone(), total_bytes, now),
-                );
-            }
-            guard.insert(String::new(), (clean_pid, clean_name, total_bytes, now));
+            let active_wvids: HashSet<String> = self
+                .sessions
+                .lock()
+                .values()
+                .map(|s| s.webview_id.clone())
+                .collect();
+            let mut guard = self.pending_picked_files.lock();
+            guard.retain(|k, entry| {
+                active_wvids.contains(k)
+                    || now.saturating_sub(entry.created_at_ms) <= PICKED_FILE_TTL_MS
+            });
+            guard.insert(
+                wvid,
+                PendingPickedFile {
+                    picked_file_id: clean_pid.clone(),
+                    file_name: clean_name,
+                    total_bytes,
+                    origin_host,
+                    created_at_ms: now,
+                },
+            );
         }
+        self.completed_picked_ids.lock().remove(&clean_pid);
         self.sync_native_active_flags();
         true
+    }
+
+    /// Clears pending picked-file metadata for `webview_id` (e.g., when navigating to a new host)
+    /// and immediately refreshes the C++20 lock-free `g_has_pending_picked_file` atomic flag.
+    pub fn clear_picked_file(&self, webview_id: &str) -> bool {
+        let wvid = webview_id.trim();
+        if wvid.is_empty() {
+            return false;
+        }
+        let removed = self.pending_picked_files.lock().remove(wvid).is_some();
+        let has_active_for_wvid = self
+            .sessions
+            .lock()
+            .values()
+            .any(|s| s.webview_id == wvid);
+        if !has_active_for_wvid {
+            self.active_js_heartbeats.lock().remove(wvid);
+        }
+        self.sync_native_active_flags();
+        removed
+    }
+
+    /// Authoritative strict per-`webview_id` check used by `WebViewClient.shouldInterceptRequest`.
+    /// Returns `true` ONLY when `webview_id` has a non-expired, non-completed `PendingPickedFile`
+    /// (NEVER falls back to any other WebView or global slot).
+    pub fn has_pending_picked_file_for_webview(&self, webview_id: &str) -> bool {
+        let wvid = webview_id.trim();
+        if wvid.is_empty() {
+            return false;
+        }
+        let now = HistoryDb::now_ms();
+        let has_active = self
+            .sessions
+            .lock()
+            .values()
+            .any(|s| s.webview_id == wvid);
+        let mut guard = self.pending_picked_files.lock();
+        let Some(entry) = guard.get(wvid) else {
+            return false;
+        };
+        if self.completed_picked_ids.lock().contains(&entry.picked_file_id) {
+            guard.remove(wvid);
+            drop(guard);
+            self.sync_native_active_flags();
+            return false;
+        }
+        if !has_active && now.saturating_sub(entry.created_at_ms) > PICKED_FILE_TTL_MS {
+            guard.remove(wvid);
+            drop(guard);
+            self.sync_native_active_flags();
+            return false;
+        }
+        true
+    }
+
+    fn is_picked_id_completed(&self, picked_file_id: &str, _now_ms: i64) -> bool {
+        let pid = picked_file_id.trim();
+        if pid.is_empty() {
+            return false;
+        }
+        self.completed_picked_ids.lock().contains(pid)
     }
 
     /// Pushes live active-session count and pending picked-file status into C++20
@@ -793,67 +944,142 @@ impl UploadEngine {
     /// never acquire Rust mutexes or block the UI thread.
     fn sync_native_active_flags(&self) {
         let now = HistoryDb::now_ms();
-        let sess_count = self.sessions.lock().len() as u32;
+        let active_wvids: HashSet<String>;
+        let sess_count: u32;
+        {
+            let sessions = self.sessions.lock();
+            sess_count = sessions.len() as u32;
+            active_wvids = sessions.values().map(|s| s.webview_id.clone()).collect();
+        }
         let hb_active = {
-            let hb = self.active_js_heartbeats.lock();
-            hb.values()
-                .filter(|&&(cnt, ts)| cnt > 0 && now.saturating_sub(ts) <= JS_HEARTBEAT_FRESH_MS)
-                .count() as u32
+            let mut hb = self.active_js_heartbeats.lock();
+            hb.retain(|_, &mut (cnt, ts)| {
+                cnt > 0 && now.saturating_sub(ts) <= JS_HEARTBEAT_FRESH_MS
+            });
+            hb.len() as u32
         };
         let active_count = sess_count.max(hb_active);
         let has_pending_picked = {
-            let pf = self.picked_files_by_webview.lock();
-            pf.values()
-                .any(|(_, _, _, ts)| now.saturating_sub(*ts) <= PICKED_FILE_TTL_MS)
+            let completed = self.completed_picked_ids.lock();
+            let mut pf = self.pending_picked_files.lock();
+            pf.retain(|k, entry| {
+                !completed.contains(&entry.picked_file_id)
+                    && (active_wvids.contains(k)
+                        || now.saturating_sub(entry.created_at_ms) <= PICKED_FILE_TTL_MS)
+            });
+            !pf.is_empty()
         };
         (self.telemetry_set_active_flags_cb)(active_count, has_pending_picked);
     }
 
+    /// Resolves a fresh pending OS-picked file STRICTLY for the exact `webview_id`
+    /// (NEVER falls back to another WebView or global slot).
     fn resolve_picked_file_fallback(
         &self,
         webview_id: &str,
         now_ms: i64,
     ) -> Option<(String, String, u64)> {
-        self.resolve_picked_file_with_owner(webview_id, now_ms)
-            .map(|(_, pid, name, size)| (pid, name, size))
-    }
-
-    /// Resolves the latest fresh OS-picked file for `webview_id` (falling back to global `""`
-    /// when invoked from `ServiceWorkerClient.shouldInterceptRequest` where `webview_id` is empty),
-    /// returning `(resolved_webview_id, picked_file_id, file_name, total_bytes)`.
-    fn resolve_picked_file_with_owner(
-        &self,
-        webview_id: &str,
-        now_ms: i64,
-    ) -> Option<(String, String, String, u64)> {
         let wvid = webview_id.trim();
-        let guard = self.picked_files_by_webview.lock();
-        if !wvid.is_empty() {
-            if let Some((pid, name, size, ts)) = guard.get(wvid) {
-                if now_ms.saturating_sub(*ts) <= PICKED_FILE_TTL_MS {
-                    return Some((wvid.to_string(), pid.clone(), name.clone(), *size));
-                }
-            }
-        }
-        let (pid, name, size, ts) = guard.get("")?;
-        if now_ms.saturating_sub(*ts) > PICKED_FILE_TTL_MS {
+        if wvid.is_empty() {
             return None;
         }
-        let owner_wvid = if !wvid.is_empty() {
-            wvid.to_string()
-        } else {
-            guard
-                .iter()
-                .find_map(|(k, (p, _, _, _))| {
-                    if !k.is_empty() && p == pid {
-                        Some(k.clone())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "sw_global".to_string())
-        };
-        Some((owner_wvid, pid.clone(), name.clone(), *size))
+        let has_active = self
+            .sessions
+            .lock()
+            .values()
+            .any(|s| s.webview_id == wvid);
+        let mut guard = self.pending_picked_files.lock();
+        if let Some(entry) = guard.get(wvid) {
+            if self.completed_picked_ids.lock().contains(&entry.picked_file_id) {
+                guard.remove(wvid);
+                drop(guard);
+                self.sync_native_active_flags();
+                return None;
+            }
+            if has_active || now_ms.saturating_sub(entry.created_at_ms) <= PICKED_FILE_TTL_MS {
+                return Some((
+                    entry.picked_file_id.clone(),
+                    entry.file_name.clone(),
+                    entry.total_bytes,
+                ));
+            }
+            guard.remove(wvid);
+            drop(guard);
+            self.sync_native_active_flags();
+        }
+        None
+    }
+
+    /// Gate 1: Resolves pending picked file STRICTLY from `pending_picked_files.get(webview_id)`.
+    /// - When `webview_id` is non-empty: NEVER falls back to another WebView or global slot.
+    ///   Returns `None` if no fresh non-completed `PendingPickedFile` exists for `webview_id`.
+    /// - When `webview_id` is empty (`ServiceWorkerClient`): ONLY resolves if `is_known_storage_url`
+    ///   is true and there is an unambiguous single fresh non-completed pending picked file.
+    /// Returns `(owner_webview_id, picked_file_id, file_name, total_bytes, origin_host)`.
+    fn resolve_observe_owner(
+        &self,
+        webview_id: &str,
+        is_known_storage_url: bool,
+        now_ms: i64,
+    ) -> Option<(String, String, String, u64, String)> {
+        let wvid = webview_id.trim();
+
+        if !wvid.is_empty() {
+            let has_active_for_wvid = self
+                .sessions
+                .lock()
+                .values()
+                .any(|s| s.webview_id == wvid);
+
+            let mut guard = self.pending_picked_files.lock();
+            if let Some(entry) = guard.get(wvid) {
+                if self.completed_picked_ids.lock().contains(&entry.picked_file_id) {
+                    guard.remove(wvid);
+                    drop(guard);
+                    self.sync_native_active_flags();
+                    return None;
+                }
+                let fresh = has_active_for_wvid
+                    || now_ms.saturating_sub(entry.created_at_ms) <= PICKED_FILE_TTL_MS;
+                if fresh {
+                    return Some((
+                        wvid.to_string(),
+                        entry.picked_file_id.clone(),
+                        entry.file_name.clone(),
+                        entry.total_bytes,
+                        entry.origin_host.clone(),
+                    ));
+                }
+                guard.remove(wvid);
+                drop(guard);
+                self.sync_native_active_flags();
+                return None;
+            }
+            return None;
+        }
+
+        // Empty webview_id (ServiceWorkerClient): ONLY bind to explicit binary storage endpoints
+        if !is_known_storage_url {
+            return None;
+        }
+        let completed = self.completed_picked_ids.lock();
+        let mut guard = self.pending_picked_files.lock();
+        guard.retain(|_, entry| {
+            !completed.contains(&entry.picked_file_id)
+                && now_ms.saturating_sub(entry.created_at_ms) <= PICKED_FILE_TTL_MS
+        });
+        if guard.len() == 1 {
+            if let Some((owner_wvid, entry)) = guard.iter().next() {
+                return Some((
+                    owner_wvid.clone(),
+                    entry.picked_file_id.clone(),
+                    entry.file_name.clone(),
+                    entry.total_bytes,
+                    entry.origin_host.clone(),
+                ));
+            }
+        }
+        None
     }
 
     fn telemetry_commit_chunk(
@@ -1565,6 +1791,11 @@ impl UploadEngine {
         } else {
             String::new()
         };
+        if !resolved_picked_file_id.is_empty()
+            && self.is_picked_id_completed(&resolved_picked_file_id, now)
+        {
+            return Err("Upload already completed for picked_file_id".to_string());
+        }
         let sess_key = if !resolved_picked_file_id.is_empty() {
             format!("ext::{}", resolved_picked_file_id)
         } else if !root_domain.is_empty() {
@@ -1929,7 +2160,7 @@ impl UploadEngine {
                 None,
                 None,
             );
-            self.cleanup_session_maps(&session);
+            self.cleanup_session_maps(&session, false);
             self.emit_status_event(&upload_id, "FAILED", &reason);
             self.emit_error_event(&upload_id, &session.webview_id, &sess_key, &reason);
             self.maybe_emit_webview_session_done(&session.webview_id);
@@ -1974,7 +2205,7 @@ impl UploadEngine {
                 None,
                 None,
             );
-            self.cleanup_session_maps(&session);
+            self.cleanup_session_maps(&session, true);
             let ev = serde_json::json!({
                 "type": "complete",
                 "upload_id": upload_id,
@@ -2037,7 +2268,7 @@ impl UploadEngine {
             return Ok(None);
         }
 
-        // 1. All URL/host/thumbnail/analytics/JSON-API filtering lives strictly in Rust
+        // Rule 2: Always reject analytics, telemetry, search beacons, Mega /cs RPC, thumbnails, & JSON/text APIs
         if is_ignored_http_upload_request(
             &http_method,
             &clean_url,
@@ -2049,12 +2280,55 @@ impl UploadEngine {
             return Ok(None);
         }
 
-        // 2. Require a fresh OS-registered picked file (supports both WebView & ServiceWorker)
-        let Some((wvid, picked_id, picked_name, picked_size)) =
-            self.resolve_picked_file_with_owner(webview_id, now)
+        let has_tus_or_range = upload_offset >= 0
+            || !content_range.trim().is_empty()
+            || content_type
+                .to_ascii_lowercase()
+                .contains("offset+octet-stream");
+        let is_known_storage_url = is_known_binary_storage_upload_url(&clean_url);
+
+        // Rule 3: Require positive upload evidence (NEVER let bare POST with len<=0, offset<0,
+        // empty range, and no binary/multipart content-type create a fake card or park a WebView,
+        // unless it targets an explicit binary storage upload endpoint).
+        if !is_candidate_http_upload_request(
+            &http_method,
+            &clean_url,
+            content_length,
+            content_type,
+            has_tus_or_range,
+            is_known_storage_url,
+        ) {
+            return Ok(None);
+        }
+
+        // Gate 1: Exact webview_id ownership — NEVER leak a picked file from another WebView!
+        let Some((wvid, picked_id, picked_name, picked_size, origin_host)) =
+            self.resolve_observe_owner(webview_id, is_known_storage_url, now)
         else {
             return Ok(None);
         };
+
+        // Never resurrect or duplicate a card after its picked_file_id has reached a terminal state
+        if !picked_id.is_empty() && self.is_picked_id_completed(&picked_id, now) {
+            return Ok(None);
+        }
+
+        // Gate 4: No Cross-Origin Hijack — ignore if webview_id's current page host no longer
+        // matches the origin_host where file_picked occurred (unless targeting a recognized
+        // external storage host like storage.spacebyte.cloud, userstorage.mega.co.nz, R2, or S3).
+        if !origin_host.is_empty() && !is_known_storage_url {
+            let current_host = self
+                .webview_current_hosts
+                .lock()
+                .get(&wvid)
+                .cloned()
+                .unwrap_or_default();
+            if !current_host.is_empty()
+                && extract_root_domain(&current_host) != extract_root_domain(&origin_host)
+            {
+                return Ok(None);
+            }
+        }
 
         let positive_cl = if content_length > 0 {
             content_length as u64
@@ -2068,22 +2342,9 @@ impl UploadEngine {
         } else {
             0u64
         };
-        let has_tus_or_range = upload_offset >= 0 || !content_range.trim().is_empty();
+        let mega_url_offset = parse_mega_upload_offset(&clean_url).unwrap_or(0);
 
-        // 3. Handle omitted Content-Length (-1 or 0) cleanly:
-        //    Accept PUT/PATCH, TUS Upload-Offset/Content-Range, binary/multipart/empty Content-Type,
-        //    known upload/storage endpoints, or requests with Content-Length >= 32 KiB.
-        if !is_candidate_http_upload_request(
-            &http_method,
-            &clean_url,
-            content_length,
-            content_type,
-            has_tus_or_range,
-        ) {
-            return Ok(None);
-        }
-
-        let offset_floor = range_start.max(tus_offset);
+        let offset_floor = range_start.max(tus_offset).max(mega_url_offset);
         let expected_total = picked_size
             .max(range_total)
             .max(positive_cl)
@@ -2660,7 +2921,7 @@ impl UploadEngine {
                 ctrl.cancel_token.cancel();
                 ctrl.resume_notify.notify_waiters();
             }
-            self.cleanup_session_maps(&session);
+            self.cleanup_session_maps(&session, false);
         }
 
         // Sweep any residual map references pointing to this upload_id
@@ -2741,18 +3002,40 @@ impl UploadEngine {
         self.session_key_to_upload_id.lock().clear();
         self.domain_to_upload_id.lock().clear();
         self.active_js_heartbeats.lock().clear();
-        self.picked_files_by_webview.lock().clear();
+        self.pending_picked_files.lock().clear();
+        self.completed_picked_ids.lock().clear();
+        self.webview_current_hosts.lock().clear();
         self.parked_webviews.lock().clear();
         self.sync_native_active_flags();
     }
 
-    fn cleanup_session_maps(&self, session: &UploadSessionState) {
+    fn cleanup_session_maps(&self, session: &UploadSessionState, _is_completed: bool) {
         self.sessions.lock().remove(&session.upload_id);
         if !session.picked_file_id.is_empty() {
             let mut pid_map = self.picked_file_to_upload_id.lock();
             let composite = (session.webview_id.clone(), session.picked_file_id.clone());
             if pid_map.get(&composite).map(|s| s.as_str()) == Some(session.upload_id.as_str()) {
                 pid_map.remove(&composite);
+            }
+            // Always record terminal picked_file_id (Completed, Failed, or Cancelled) in bounded
+            // completed_picked_ids (last 100 IDs) so stale pings can never resurrect a dummy card.
+            self.completed_picked_ids
+                .lock()
+                .insert(session.picked_file_id.clone());
+        }
+        // Immediately clear pending_picked_files for this webview_id so subsequent visits to
+        // normal websites (e.g. DuckDuckGo) can NEVER inherit a finished upload's picked file.
+        if !session.webview_id.is_empty() {
+            let mut pending = self.pending_picked_files.lock();
+            let should_remove = pending
+                .get(&session.webview_id)
+                .map(|entry| {
+                    session.picked_file_id.is_empty()
+                        || entry.picked_file_id == session.picked_file_id
+                })
+                .unwrap_or(false);
+            if should_remove {
+                pending.remove(&session.webview_id);
             }
         }
         self.picked_file_to_upload_id
@@ -2906,7 +3189,7 @@ impl UploadEngine {
                     Some(!sha.is_empty()),
                 );
 
-                engine.cleanup_session_maps(&session);
+                engine.cleanup_session_maps(&session, true);
                 engine.emit_status_event(&session.upload_id, "COMPLETED", &log_msg);
                 engine.maybe_emit_webview_session_done(&session.webview_id);
             } else {
@@ -2962,7 +3245,7 @@ impl UploadEngine {
                     None,
                 );
 
-                engine.cleanup_session_maps(&session);
+                engine.cleanup_session_maps(&session, false);
                 engine.emit_status_event(&session.upload_id, "FAILED", &reason);
                 engine.emit_error_event(&session.upload_id, &session.webview_id, "", &reason);
                 engine.maybe_emit_webview_session_done(&session.webview_id);
@@ -3521,7 +3804,7 @@ impl UploadEngine {
                                 Some(&sha_hex),
                                 Some(true),
                             );
-                            self.cleanup_session_maps(&session);
+                            self.cleanup_session_maps(&session, true);
                         }
 
                         let mut flat_headers = HashMap::new();
@@ -3742,7 +4025,7 @@ impl UploadEngine {
                 || (!session.is_chunked.load(Ordering::Acquire) && byte_complete)
                 || chunk_failed_terminal
             {
-                self.cleanup_session_maps(&session);
+                self.cleanup_session_maps(&session, !chunk_failed_terminal);
                 self.maybe_emit_webview_session_done(&session.webview_id);
             } else if chunk_succeeded
                 && !session.user_paused.load(Ordering::Acquire)
@@ -3808,15 +4091,22 @@ fn is_ignored_http_upload_request(
         return true;
     }
 
-    // 1. Known analytics, telemetry, captcha, and payment hosts
+    // 1. Known analytics, telemetry, search, captcha, ad, and payment hosts
     const IGNORED_HOSTS: &[&str] = &[
+        "duckduckgo.com",
+        "improving.duckduckgo.com",
+        "cloudflareinsights.com",
         "cloudflareinsights",
         "recaptcha",
         "hcaptcha",
+        "razorpay.com",
         "razorpay",
         "stripe.com",
+        "google-analytics.com",
         "google-analytics",
+        "googletagmanager.com",
         "googletagmanager",
+        "doubleclick.net",
         "doubleclick",
         "googlesyndication",
         "sentry.io",
@@ -3835,7 +4125,7 @@ fn is_ignored_http_upload_request(
         "fullstory.com",
         "bugsnag.com",
     ];
-    if IGNORED_HOSTS.iter().any(|h| host.contains(h)) {
+    if IGNORED_HOSTS.iter().any(|h| host == *h || host.contains(h)) {
         return true;
     }
 
@@ -3847,13 +4137,33 @@ fn is_ignored_http_upload_request(
             format!("/{}", path.split('?').next().unwrap_or(""))
         });
 
-    // 2. Mega JSON RPC endpoints (/cs, /sc, /wsc) are always control-plane
+    // 2. Search/perf beacons, Mega JSON RPC (g.api.mega.co.nz/cs, /sc, /wsc) & universal telemetry
     if path_only == "/cs"
         || path_only.starts_with("/cs/")
         || path_only == "/sc"
         || path_only.starts_with("/sc/")
         || path_only == "/wsc"
         || path_only.starts_with("/wsc/")
+        || lower_url.contains("g.api.mega.co.nz/cs")
+        || path_only.contains("/t/perf")
+        || path_only.contains("/t/webvitals")
+        || path_only.contains("/t/apss_")
+        || path_only.contains("/t/atbsi_")
+        || path_only.contains("/t/tqpae")
+        || lower_url.contains("webvitals")
+        || path_only.contains("/csp-report")
+        || path_only.contains("/telemetry")
+        || path_only.contains("/analytics")
+        || path_only.contains("/metrics")
+        || path_only.contains("/beacon")
+        || path_only == "/log"
+        || path_only.starts_with("/log/")
+        || path_only.ends_with("/log")
+        || path_only.contains("/logs/")
+        || path_only.contains("/events")
+        || path_only == "/ping"
+        || path_only.starts_with("/ping/")
+        || path_only.ends_with("/ping")
     {
         return true;
     }
@@ -3880,7 +4190,7 @@ fn is_ignored_http_upload_request(
         || ct.starts_with("audio/");
     let is_mega_storage = host.ends_with("userstorage.mega.co.nz");
 
-    // 4. Auth / analytics / control-plane paths (never ignore explicit TUS/range/binary chunks)
+    // 4. Auth / metadata / presign / control-plane paths (never ignore explicit TUS/range/binary chunks)
     if !has_tus_or_range && !is_binary_or_multipart && !is_mega_storage {
         const CONTROL_PATHS: &[&str] = &[
             "/auth",
@@ -3889,15 +4199,11 @@ fn is_ignored_http_upload_request(
             "/logout",
             "/srp",
             "/graphql",
-            "/metrics",
-            "/analytics",
-            "/telemetry",
-            "/events",
-            "/beacon",
             "/presign",
             "/pre-sign",
             "/upload/init",
             "/upload/start",
+            "/upload/create",
             "/upload/complete",
             "/upload/commit",
             "/upload/finish",
@@ -3907,7 +4213,6 @@ fn is_ignored_http_upload_request(
             "/metadata",
             "/manifest",
             "/heartbeat",
-            "/ping",
         ];
         if CONTROL_PATHS.iter().any(|p| path_only.contains(p)) {
             return true;
@@ -3936,17 +4241,79 @@ fn is_ignored_http_upload_request(
     false
 }
 
-/// Determines whether a non-ignored `POST`/`PUT`/`PATCH` request (including requests where
-/// Android WebView strips `Content-Length`, passing `-1` or `0`) should activate the single
-/// unified upload card for the user's pending picked file.
+/// Identifies explicit binary/cloud storage upload endpoints (Mega userstorage, SpaceByte storage,
+/// Proton storage, S3/R2/GCS/B2/Azure/Spaces/Wasabi, `/storage/blocks`, `/tus/`).
+fn is_known_binary_storage_upload_url(url: &str) -> bool {
+    let lower_url = url.trim().to_ascii_lowercase();
+    let host = normalize_host(&lower_url);
+    if host.is_empty() {
+        return false;
+    }
+    let path_only = Url::parse(&lower_url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+
+    if host.ends_with("userstorage.mega.co.nz")
+        || host == "storage.spacebyte.cloud"
+        || host.ends_with(".spacebyte.cloud")
+        || host.contains("storage.proton.me")
+        || host.contains("r2.cloudflarestorage.com")
+        || host.contains("r2.dev")
+        || host.contains(".amazonaws.com")
+        || host.contains("storage.googleapis.com")
+        || host.contains("backblazeb2.com")
+        || host.contains("blob.core.windows.net")
+        || host.contains("digitaloceanspaces.com")
+        || host.contains("wasabisys.com")
+        || host.contains("b-cdn.net")
+        || path_only.contains("/storage/blocks")
+        || path_only.contains("/tus/")
+        || path_only == "/tus"
+        || lower_url.contains("x-amz-signature=")
+        || lower_url.contains("x-goog-signature=")
+        || lower_url.contains("uploadid=")
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts the byte start offset from Mega.nz's chunk upload path:
+/// `https://<server>.userstorage.mega.co.nz/ul/<token>/<byte_offset>`
+fn parse_mega_upload_offset(url: &str) -> Option<u64> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.ends_with("userstorage.mega.co.nz") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    let ul_pos = segments.iter().position(|&s| s.eq_ignore_ascii_case("ul"))?;
+    let offset_seg = segments.get(ul_pos + 2)?;
+    offset_seg.parse::<u64>().ok()
+}
+
+/// Gate 3: Requires strict positive upload evidence before creating or activating a card from
+/// `observe_http_upload`. A `POST` with `content_length <= 0`, `upload_offset < 0`, and empty
+/// `content_range` MUST NEVER create a card or trigger `webview_parked` unless it explicitly
+/// targets a real binary storage upload URL.
 fn is_candidate_http_upload_request(
     method_upper: &str,
-    url: &str,
+    _url: &str,
     content_length: i64,
     content_type: &str,
     has_tus_or_range: bool,
+    is_known_storage_url: bool,
 ) -> bool {
-    if has_tus_or_range || method_upper == "PUT" || method_upper == "PATCH" {
+    if is_known_storage_url {
+        return true;
+    }
+    if has_tus_or_range {
+        return true;
+    }
+    if method_upper == "POST" && content_length <= 0 {
+        return false;
+    }
+    if method_upper == "PUT" || method_upper == "PATCH" {
         return true;
     }
     if content_length >= 32_768 {
@@ -3954,44 +4321,15 @@ fn is_candidate_http_upload_request(
     }
 
     let ct = content_type.trim().to_ascii_lowercase();
-    if ct.is_empty()
-        || ct.contains("octet-stream")
-        || ct.contains("multipart/form-data")
-        || ct.starts_with("binary/")
-        || ct.starts_with("video/")
-        || ct.starts_with("audio/")
-        || ct.starts_with("application/zip")
-        || ct.starts_with("application/x-")
-        || ct.starts_with("application/pdf")
-    {
-        return true;
-    }
-
-    let lower_url = url.to_ascii_lowercase();
-    let host = normalize_host(&lower_url);
-    if host.ends_with("userstorage.mega.co.nz")
-        || host == "spacebyte.in"
-        || host.ends_with(".spacebyte.in")
-        || host.ends_with("proton.me")
-        || host.contains("r2.cloudflarestorage.com")
-        || host.contains("r2.dev")
-        || host.contains("amazonaws.com")
-        || host.contains("storage.googleapis.com")
-        || host.contains("backblazeb2.com")
-        || host.contains("blob.core.windows.net")
-        || host.contains("digitaloceanspaces.com")
-        || host.contains("wasabisys.com")
-        || host.contains("b-cdn.net")
-        || lower_url.contains("/ul/")
-        || lower_url.contains("/upload")
-        || lower_url.contains("/tus")
-        || lower_url.contains("/chunks")
-        || lower_url.contains("/parts")
-        || lower_url.contains("/blocks")
-        || lower_url.contains("/files")
-        || lower_url.contains("x-amz-signature=")
-        || lower_url.contains("x-goog-signature=")
-        || lower_url.contains("uploadid=")
+    if content_length > 0
+        && (ct.contains("octet-stream")
+            || ct.contains("multipart/form-data")
+            || ct.starts_with("binary/")
+            || ct.starts_with("video/")
+            || ct.starts_with("audio/")
+            || ct.starts_with("application/zip")
+            || ct.starts_with("application/pdf")
+            || ct.starts_with("application/x-matroska"))
     {
         return true;
     }

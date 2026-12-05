@@ -373,6 +373,53 @@ Java_com_putair_putair_NativeBridge_putair_1register_1picked_1file(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1clear_1picked_1file(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        return static_cast<jint>(putair_clear_picked_file(wvid.c_str()));
+    } catch (...) {
+        LOGE("Exception in putair_clear_picked_file");
+        return -99;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1has_1pending_1picked_1file_1for_1webview(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        return putair_has_pending_picked_file_for_webview(wvid.c_str()) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOGE("Exception in putair_has_pending_picked_file_for_webview");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1set_1webview_1host(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jstring host
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string h = jstringToStdString(env, host);
+        return static_cast<jint>(putair_set_webview_host(wvid.c_str(), h.c_str()));
+    } catch (...) {
+        LOGE("Exception in putair_set_webview_host");
+        return -99;
+    }
+}
+
+JNIEXPORT jint JNICALL
 Java_com_putair_putair_NativeBridge_putair_1notify_1session_1heartbeat(
     JNIEnv* env,
     jobject /*thiz*/,
