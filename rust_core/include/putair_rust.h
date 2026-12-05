@@ -108,6 +108,11 @@ char* putair_report_external_upload_progress(
     uint64_t total_bytes,
     bool is_done
 );
+int32_t putair_register_picked_file(
+    const char* webview_id,
+    const char* file_name,
+    uint64_t total_bytes
+);
 int32_t putair_notify_session_heartbeat(
     const char* webview_id,
     const char* session_id,

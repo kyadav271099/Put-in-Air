@@ -42,6 +42,7 @@ import androidx.lifecycle.lifecycleScope
 import com.putair.putair.ui.theme.PutInAirTheme
 import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -92,18 +93,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Zero blocking work on the main thread (<2ms): offload CookieManager flush and
-        // foreground service handoff strictly to Dispatchers.IO without pulsing WebViews
-        // during the IApplicationThread visibility transition.
+        // Zero blocking work on the main thread (<2ms): defer CookieManager flush off-frame
+        // on Dispatchers.IO so Chromium's cookie lock never contends with the IApplicationThread
+        // visibility transition.
         keepUploadsAliveIfBackgroundedAsync(flushCookies = true, pulseWebViews = false)
     }
 
     override fun onStop() {
         super.onStop()
         // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext WITHOUT
-        // detaching, pausing, or running blocking JNI/Binder work on the main thread.
+        // detaching, pausing, or running blocking JNI/Binder work on the main thread (<2ms).
         (application as? PutInAirApp)?.onActivityStopped(this)
-        keepUploadsAliveIfBackgroundedAsync(flushCookies = false, pulseWebViews = true, pulseDelayMs = 250L)
+        keepUploadsAliveIfBackgroundedAsync(flushCookies = false, pulseWebViews = true, pulseDelayMs = 300L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -114,20 +115,21 @@ class MainActivity : ComponentActivity() {
     private fun keepUploadsAliveIfBackgroundedAsync(
         flushCookies: Boolean,
         pulseWebViews: Boolean,
-        pulseDelayMs: Long = 250L
+        pulseDelayMs: Long = 300L
     ) {
         val app = application as? PutInAirApp ?: return
         val appCtx = applicationContext
         lifecycleScope.launch(Dispatchers.IO) {
-            if (flushCookies && app.isWebViewRetained()) {
-                runCatching { CookieManager.getInstance().flush() }
-            }
             val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
             if (NativeBridge.hasActiveUploadsOrSessions() || hasParked) {
                 UploadForegroundService.ensureRunning(appCtx)
                 if (pulseWebViews && app.isWebViewRetained()) {
                     app.webViewHolder.pulseActiveUploadWebViews(force = true, delayMs = pulseDelayMs)
                 }
+            }
+            if (flushCookies && app.isWebViewRetained()) {
+                delay(350L)
+                runCatching { CookieManager.getInstance().flush() }
             }
         }
     }

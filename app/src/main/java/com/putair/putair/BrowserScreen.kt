@@ -271,18 +271,13 @@ fun BrowserScreen(
         }
     }
 
-    // Wire native system file chooser to WebViewHolder's SelectedFileRegistry
+    // Wire native system file chooser to WebViewHolder's async OS file capture & SelectedFileRegistry
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         val cb = filePathCallback
         filePathCallback = null
-        if (uris.isEmpty()) {
-            cb?.onReceiveValue(null)
-            return@rememberLauncherForActivityResult
-        }
-        holder.registerPickedUris(uris)
-        cb?.onReceiveValue(uris.toTypedArray())
+        holder.onFileChooserResult(uris, cb)
     }
 
     DisposableEffect(holder) {

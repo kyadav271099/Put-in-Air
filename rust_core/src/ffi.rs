@@ -597,6 +597,27 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_register_picked_file(
+    webview_id: *const c_char,
+    file_name: *const c_char,
+    total_bytes: u64,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return -1;
+        };
+        let wvid = cstr_to_string(webview_id);
+        let fname = cstr_to_string(file_name);
+        if core.uploader.register_picked_file(&wvid, &fname, total_bytes) {
+            0
+        } else {
+            -2
+        }
+    })
+    .unwrap_or(-3)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_free_string(ptr_in: *mut c_char) {
     let _ = catch_unwind(|| {
         if !ptr_in.is_null() {

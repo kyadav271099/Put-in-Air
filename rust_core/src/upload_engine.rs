@@ -34,6 +34,7 @@ const JS_HEARTBEAT_FRESH_MS: i64 = 35_000; // 35s freshness window for 10s activ
 const GRACE_WINDOW_COMPLETE_SECS: u64 = 2; // Grace wait after reaching expectedTotalBytes
 const SESSION_IDLE_TIMEOUT_SECS: u64 = 180; // 180s (3 min) incomplete chunk stream idle timeout -> FAILED (NEVER Completed)
 const MIN_COMPLETION_TOLERANCE_BYTES: u64 = 1024; // Floor for 1% framing tolerance
+const PICKED_FILE_TTL_MS: i64 = 30 * 60 * 1000; // 30m TTL for OS-picked file metadata fallback
 
 pub type FdReadFn = extern "C" fn(fd: i32, offset: u64, dst: *mut u8, len: u64) -> i64;
 pub type FdCloseFn = extern "C" fn(fd: i32);
@@ -594,6 +595,8 @@ pub struct UploadEngine {
     domain_to_upload_id: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
     /// Active JS chunker heartbeats per `webview_id` -> `(active_count, last_heartbeat_ms)`
     active_js_heartbeats: Arc<Mutex<HashMap<String, (i32, i64)>>>,
+    /// Latest OS-picked file metadata per `webview_id` -> `(file_name, total_bytes, picked_at_ms)`
+    picked_files_by_webview: Arc<Mutex<HashMap<String, (String, u64, i64)>>>,
     /// Currently parked background WebView IDs (authoritative proof of website switching)
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
@@ -634,12 +637,51 @@ impl UploadEngine {
             session_key_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             domain_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             active_js_heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            picked_files_by_webview: Arc::new(Mutex::new(HashMap::new())),
             parked_webviews: Arc::new(Mutex::new(HashSet::new())),
             screen_is_off: Arc::new(AtomicBool::new(false)),
             direct_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_DIRECT)),
             tor_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_TOR)),
             client_pool: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers the latest OS-layer picked file metadata (`onShowFileChooser` / `ContentResolver`)
+    /// for `webview_id` so detached `<input type="file">` uploads (SpaceByte, Mega.nz) always
+    /// resolve the authoritative filename and total byte size even if DOM `change` never fired.
+    pub fn register_picked_file(&self, webview_id: &str, file_name: &str, total_bytes: u64) -> bool {
+        let clean_name = file_name.trim().to_string();
+        if clean_name.is_empty() && total_bytes == 0 {
+            return false;
+        }
+        let wvid = webview_id.trim().to_string();
+        let now = HistoryDb::now_ms();
+        let mut guard = self.picked_files_by_webview.lock();
+        guard.retain(|_, (_, _, ts)| now.saturating_sub(*ts) <= PICKED_FILE_TTL_MS);
+        if !wvid.is_empty() {
+            guard.insert(wvid, (clean_name.clone(), total_bytes, now));
+        }
+        guard.insert(String::new(), (clean_name, total_bytes, now));
+        true
+    }
+
+    fn resolve_picked_file_fallback(&self, webview_id: &str, now_ms: i64) -> Option<(String, u64)> {
+        let wvid = webview_id.trim();
+        let guard = self.picked_files_by_webview.lock();
+        if !wvid.is_empty() {
+            if let Some((name, size, ts)) = guard.get(wvid) {
+                if now_ms.saturating_sub(*ts) <= PICKED_FILE_TTL_MS {
+                    return Some((name.clone(), *size));
+                }
+            }
+        }
+        guard.get("").and_then(|(name, size, ts)| {
+            if now_ms.saturating_sub(*ts) <= PICKED_FILE_TTL_MS {
+                Some((name.clone(), *size))
+            } else {
+                None
+            }
+        })
     }
 
     fn telemetry_commit_chunk(
@@ -825,13 +867,41 @@ impl UploadEngine {
             String::new()
         };
 
-        let display_name = sanitize_display_name(&req.file_name, &req.real_file_name, &req.target_url);
-        let expected_total = req
-            .expected_total_bytes
-            .max(req.parent_total_bytes)
-            .max(req.file_size_bytes);
+        let picked_fallback = self.resolve_picked_file_fallback(&webview_id, now);
+        let fallback_real_name = if !is_generic_blob_name(&req.real_file_name) {
+            req.real_file_name.as_str()
+        } else if !is_generic_blob_name(&req.file_name) {
+            req.file_name.as_str()
+        } else if let Some((ref pname, _)) = picked_fallback {
+            if !is_generic_blob_name(pname) {
+                pname.as_str()
+            } else {
+                req.real_file_name.as_str()
+            }
+        } else {
+            req.real_file_name.as_str()
+        };
+        let display_name = sanitize_display_name(&req.file_name, fallback_real_name, &req.target_url);
+
+        let picked_total = picked_fallback.as_ref().map(|(_, sz)| *sz).unwrap_or(0);
+        let explicit_req_total = req.expected_total_bytes.max(req.parent_total_bytes);
+        let expected_total = if explicit_req_total > 0 {
+            explicit_req_total.max(req.file_size_bytes)
+        } else if picked_total > 0
+            && (req.file_size_bytes <= picked_total
+                || is_within_size_tolerance(req.file_size_bytes, picked_total))
+        {
+            picked_total.max(req.file_size_bytes)
+        } else {
+            req.file_size_bytes
+        };
+
         let raw_is_generic = is_generic_blob_name(&req.file_name);
-        let is_single_shot = req.is_single_shot
+        let single_shot_from_picked = !req.is_chunk
+            && !is_chunked_endpoint_url(&req.target_url)
+            && picked_total > 0
+            && req.file_size_bytes >= (picked_total.saturating_mul(95) / 100);
+        let is_single_shot = (req.is_single_shot || single_shot_from_picked)
             && !req.is_chunk
             && !is_chunked_endpoint_url(&req.target_url);
         let is_chunk_like = if is_single_shot {
@@ -1121,8 +1191,21 @@ impl UploadEngine {
         let sess_key = session_id.trim().to_string();
         let clean_url = target_url.trim().to_string();
         let root_domain = extract_root_domain(&clean_url);
-        let display_name = sanitize_display_name(file_name, file_name, &clean_url);
-        let expected_total = total_bytes.max(uploaded_bytes);
+        let picked_fallback = self.resolve_picked_file_fallback(&wvid, now);
+        let resolved_real_name = if !is_generic_blob_name(file_name) {
+            file_name
+        } else if let Some((ref pname, _)) = picked_fallback {
+            if !is_generic_blob_name(pname) {
+                pname.as_str()
+            } else {
+                file_name
+            }
+        } else {
+            file_name
+        };
+        let display_name = sanitize_display_name(file_name, resolved_real_name, &clean_url);
+        let picked_total = picked_fallback.as_ref().map(|(_, sz)| *sz).unwrap_or(0);
+        let expected_total = total_bytes.max(picked_total).max(uploaded_bytes);
         let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
 
         if !wvid.is_empty() && !is_done {
@@ -1341,7 +1424,11 @@ impl UploadEngine {
             .max(expected_total)
             .max(uploaded_bytes)
             .max(prev_completed);
-        let target_uploaded = if is_done {
+        let effective_done = is_done
+            || (unified_total > 0
+                && (total_bytes > 0 || picked_total > 0)
+                && uploaded_bytes >= unified_total);
+        let target_uploaded = if effective_done {
             unified_total
         } else {
             uploaded_bytes.max(prev_completed).min(unified_total.max(uploaded_bytes))
@@ -1384,15 +1471,15 @@ impl UploadEngine {
             &upload_id,
             target_uploaded,
             unified_total,
-            if is_done { 0 } else { speed_bps },
+            if effective_done { 0 } else { speed_bps },
             avg_bps,
-            if is_done { 0 } else { eta_sec },
+            if effective_done { 0 } else { eta_sec },
             parked_bytes,
             screen_off_bytes,
             now,
         );
 
-        if is_done {
+        if effective_done {
             session.explicit_session_complete.store(true, Ordering::Release);
             session.finalize_gen.fetch_add(1, Ordering::AcqRel);
             let chunks = session.chunk_count.load(Ordering::Acquire);
@@ -1823,6 +1910,7 @@ impl UploadEngine {
         self.session_key_to_upload_id.lock().clear();
         self.domain_to_upload_id.lock().clear();
         self.active_js_heartbeats.lock().clear();
+        self.picked_files_by_webview.lock().clear();
         self.parked_webviews.lock().clear();
     }
 

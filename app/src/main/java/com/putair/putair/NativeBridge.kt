@@ -185,6 +185,9 @@ object NativeBridge {
     // Tracks locally parked WebView IDs so Compose cards and fallback snapshots stay synchronized
     private val parkedWebViewIdsLocal = ConcurrentHashMap.newKeySet<String>()
 
+    // Tracks latest OS-picked file metadata per WebView -> (fileName, totalBytes, timestampMs)
+    private val pickedFilesByWebView = ConcurrentHashMap<String, Triple<String, Long, Long>>()
+
     private val _siteAdblockVersion = MutableStateFlow(0)
     val siteAdblockVersion: StateFlow<Int> = _siteAdblockVersion.asStateFlow()
 
@@ -241,6 +244,11 @@ object NativeBridge {
         totalBytes: Long,
         isDone: Boolean
     ): String
+    private external fun putair_register_picked_file(
+        webviewId: String,
+        fileName: String,
+        totalBytes: Long
+    ): Int
     private external fun putair_notify_session_heartbeat(
         webviewId: String,
         sessionId: String,
@@ -988,6 +996,38 @@ object NativeBridge {
             }
         }
         return uploadId
+    }
+
+    /**
+     * Registers OS-picked file metadata (`ContentResolver` display name & size) in Rust
+     * `UploadEngine` so detached `<input type="file">` uploads (SpaceByte, Mega.nz) always
+     * resolve the real filename and total byte size. Safe to call from `Dispatchers.IO`.
+     */
+    fun registerPickedFile(webviewId: String, fileName: String, fileSizeBytes: Long) {
+        val cleanWvid = webviewId.trim()
+        val cleanName = fileName.trim()
+        val safeSize = fileSizeBytes.coerceAtLeast(0L)
+        if (cleanName.isEmpty() && safeSize <= 0L) return
+        val now = System.currentTimeMillis()
+        if (cleanWvid.isNotEmpty()) {
+            pickedFilesByWebView[cleanWvid] = Triple(cleanName, safeSize, now)
+        }
+        pickedFilesByWebView[""] = Triple(cleanName, safeSize, now)
+        if (isNativeLoaded) {
+            runCatching { putair_register_picked_file(cleanWvid, cleanName, safeSize) }
+        }
+    }
+
+    fun getLatestPickedFile(webviewId: String): Pair<String, Long>? {
+        val now = System.currentTimeMillis()
+        val cleanWvid = webviewId.trim()
+        val entry = (if (cleanWvid.isNotEmpty()) pickedFilesByWebView[cleanWvid] else null)
+            ?: pickedFilesByWebView[""]
+        return if (entry != null && (now - entry.third) <= 30L * 60L * 1000L) {
+            entry.first to entry.second
+        } else {
+            null
+        }
     }
 
     fun pauseUpload(uploadId: String) {

@@ -171,6 +171,9 @@ class WebViewHolder(private val appContext: Context) {
     private var fileChooserDelegate: ((ValueCallback<Array<Uri>>) -> Boolean)? = null
 
     @Volatile
+    private var lastFileChooserWebViewId: String? = null
+
+    @Volatile
     private var cameFromHome: Boolean = true
 
     @Volatile
@@ -226,11 +229,17 @@ class WebViewHolder(private val appContext: Context) {
                 sweepIdleParkedWebViews()
             }
         }
-        // Snapshot cookie fingerprint whenever a CAPTCHA challenge pauses an upload
+        // Snapshot cookie fingerprint off the main thread whenever a CAPTCHA challenge pauses an upload
         scope.launch {
             NativeBridge.activeCaptcha.collect { challenge ->
-                captchaBaselineCookieHash = challenge?.let {
-                    CookieManager.getInstance().getCookie(it.hostUrl)?.hashCode() ?: 0
+                if (challenge == null) {
+                    captchaBaselineCookieHash = null
+                } else {
+                    ioScope.launch {
+                        captchaBaselineCookieHash = runCatching {
+                            CookieManager.getInstance().getCookie(challenge.hostUrl)?.hashCode() ?: 0
+                        }.getOrDefault(0)
+                    }
                 }
             }
         }
@@ -316,15 +325,77 @@ class WebViewHolder(private val appContext: Context) {
     }
 
     fun registerPickedUris(uris: List<Uri>) {
-        uris.forEach { uri ->
-            runCatching {
-                appContext.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+        onFileChooserResult(uris, null)
+    }
+
+    /**
+     * Offloads `takePersistableUriPermission` and `ContentResolver` metadata queries strictly to
+     * `Dispatchers.IO` (zero main-thread blocking), registers the picked file(s) in Rust via
+     * `NativeBridge.registerPickedFile`, injects `window.__putairPickedFile` into the originating
+     * `WebView`, and then delivers `uris` to Chromium's `ValueCallback` on the main thread.
+     */
+    fun onFileChooserResult(uris: List<Uri>, callback: ValueCallback<Array<Uri>>?) {
+        if (uris.isEmpty()) {
+            mainHandler.post { runCatching { callback?.onReceiveValue(null) } }
+            return
+        }
+        val targetWvid = lastFileChooserWebViewId?.takeIf { it.isNotBlank() }
+            ?: _activeWebView.value?.webviewId.orEmpty()
+
+        ioScope.launch {
+            val metas = ArrayList<RegisteredFile>(uris.size)
+            for (uri in uris) {
+                runCatching {
+                    appContext.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                val meta = runCatching { queryUriMeta(uri) }.getOrNull() ?: continue
+                selectedFiles[meta.token] = meta
+                metas.add(meta)
+                NativeBridge.registerPickedFile(
+                    webviewId = targetWvid,
+                    fileName = meta.displayName,
+                    fileSizeBytes = meta.sizeBytes
                 )
             }
-            val meta = queryUriMeta(uri)
-            selectedFiles[meta.token] = meta
+
+            val injectJs = if (metas.isNotEmpty()) {
+                val nowMs = System.currentTimeMillis()
+                val arr = JSONArray()
+                for (m in metas) {
+                    arr.put(
+                        JSONObject()
+                            .put("name", m.displayName)
+                            .put("size", m.sizeBytes)
+                            .put("type", m.mimeType)
+                            .put("token", m.token)
+                            .put("ts", nowMs)
+                    )
+                }
+                val primary = arr.getJSONObject(0)
+                "(function(){try{" +
+                    "window.__putairPickedFile=$primary;" +
+                    "window.__putairPickedFiles=$arr;" +
+                    "if(typeof window.__putairOnOsFilePicked==='function'){" +
+                    "window.__putairOnOsFilePicked(window.__putairPickedFiles);" +
+                    "}" +
+                    "}catch(_){}})();"
+            } else {
+                null
+            }
+
+            mainHandler.post {
+                if (injectJs != null) {
+                    val targetWv = findManagedWebViewById(targetWvid)?.webView
+                        ?: _activeWebView.value?.webView
+                    if (targetWv != null) {
+                        runCatching { targetWv.evaluateJavascript(injectJs, null) }
+                    }
+                }
+                runCatching { callback?.onReceiveValue(uris.toTypedArray()) }
+            }
         }
     }
 
@@ -759,26 +830,35 @@ class WebViewHolder(private val appContext: Context) {
     private fun checkCaptchaClearanceCookies(pageUrl: String) {
         val ch = NativeBridge.activeCaptcha.value ?: return
         if (!pageUrl.startsWith("http")) return
-        val fresh = CookieManager.getInstance().getCookie(ch.hostUrl).orEmpty()
         val baseline = captchaBaselineCookieHash
-        if (fresh.isNotEmpty() &&
-            (fresh.contains("cf_clearance") || (baseline != null && fresh.hashCode() != baseline))
-        ) {
-            NativeBridge.resumeAfterCaptcha(ch.uploadId, fresh)
+        ioScope.launch {
+            val fresh = runCatching {
+                CookieManager.getInstance().getCookie(ch.hostUrl).orEmpty()
+            }.getOrDefault("")
+            if (fresh.isNotEmpty() &&
+                (fresh.contains("cf_clearance") || (baseline != null && fresh.hashCode() != baseline))
+            ) {
+                NativeBridge.resumeAfterCaptcha(ch.uploadId, fresh)
+            }
         }
     }
 
     private fun injectCosmeticsIfSiteEnabled(view: WebView?, pageUrl: String) {
-        if (!pageUrl.startsWith("http")) return
+        if (view == null || !pageUrl.startsWith("http")) return
         if (!NativeBridge.isSiteAdblockEnabled(pageUrl)) return
-        val cosmetic = NativeBridge.adblockCosmetic(pageUrl)
-        if (cosmetic.hideSelectors.isNotEmpty() || cosmetic.injectedScript.isNotEmpty()) {
-            val selectorsJson = JSONArray(cosmetic.hideSelectors).toString()
-            val scriptJson = JSONObject.quote(cosmetic.injectedScript)
-            view?.evaluateJavascript(
-                "window.__putAirApplyCosmetics && window.__putAirApplyCosmetics($selectorsJson, $scriptJson);",
-                null
-            )
+        val viewRef = WeakReference(view)
+        ioScope.launch {
+            val cosmetic = NativeBridge.adblockCosmetic(pageUrl)
+            if (cosmetic.hideSelectors.isNotEmpty() || cosmetic.injectedScript.isNotEmpty()) {
+                val selectorsJson = JSONArray(cosmetic.hideSelectors).toString()
+                val scriptJson = JSONObject.quote(cosmetic.injectedScript)
+                val js = "window.__putAirApplyCosmetics && window.__putAirApplyCosmetics($selectorsJson, $scriptJson);"
+                mainHandler.post {
+                    viewRef.get()?.let { target ->
+                        runCatching { target.evaluateJavascript(js, null) }
+                    }
+                }
+            }
         }
     }
 
@@ -1250,6 +1330,7 @@ class WebViewHolder(private val appContext: Context) {
                 fileChooserParams: FileChooserParams?
             ): Boolean {
                 val cb = filePathCallback ?: return false
+                lastFileChooserWebViewId = managed.webviewId
                 return fileChooserDelegate?.invoke(cb) ?: false
             }
         }
@@ -1477,6 +1558,13 @@ class WebViewHolder(private val appContext: Context) {
                 val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
                 if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
+        }
+        if (size <= 0L) {
+            runCatching {
+                appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
             }
         }
         val mime = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
