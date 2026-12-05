@@ -245,12 +245,13 @@ object NativeBridge {
     private external fun putair_start_upload(requestJson: String, detachedFd: Int): String
     private external fun putair_report_external_upload_progress(
         webviewId: String,
-        sessionId: String,
+        pickedFileId: String,
         fileName: String,
         targetUrl: String,
-        uploadedBytes: Long,
+        deltaBytes: Long,
         totalBytes: Long,
-        isDone: Boolean
+        isDone: Boolean,
+        isFailed: Boolean
     ): String
     private external fun putair_register_picked_file(
         webviewId: String,
@@ -916,61 +917,81 @@ object NativeBridge {
     }
 
     /**
-     * Ingests real-time byte progress from WebWorker-driven encrypted chunk uploads (e.g., Mega's
-     * `blob:https://mega.nz/...` workers posting to `*.userstorage.mega.co.nz`) into Rust
-     * `UploadEngine::report_external_upload_progress`, unifying them into 1 SQLite card and
-     * keeping `isJsSessionActive(webviewId) == true` so `KeepAliveWebView` parks cleanly.
+     * Ingests real-time incremental `deltaBytes` from observed browser XHR/Fetch uploads
+     * (Mode B: Mega.nz `*.userstorage.mega.co.nz` encrypted chunks, SpaceByte S3/R2 `PUT`s,
+     * presigned cloud portals) into Rust `UploadEngine::report_external_upload_progress`.
+     * Strictly keyed by `(webviewId, pickedFileId)` so 1 picked file produces exactly 1 card.
      */
     fun reportExternalUploadProgress(
         webviewId: String,
-        sessionId: String,
+        pickedFileId: String,
         fileName: String,
         targetUrl: String,
-        uploadedBytes: Long,
+        deltaBytes: Long,
         totalBytes: Long,
-        isDone: Boolean
+        isDone: Boolean,
+        isFailed: Boolean = false
     ): String? {
         val cleanWvid = webviewId.trim()
-        val safeUp = uploadedBytes.coerceAtLeast(0L)
-        val safeTotal = maxOf(totalBytes.coerceAtLeast(0L), safeUp)
+        val resolvedPicked = pickedFileId.trim().ifBlank {
+            getLatestPickedFileMeta(cleanWvid)?.id.orEmpty()
+        }
+        val resolvedName = fileName.trim().ifBlank {
+            getLatestPickedFileMeta(cleanWvid)?.name.orEmpty().ifBlank { "upload.bin" }
+        }
+        val safeDelta = deltaBytes.coerceAtLeast(0L)
+        val pickedSize = getLatestPickedFileMeta(cleanWvid)?.sizeBytes ?: 0L
+        val safeTotal = maxOf(totalBytes.coerceAtLeast(0L), pickedSize, safeDelta)
         val now = System.currentTimeMillis()
 
-        if (cleanWvid.isNotEmpty() && !isDone) {
+        if (cleanWvid.isNotEmpty() && !isDone && !isFailed) {
             val prevCount = webviewJsHeartbeats[cleanWvid]?.first ?: 0
             webviewJsHeartbeats[cleanWvid] = maxOf(1, prevCount) to now
             recomputeTotalWebActiveCount()
         }
 
         if (!isNativeLoaded) {
+            val sessKey = if (resolvedPicked.isNotEmpty()) "ext::$resolvedPicked" else ""
             val existing = _uploads.value.firstOrNull { rec ->
                 rec.status != "CANCELLED" && (
-                    (sessionId.isNotBlank() && rec.parentSessionId == sessionId) ||
+                    (sessKey.isNotEmpty() && rec.parentSessionId == sessKey) ||
                         (cleanWvid.isNotEmpty() && rec.webviewId == cleanWvid &&
-                            fileName.isNotBlank() && rec.fileName.equals(fileName, ignoreCase = true))
+                            resolvedName.isNotBlank() && rec.fileName.equals(resolvedName, ignoreCase = true))
                     )
             }
-            val finalStatus = if (isDone) "COMPLETED" else "ACTIVE"
-            val finalUploaded = if (isDone) safeTotal else maxOf(existing?.uploadedBytes ?: 0L, safeUp)
+            val finalStatus = when {
+                isFailed -> "FAILED"
+                isDone -> "COMPLETED"
+                else -> "ACTIVE"
+            }
+            val prevUploaded = existing?.uploadedBytes ?: 0L
+            val accumulated = prevUploaded + safeDelta
+            val mergedTotal = maxOf(existing?.totalBytes ?: 0L, safeTotal, accumulated)
+            val finalUploaded = if (isDone && !isFailed) mergedTotal else accumulated.coerceAtMost(mergedTotal)
             if (existing != null) {
                 val updated = existing.copy(
                     status = finalStatus,
                     uploadedBytes = finalUploaded,
-                    totalBytes = maxOf(existing.totalBytes, safeTotal),
-                    chunkCount = existing.chunkCount + 1,
-                    speedBps = if (isDone) 0L else existing.speedBps,
-                    etaSeconds = if (isDone) 0L else existing.etaSeconds,
+                    totalBytes = mergedTotal,
+                    chunkCount = existing.chunkCount + if (safeDelta > 0L) 1 else 0,
+                    speedBps = if (isDone || isFailed) 0L else existing.speedBps,
+                    etaSeconds = if (isDone || isFailed) 0L else existing.etaSeconds,
                     lastChunkTimestampMs = now,
                     updatedAtMs = now
                 )
                 _uploads.update { list -> list.map { if (it.id == existing.id) updated else it } }
-                if (isDone && cleanWvid.isNotEmpty()) {
+                if ((isDone || isFailed) && cleanWvid.isNotEmpty()) {
                     webviewJsHeartbeats.remove(cleanWvid)
                     recomputeTotalWebActiveCount()
                     _webviewSessionDoneEvents.tryEmit(cleanWvid)
+                    Log.i(
+                        "PutAirUpload",
+                        "upload_done id=${existing.id} wvid=$cleanWvid status=$finalStatus uploaded=$finalUploaded total=$mergedTotal"
+                    )
                 }
                 return existing.id
             }
-            val previewId = "worker_${UUID.randomUUID().toString().take(8)}"
+            val previewId = "ext_${UUID.randomUUID().toString().take(8)}"
             val route = if (targetUrl.contains(".onion", ignoreCase = true)) {
                 "Tor .onion"
             } else if (_torEnabled.value) {
@@ -980,39 +1001,46 @@ object NativeBridge {
             }
             val rec = UploadRecord(
                 id = previewId,
-                requestId = sessionId,
+                requestId = sessKey,
                 webviewId = cleanWvid,
-                parentSessionId = sessionId,
-                fileName = fileName.ifBlank { "encrypted_upload.bin" },
+                parentSessionId = sessKey,
+                fileName = resolvedName,
                 targetUrl = targetUrl,
-                httpMethod = "POST",
+                httpMethod = "PUT",
                 status = finalStatus,
                 routeBadge = route,
-                totalBytes = safeTotal,
+                totalBytes = mergedTotal,
                 uploadedBytes = finalUploaded,
                 lastChunkTimestampMs = now,
                 updatedAtMs = now
             )
             _uploads.update { listOf(rec) + it }
+            if (isDone || isFailed) {
+                Log.i(
+                    "PutAirUpload",
+                    "upload_done id=$previewId wvid=$cleanWvid status=$finalStatus uploaded=$finalUploaded total=$mergedTotal"
+                )
+            }
             return previewId
         }
 
         val respRaw = runCatching {
             putair_report_external_upload_progress(
                 cleanWvid,
-                sessionId,
-                fileName,
+                resolvedPicked,
+                resolvedName,
                 targetUrl,
-                safeUp,
+                safeDelta,
                 safeTotal,
-                isDone
+                isDone,
+                isFailed
             )
         }.getOrDefault("")
         val obj = runCatching { JSONObject(respRaw) }.getOrNull()
         val uploadId = obj?.optString("upload_id")?.takeIf { it.isNotEmpty() }
         if (uploadId != null) {
             val isNewCard = _uploads.value.none { it.id == uploadId }
-            if (isNewCard || isDone) {
+            if (isNewCard || isDone || isFailed) {
                 scope.launch { refreshHistoryFromNative() }
             }
         }
@@ -1479,14 +1507,20 @@ object NativeBridge {
                             _uploads.update { list -> list.filterNot { it.id == id } }
                         }
                         "COMPLETED" -> {
+                            val finished = _uploads.value.firstOrNull { it.id == id }
+                            val fullBytes = maxOf(finished?.uploadedBytes ?: 0L, finished?.totalBytes ?: 0L)
+                            Log.i(
+                                "PutAirUpload",
+                                "upload_done id=$id wvid=${finished?.webviewId.orEmpty()} status=COMPLETED uploaded=$fullBytes total=$fullBytes"
+                            )
                             _uploads.update { list ->
                                 list.map { rec ->
                                     if (rec.id == id) {
-                                        val fullBytes = maxOf(rec.uploadedBytes, rec.totalBytes)
+                                        val recFull = maxOf(rec.uploadedBytes, rec.totalBytes)
                                         rec.copy(
                                             status = "COMPLETED",
-                                            uploadedBytes = fullBytes,
-                                            totalBytes = fullBytes,
+                                            uploadedBytes = recFull,
+                                            totalBytes = recFull,
                                             speedBps = 0L,
                                             etaSeconds = 0L,
                                             isParked = false,
@@ -1496,7 +1530,15 @@ object NativeBridge {
                                 }
                             }
                         }
-                        "PAUSED", "ACTIVE", "FAILED" -> {
+                        "FAILED" -> {
+                            val failed = _uploads.value.firstOrNull { it.id == id }
+                            Log.i(
+                                "PutAirUpload",
+                                "upload_done id=$id wvid=${failed?.webviewId.orEmpty()} status=FAILED uploaded=${failed?.uploadedBytes ?: 0L} total=${failed?.totalBytes ?: 0L}"
+                            )
+                            updateLocalStatus(id, status)
+                        }
+                        "PAUSED", "ACTIVE" -> {
                             updateLocalStatus(id, status)
                         }
                     }

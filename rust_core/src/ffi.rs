@@ -559,31 +559,33 @@ pub unsafe extern "C" fn putair_delete_history(upload_id: *const c_char) -> i32 
 #[no_mangle]
 pub unsafe extern "C" fn putair_report_external_upload_progress(
     webview_id: *const c_char,
-    session_id: *const c_char,
+    picked_file_id: *const c_char,
     file_name: *const c_char,
     target_url: *const c_char,
-    uploaded_bytes: u64,
+    delta_bytes: u64,
     total_bytes: u64,
     is_done: bool,
+    is_failed: bool,
 ) -> *mut c_char {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr(r#"{"error":"PutAirCore not initialized"}"#.to_string());
         };
         let wvid = cstr_to_string(webview_id);
-        let sid = cstr_to_string(session_id);
+        let pid = cstr_to_string(picked_file_id);
         let fname = cstr_to_string(file_name);
         let url = cstr_to_string(target_url);
         let rt_handle = core.runtime.handle().clone();
         match core.uploader.report_external_upload_progress(
             &rt_handle,
             &wvid,
-            &sid,
+            &pid,
             &fname,
             &url,
-            uploaded_bytes,
+            delta_bytes,
             total_bytes,
             is_done,
+            is_failed,
         ) {
             Ok(upload_id) => {
                 string_to_cstr(serde_json::json!({ "upload_id": upload_id }).to_string())

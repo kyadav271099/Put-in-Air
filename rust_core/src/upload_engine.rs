@@ -249,10 +249,12 @@ fn is_chunked_endpoint_url(url: &str) -> bool {
         || lower.contains("uploadid=")
 }
 
-/// Detects secondary/auxiliary thumbnail, preview, cover, poster, avatar, or tiny metadata
-/// requests fired alongside a large real file upload (e.g. SpaceByte generating a preview
-/// image before or during the main file upload) so Rust executes them transparently over
-/// HTTP without creating a second DB card or corrupting `uploaded_bytes`.
+/// Detects secondary/auxiliary thumbnail, preview, cover, poster, avatar, or tiny JSON/text RPC
+/// requests fired alongside a large real file upload (e.g. SpaceByte generating a preview image)
+/// so Rust executes them transparently over HTTP without creating a second DB card or corrupting
+/// `uploaded_bytes`.
+/// CRITICAL: NEVER drops binary chunks (`application/octet-stream` / empty MIME) just because
+/// `body_bytes < 512 KB` — Mega.nz ramps chunks starting at 128 KB, 256 KB, 384 KB.
 fn is_auxiliary_thumbnail_or_metadata(
     target_url: &str,
     mime_type: &str,
@@ -262,10 +264,8 @@ fn is_auxiliary_thumbnail_or_metadata(
 ) -> bool {
     const TWO_MB: u64 = 2 * 1024 * 1024;
     const HALF_MB: u64 = 512 * 1024;
+    const SIXTY_FOUR_KB: u64 = 64 * 1024;
 
-    if expected_total_bytes <= TWO_MB || body_bytes >= HALF_MB {
-        return false;
-    }
     if is_chunked_endpoint_url(target_url) {
         return false;
     }
@@ -273,6 +273,16 @@ fn is_auxiliary_thumbnail_or_metadata(
     let url_lower = target_url.to_ascii_lowercase();
     let mime_lower = mime_type.trim().to_ascii_lowercase();
     let name_lower = file_name.trim().to_ascii_lowercase();
+
+    // Never treat Mega's RPC endpoints as upload cards
+    if url_lower.contains("/cs?")
+        || url_lower.ends_with("/cs")
+        || url_lower.contains("/sc?")
+        || url_lower.ends_with("/sc")
+        || url_lower.contains("/wsc")
+    {
+        return true;
+    }
 
     let url_looks_aux = url_lower.contains("thumb")
         || url_lower.contains("thumbnail")
@@ -290,13 +300,22 @@ fn is_auxiliary_thumbnail_or_metadata(
         || name_lower.contains("cover")
         || name_lower.contains("avatar");
 
-    let mime_looks_aux = mime_lower.starts_with("image/")
-        || mime_lower.starts_with("application/json")
+    if (url_looks_aux || name_looks_aux) && body_bytes < HALF_MB {
+        return true;
+    }
+
+    // Small image/* preview/thumbnail generated for a > 2 MB upload
+    if expected_total_bytes > TWO_MB && body_bytes < HALF_MB && mime_lower.starts_with("image/") {
+        return true;
+    }
+
+    // Small JSON/text/form-urlencoded API RPC (< 64 KB)
+    let mime_looks_rpc = mime_lower.starts_with("application/json")
         || mime_lower.contains("+json")
         || mime_lower.starts_with("text/")
         || mime_lower.starts_with("application/x-www-form-urlencoded");
 
-    url_looks_aux || name_looks_aux || mime_looks_aux
+    mime_looks_rpc && body_bytes < SIXTY_FOUR_KB
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -1432,33 +1451,49 @@ impl UploadEngine {
         }
     }
 
-    /// Ingests real-time byte progress from browser-side WebWorker uploads (e.g. Mega's
-    /// `blob:https://mega.nz/...` encrypted chunk workers posting to `*.userstorage.mega.co.nz`),
-    /// unifying them into 1 SQLite WAL card, streaming deltas into C++20 `TelemetryEngine`,
-    /// keeping `has_active_js_session(webview_id) == true` so `KeepAliveWebView` parks cleanly
-    /// on website switch, and marking `COMPLETED` immediately upon `is_done == true`.
+    /// Ingests real-time incremental `delta_bytes` from observed native XHR/Fetch uploads
+    /// (Mode B: Mega.nz `*.userstorage.mega.co.nz` encrypted chunks, SpaceByte S3/R2 `PUT`s,
+    /// presigned cloud portals):
+    /// - Strictly deduplicates 1 File = 1 Card keyed by `(webview_id, picked_file_id)`.
+    /// - Supports both single-shot (`is_done = true` jumps cleanly to 100%) and multi-chunk
+    ///   (accumulates `delta_bytes` atomically across chunks until `>= 99%` + 2s idle or `is_done`).
+    /// - Feeds every `delta_bytes` directly into C++20 lock-free `TelemetryEngine` (120ms UI ticks).
+    /// - Keeps `has_active_js_session(webview_id) == true` while active so `KeepAliveWebView` parks
+    ///   cleanly on website switch, and emits `COMPLETED` / `FAILED` + `WEBVIEW_SESSION_DONE` on finish.
     #[allow(clippy::too_many_arguments)]
     pub fn report_external_upload_progress(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
         webview_id: &str,
-        session_id: &str,
+        picked_file_id: &str,
         file_name: &str,
         target_url: &str,
-        uploaded_bytes: u64,
+        delta_bytes: u64,
         total_bytes: u64,
         is_done: bool,
+        is_failed: bool,
     ) -> Result<String, String> {
         let now = HistoryDb::now_ms();
         let wvid = webview_id.trim().to_string();
-        let sess_key = session_id.trim().to_string();
         let clean_url = target_url.trim().to_string();
         let root_domain = extract_root_domain(&clean_url);
         let picked_fallback = self.resolve_picked_file_fallback(&wvid, now);
-        let resolved_picked_file_id = picked_fallback
-            .as_ref()
-            .map(|(pid, _, _)| pid.clone())
-            .unwrap_or_default();
+
+        let resolved_picked_file_id = if !picked_file_id.trim().is_empty() {
+            picked_file_id.trim().to_string()
+        } else if let Some((ref pid, _, _)) = picked_fallback {
+            pid.clone()
+        } else {
+            String::new()
+        };
+        let sess_key = if !resolved_picked_file_id.is_empty() {
+            format!("ext::{}", resolved_picked_file_id)
+        } else if !root_domain.is_empty() {
+            format!("ext::{}", root_domain)
+        } else {
+            String::new()
+        };
+
         let resolved_real_name = if !is_generic_blob_name(file_name) {
             file_name
         } else if let Some((_, ref pname, _)) = picked_fallback {
@@ -1472,10 +1507,10 @@ impl UploadEngine {
         };
         let display_name = sanitize_display_name(file_name, resolved_real_name, &clean_url);
         let picked_total = picked_fallback.as_ref().map(|(_, _, sz)| *sz).unwrap_or(0);
-        let expected_total = total_bytes.max(picked_total).max(uploaded_bytes);
+        let expected_total = total_bytes.max(picked_total).max(delta_bytes);
         let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
 
-        if !wvid.is_empty() && !is_done {
+        if !wvid.is_empty() && !is_done && !is_failed {
             let mut hb = self.active_js_heartbeats.lock();
             let prev_count = hb.get(&wvid).map(|&(c, _)| c).unwrap_or(0);
             hb.insert(wvid.clone(), (prev_count.max(1), now));
@@ -1496,6 +1531,14 @@ impl UploadEngine {
             raw_is_generic,
             now,
         );
+
+        let initial_status = if is_failed {
+            "FAILED"
+        } else if is_done {
+            "COMPLETED"
+        } else {
+            "ACTIVE"
+        };
 
         let (upload_id, session) = if let Some(mut existing) = existing_record {
             if is_synthetic_fallback_name(&existing.file_name)
@@ -1522,16 +1565,16 @@ impl UploadEngine {
                 existing.target_url = clean_url.clone();
             }
 
-            let next_chunks = existing.chunk_count.saturating_add(1);
+            let next_chunks = if delta_bytes > 0 {
+                existing.chunk_count.saturating_add(1)
+            } else {
+                existing.chunk_count.max(1)
+            };
             existing.chunk_count = next_chunks;
             existing.chunk_index = next_chunks;
             existing.total_chunks = existing.total_chunks.max(next_chunks);
             existing.total_bytes = existing.total_bytes.max(expected_total);
-            existing.status = if is_done {
-                "COMPLETED".to_string()
-            } else {
-                "ACTIVE".to_string()
-            };
+            existing.status = initial_status.to_string();
             existing.updated_at_ms = now;
             let _ = self.db.upsert(&existing);
 
@@ -1613,9 +1656,9 @@ impl UploadEngine {
             let resolved_session_key = if !sess_key.is_empty() {
                 sess_key.clone()
             } else if !root_domain.is_empty() {
-                format!("worker::{}::{}", root_domain, id)
+                format!("ext::{}::{}", root_domain, id)
             } else {
-                format!("worker::{}", id)
+                format!("ext::{}", id)
             };
 
             let rec = UploadHistoryRecord {
@@ -1628,13 +1671,13 @@ impl UploadEngine {
                 root_domain: root_domain.clone(),
                 file_name: display_name,
                 target_url: clean_url.clone(),
-                http_method: "POST".to_string(),
-                mime_type: "application/octet-stream".to_string(),
-                status: if is_done {
-                    "COMPLETED".to_string()
+                http_method: if is_chunked_endpoint_url(&clean_url) {
+                    "POST".to_string()
                 } else {
-                    "ACTIVE".to_string()
+                    "PUT".to_string()
                 },
+                mime_type: "application/octet-stream".to_string(),
+                status: initial_status.to_string(),
                 route_badge,
                 total_bytes: expected_total,
                 uploaded_bytes: 0,
@@ -1649,8 +1692,8 @@ impl UploadEngine {
                 last_error: String::new(),
                 final_response: String::new(),
                 autofix_log: vec![format!(
-                    "WebWorker encrypted chunk session attached ({} bytes)",
-                    expected_total
+                    "Observed browser stream attached ({} total)",
+                    format_bytes_human(expected_total)
                 )],
                 bytes_uploaded_while_parked: 0,
                 bytes_uploaded_while_screen_off: 0,
@@ -1702,39 +1745,56 @@ impl UploadEngine {
             (id, sess)
         };
 
-        let prev_completed = session.completed_bytes.load(Ordering::Acquire);
-        let unified_total = session
+        // Accumulate incremental delta_bytes atomically across chunks / progress events
+        let prev_completed = if delta_bytes > 0 {
+            session.completed_bytes.fetch_add(delta_bytes, Ordering::AcqRel)
+        } else {
+            session.completed_bytes.load(Ordering::Acquire)
+        };
+        let accumulated = prev_completed.saturating_add(delta_bytes);
+        let base_total = session
             .expected_total_bytes
             .fetch_max(expected_total, Ordering::AcqRel)
-            .max(expected_total)
-            .max(uploaded_bytes)
-            .max(prev_completed);
-        let effective_done = is_done
-            || (unified_total > 0
-                && (total_bytes > 0 || picked_total > 0)
-                && uploaded_bytes >= unified_total);
-        let target_uploaded = if effective_done {
-            unified_total
+            .max(expected_total);
+        let unified_total = if base_total > 0 {
+            // Avoid inflating total_bytes on minor framing/encryption overhead unless significantly exceeded
+            if accumulated > base_total && is_within_size_tolerance(accumulated, base_total) {
+                base_total
+            } else {
+                base_total.max(accumulated)
+            }
         } else {
-            uploaded_bytes.max(prev_completed).min(unified_total.max(uploaded_bytes))
+            accumulated
         };
-        let old_val = session
-            .completed_bytes
-            .fetch_max(target_uploaded, Ordering::AcqRel);
-        let delta = target_uploaded.saturating_sub(old_val);
+
+        let target_uploaded = if is_done && !is_failed {
+            let final_val = unified_total.max(accumulated);
+            session.completed_bytes.fetch_max(final_val, Ordering::AcqRel);
+            final_val
+        } else if unified_total > 0 {
+            accumulated.min(unified_total)
+        } else {
+            accumulated
+        };
+
+        let telemetry_delta = if is_done && !is_failed {
+            target_uploaded.saturating_sub(prev_completed)
+        } else {
+            delta_bytes
+        };
 
         let is_parked = self.is_webview_parked(&session.webview_id);
         let is_screen_off = self.is_screen_off();
         let (parked_bytes, screen_off_bytes) =
             session.record_progress_delta(target_uploaded, is_parked, is_screen_off, now);
 
-        if delta > 0 {
+        if telemetry_delta > 0 {
             let upload_id_cstr = str_to_safe_cstr(&upload_id);
             let webview_id_cstr = str_to_safe_cstr(&session.webview_id);
             let request_id_cstr = str_to_safe_cstr(&sess_key);
             (self.telemetry_add_in_flight_cb)(
                 upload_id_cstr.as_ptr(),
-                delta,
+                telemetry_delta,
                 unified_total,
                 webview_id_cstr.as_ptr(),
                 request_id_cstr.as_ptr(),
@@ -1746,7 +1806,7 @@ impl UploadEngine {
                 screen_off_bytes,
                 now.max(0) as u64,
             );
-            self.telemetry_commit_chunk(&upload_id, delta, delta, unified_total);
+            self.telemetry_commit_chunk(&upload_id, telemetry_delta, telemetry_delta, unified_total);
         }
 
         let (speed_bps, avg_bps, eta_sec) =
@@ -1756,21 +1816,40 @@ impl UploadEngine {
             &upload_id,
             target_uploaded,
             unified_total,
-            if effective_done { 0 } else { speed_bps },
+            if is_done || is_failed { 0 } else { speed_bps },
             avg_bps,
-            if effective_done { 0 } else { eta_sec },
+            if is_done || is_failed { 0 } else { eta_sec },
             parked_bytes,
             screen_off_bytes,
             now,
         );
 
-        if effective_done {
+        if is_failed {
+            session.finalize_gen.fetch_add(1, Ordering::AcqRel);
+            let reason = format!(
+                "Browser upload interrupted at {} / {}",
+                format_bytes_human(target_uploaded),
+                format_bytes_human(unified_total)
+            );
+            let _ = self.db.update_status_and_log(
+                &upload_id,
+                "FAILED",
+                &reason,
+                Some(&reason),
+                None,
+                None,
+            );
+            self.cleanup_session_maps(&session);
+            self.emit_status_event(&upload_id, "FAILED", &reason);
+            self.emit_error_event(&upload_id, &session.webview_id, &sess_key, &reason);
+            self.maybe_emit_webview_session_done(&session.webview_id);
+        } else if is_done {
             session.explicit_session_complete.store(true, Ordering::Release);
             session.finalize_gen.fetch_add(1, Ordering::AcqRel);
             let chunks = session.chunk_count.load(Ordering::Acquire);
             let log_msg = if screen_off_bytes > 0 && parked_bytes > 0 {
                 format!(
-                    "WebWorker upload completed ({} chunks, {} — {} while locked, {} while parked)",
+                    "Upload completed ({} chunks, {} — {} while locked, {} while parked)",
                     chunks,
                     format_bytes_human(target_uploaded),
                     format_bytes_human(screen_off_bytes),
@@ -1778,21 +1857,21 @@ impl UploadEngine {
                 )
             } else if screen_off_bytes > 0 {
                 format!(
-                    "WebWorker upload completed ({} chunks, {} — {} uploaded while screen off)",
+                    "Upload completed ({} chunks, {} — {} uploaded while screen off)",
                     chunks,
                     format_bytes_human(target_uploaded),
                     format_bytes_human(screen_off_bytes)
                 )
             } else if parked_bytes > 0 {
                 format!(
-                    "WebWorker upload completed ({} chunks, {} — {} transferred while parked)",
+                    "Upload completed ({} chunks, {} — {} transferred while parked)",
                     chunks,
                     format_bytes_human(target_uploaded),
                     format_bytes_human(parked_bytes)
                 )
             } else {
                 format!(
-                    "WebWorker upload completed ({} chunks, {})",
+                    "Upload completed ({} chunks, {})",
                     chunks,
                     format_bytes_human(target_uploaded)
                 )

@@ -189,6 +189,8 @@ class WebViewHolder(private val appContext: Context) {
     private val selectedFiles = ConcurrentHashMap<String, RegisteredFile>()
     private val blobTempFiles = ConcurrentHashMap<String, File>()
     private val blobSessions = ConcurrentHashMap<String, BlobTempSession>()
+    private val pendingFileChooserWebViewByCallback = ConcurrentHashMap<Int, String>()
+    private val loggedObservedSessions = ConcurrentHashMap.newKeySet<String>()
 
     init {
         // Purge any orphaned blob temp files from previous crashed runs off the main thread
@@ -332,15 +334,19 @@ class WebViewHolder(private val appContext: Context) {
     /**
      * Offloads `takePersistableUriPermission` and `ContentResolver` metadata queries strictly to
      * `Dispatchers.IO` (zero main-thread blocking), registers the picked file(s) in Rust via
-     * `NativeBridge.registerPickedFile`, injects `window.__putairPickedFile` into the originating
-     * `WebView`, and then delivers `uris` to Chromium's `ValueCallback` on the main thread.
+     * `NativeBridge.registerPickedFile`, injects `window.__putairPickedFile` into the EXACT
+     * `KeepAliveWebView` that opened the file chooser, and ONLY THEN delivers `uris` to
+     * Chromium's `ValueCallback` so immediate `change`-triggered uploads always see `pickedFileId`.
      */
     fun onFileChooserResult(uris: List<Uri>, callback: ValueCallback<Array<Uri>>?) {
+        val cbKey = callback?.let { System.identityHashCode(it) }
+        val boundWvid = cbKey?.let { pendingFileChooserWebViewByCallback.remove(it) }
         if (uris.isEmpty()) {
             mainHandler.post { runCatching { callback?.onReceiveValue(null) } }
             return
         }
-        val targetWvid = lastFileChooserWebViewId?.takeIf { it.isNotBlank() }
+        val targetWvid = boundWvid?.takeIf { it.isNotBlank() }
+            ?: lastFileChooserWebViewId?.takeIf { it.isNotBlank() }
             ?: _activeWebView.value?.webviewId.orEmpty()
 
         ioScope.launch {
@@ -360,6 +366,10 @@ class WebViewHolder(private val appContext: Context) {
                     pickedFileId = meta.pickedFileId,
                     fileName = meta.displayName,
                     fileSizeBytes = meta.sizeBytes
+                )
+                Log.i(
+                    UPLOAD_LOG_TAG,
+                    "file_picked wvid=$targetWvid pickedFileId=${meta.pickedFileId} name=${meta.displayName} size=${meta.sizeBytes} mime=${meta.mimeType}"
                 )
             }
 
@@ -391,14 +401,27 @@ class WebViewHolder(private val appContext: Context) {
             }
 
             mainHandler.post {
-                if (injectJs != null) {
-                    val targetWv = findManagedWebViewById(targetWvid)?.webView
-                        ?: _activeWebView.value?.webView
-                    if (targetWv != null) {
-                        runCatching { targetWv.evaluateJavascript(injectJs, null) }
-                    }
+                var delivered = false
+                fun deliverOnce() {
+                    if (delivered) return
+                    delivered = true
+                    runCatching { callback?.onReceiveValue(uris.toTypedArray()) }
                 }
-                runCatching { callback?.onReceiveValue(uris.toTypedArray()) }
+
+                val targetWv = findManagedWebViewById(targetWvid)?.webView
+                    ?: _activeWebView.value?.webView
+                if (injectJs != null && targetWv != null) {
+                    // Deliver uris immediately after evaluateJavascript completes so
+                    // window.__putairPickedFile is guaranteed populated before the DOM change event.
+                    mainHandler.postDelayed({ deliverOnce() }, 150L)
+                    runCatching {
+                        targetWv.evaluateJavascript(injectJs) { deliverOnce() }
+                    }.onFailure {
+                        deliverOnce()
+                    }
+                } else {
+                    deliverOnce()
+                }
             }
         }
     }
@@ -674,11 +697,17 @@ class WebViewHolder(private val appContext: Context) {
         _parkedWebViews.value = currentParked
 
         UploadForegroundService.ensureRunning(appContext)
-        return createAndActivateFreshWebView()
+        val fresh = createAndActivateFreshWebView()
+        Log.i(
+            UPLOAD_LOG_TAG,
+            "webview_parked wvid=${toPark.webviewId} host=${toPark.currentHost.ifBlank { "unknown" }} swappedTo=${fresh.webviewId} parkedCount=${currentParked.size}"
+        )
+        return fresh
     }
 
     private fun createAndActivateFreshWebView(): ManagedWebView {
-        val created = createManagedWebView()
+        val webviewId = "wv_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val created = createConfiguredWebView(webviewId)
         _activeWebView.value = created
         syncAllLiveWebViews()
         _uiState.update { it.copy(activeWebViewId = created.webviewId) }
@@ -939,11 +968,19 @@ class WebViewHolder(private val appContext: Context) {
         }
     }
 
+    /**
+     * Single unified factory for EVERY [KeepAliveWebView] (initial foreground instance AND every
+     * fresh foreground instance created after parking an uploading WebView):
+     * 1. Binds its own `PutAirBridge` tagged with `webviewId`.
+     * 2. Injects `window.__putairWebViewId`, `brave_shields_shim.js`, and `universal_upload_hook.js`
+     *    via `WebViewCompat.addDocumentStartJavaScript` (with `onPageStarted` fallback only when
+     *    `DOCUMENT_START_SCRIPT` is unavailable).
+     * 3. Binds a `WebChromeClient` capturing exact `webviewId` in `onShowFileChooser`.
+     */
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun createManagedWebView(): ManagedWebView {
+    private fun createConfiguredWebView(webviewId: String): ManagedWebView {
         configureServiceWorkers()
 
-        val webviewId = "wv_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val mutableContext = MutableContextWrapper(appContext.applicationContext)
         val liveActivity = currentActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
             ?: (appContext as? PutInAirApp)?.currentResumedActivity()
@@ -988,24 +1025,16 @@ class WebViewHolder(private val appContext: Context) {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, true)
 
-        // Inject unique window.__putairWebViewId BEFORE Brave Shields & Universal Upload Hook
+        // Single consolidated DOCUMENT_START bootstrap script guaranteeing exact execution order:
+        // 1) window.__putairWebViewId, 2) brave_shields_shim.js, 3) universal_upload_hook.js
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            val idBootstrapJs = "window.__putairWebViewId = ${JSONObject.quote(webviewId)};"
-            WebViewCompat.addDocumentStartJavaScript(webView, idBootstrapJs, setOf("*"))
-
-            val shieldsJs = readAssetText("brave_shields_shim.js")
-            val uploadHookJs = readAssetText("universal_upload_hook.js")
-            if (shieldsJs.isNotEmpty()) {
-                WebViewCompat.addDocumentStartJavaScript(webView, shieldsJs, setOf("*"))
-            }
-            if (uploadHookJs.isNotEmpty()) {
-                WebViewCompat.addDocumentStartJavaScript(webView, uploadHookJs, setOf("*"))
-            }
+            val bootstrapScript = buildDocumentStartBootstrapScript(webviewId)
+            WebViewCompat.addDocumentStartJavaScript(webView, bootstrapScript, setOf("*"))
         }
 
-        // Thin JS Bridge forwarding uploads & heartbeats tagged with this WebView's unique ID.
-        // All heavy I/O, FD opens, cookie lookups, and JNI dispatches run on Dispatchers.IO so
-        // neither the main thread nor Chromium's JavaBridge thread is ever starved.
+        // Thin JS Bridge forwarding uploads, observed Mode-B progress & heartbeats tagged with
+        // this WebView's unique ID. All heavy I/O, FD opens, cookie lookups, and JNI dispatches
+        // run on Dispatchers.IO so neither the main thread nor JavaBridge is ever starved.
         webView.addJavascriptInterface(
             object {
                 @JavascriptInterface
@@ -1030,35 +1059,76 @@ class WebViewHolder(private val appContext: Context) {
                 }
 
                 @JavascriptInterface
-                fun onWebWorkerUploadProgress(
+                fun onExternalUploadProgress(
                     jsWebViewId: String,
-                    sessionId: String,
+                    pickedFileId: String,
                     realFileName: String,
-                    uploadedBytes: Long,
-                    totalBytes: Long,
                     targetUrl: String,
-                    isDone: Boolean
+                    deltaBytes: Long,
+                    totalBytes: Long,
+                    isDone: Boolean,
+                    isFailed: Boolean
                 ) {
                     val resolvedWvid = jsWebViewId.ifBlank { webviewId }
+                    val resolvedPid = pickedFileId.trim().ifBlank {
+                        NativeBridge.getLatestPickedFileMeta(resolvedWvid)?.id.orEmpty()
+                    }
                     managed.lastActivityMs = System.currentTimeMillis()
-                    if (!isDone) {
+                    if (!isDone && !isFailed) {
                         NativeBridge.markJsSessionStarting(resolvedWvid)
+                    }
+                    val logKey = "$resolvedWvid::${resolvedPid.ifBlank { realFileName }}"
+                    if (loggedObservedSessions.add(logKey)) {
+                        Log.i(
+                            UPLOAD_LOG_TAG,
+                            "upload_start mode=observed wvid=$resolvedWvid pickedFileId=$resolvedPid name=$realFileName total=$totalBytes url=${targetUrl.take(120)}"
+                        )
+                    }
+                    if (isDone || isFailed) {
+                        loggedObservedSessions.remove(logKey)
+                        Log.i(
+                            UPLOAD_LOG_TAG,
+                            "upload_ext_end wvid=$resolvedWvid pickedFileId=$resolvedPid done=$isDone failed=$isFailed delta=$deltaBytes total=$totalBytes"
+                        )
                     }
                     ioScope.launch {
                         NativeBridge.reportExternalUploadProgress(
                             webviewId = resolvedWvid,
-                            sessionId = sessionId,
+                            pickedFileId = resolvedPid,
                             fileName = realFileName,
                             targetUrl = targetUrl,
-                            uploadedBytes = uploadedBytes,
+                            deltaBytes = deltaBytes,
                             totalBytes = totalBytes,
-                            isDone = isDone
+                            isDone = isDone,
+                            isFailed = isFailed
                         )
-                        if (!isDone) {
+                        if (!isDone && !isFailed) {
                             ensureActiveForBackgroundUpload()
                             UploadForegroundService.ensureRunning(appContext)
                         }
                     }
+                }
+
+                @JavascriptInterface
+                fun onWebWorkerUploadProgress(
+                    jsWebViewId: String,
+                    sessionId: String,
+                    realFileName: String,
+                    deltaBytes: Long,
+                    totalBytes: Long,
+                    targetUrl: String,
+                    isDone: Boolean
+                ) {
+                    onExternalUploadProgress(
+                        jsWebViewId = jsWebViewId,
+                        pickedFileId = sessionId,
+                        realFileName = realFileName,
+                        targetUrl = targetUrl,
+                        deltaBytes = deltaBytes,
+                        totalBytes = totalBytes,
+                        isDone = isDone,
+                        isFailed = false
+                    )
                 }
 
                 @JavascriptInterface
@@ -1260,6 +1330,10 @@ class WebViewHolder(private val appContext: Context) {
                         val uploadId = NativeBridge.startUpload(nativeReq, pfd)
                         if (uploadId != null) {
                             if (uploadId != "passthrough") {
+                                Log.i(
+                                    UPLOAD_LOG_TAG,
+                                    "upload_start mode=rust id=$uploadId wvid=$resolvedWebViewId pickedFileId=$pickedFileId name=$realFileName slice=$sliceLength total=$expectedTotal url=${targetUrl.take(120)}"
+                                )
                                 ensureActiveForBackgroundUpload()
                                 UploadForegroundService.ensureRunning(appContext)
                             }
@@ -1341,6 +1415,7 @@ class WebViewHolder(private val appContext: Context) {
             ): Boolean {
                 val cb = filePathCallback ?: return false
                 lastFileChooserWebViewId = managed.webviewId
+                pendingFileChooserWebViewByCallback[System.identityHashCode(cb)] = managed.webviewId
                 return fileChooserDelegate?.invoke(cb) ?: false
             }
         }
@@ -1445,15 +1520,13 @@ class WebViewHolder(private val appContext: Context) {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                view?.evaluateJavascript(
-                    "window.__putairWebViewId = ${JSONObject.quote(webviewId)};",
-                    null
-                )
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    val uploadHookJs = readAssetText("universal_upload_hook.js")
-                    if (uploadHookJs.isNotEmpty()) {
-                        view?.evaluateJavascript(uploadHookJs, null)
-                    }
+                    view?.evaluateJavascript(buildDocumentStartBootstrapScript(webviewId), null)
+                } else {
+                    view?.evaluateJavascript(
+                        "window.__putairWebViewId = ${JSONObject.quote(webviewId)};",
+                        null
+                    )
                 }
                 if (favicon != null && _activeWebView.value?.webviewId == managed.webviewId) {
                     currentFaviconBitmap = favicon
@@ -1641,6 +1714,20 @@ class WebViewHolder(private val appContext: Context) {
             (host == "spacebyte.in" || host.endsWith(".spacebyte.in"))
     }
 
+    private fun buildDocumentStartBootstrapScript(webviewId: String): String {
+        val sb = StringBuilder(4096)
+        sb.append("window.__putairWebViewId = ").append(JSONObject.quote(webviewId)).append(";\n")
+        val shieldsJs = readAssetText("brave_shields_shim.js")
+        if (shieldsJs.isNotEmpty()) {
+            sb.append(shieldsJs).append('\n')
+        }
+        val uploadHookJs = readAssetText("universal_upload_hook.js")
+        if (uploadHookJs.isNotEmpty()) {
+            sb.append(uploadHookJs).append('\n')
+        }
+        return sb.toString()
+    }
+
     private fun readAssetText(fileName: String): String =
         jsAssetCache.getOrPut(fileName) {
             runCatching { appContext.assets.open(fileName).bufferedReader().use { it.readText() } }
@@ -1667,6 +1754,7 @@ class WebViewHolder(private val appContext: Context) {
 
     companion object {
         private const val TAG = "PutAirWebViewHolder"
+        private const val UPLOAD_LOG_TAG = "PutAirUpload"
         const val MAX_PARKED_WEBVIEWS = 2
         private const val PARKED_IDLE_TIMEOUT_MS = 5 * 60 * 1000L // 5-minute safety timeout
         private const val PULSE_MIN_INTERVAL_MS = 2_000L // Prevent redundant main-thread pulse bursts

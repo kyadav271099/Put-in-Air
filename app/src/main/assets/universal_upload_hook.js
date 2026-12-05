@@ -311,53 +311,267 @@
     }
   }
 
-  // Filters out secondary thumbnail/preview/cover/poster/avatar and tiny metadata/RPC requests
+  // Filters out secondary thumbnail/preview/cover/poster/avatar and small JSON/text API RPCs
   // so sites like spacebyte.in NEVER spawn a 2nd card alongside the user's real file upload.
-  function isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySize, bodyMime, bodyName) {
+  // CRITICAL: NEVER skips binary chunks (application/octet-stream, empty MIME, Uint8Array,
+  // ArrayBuffer, or binary Blob) just because size < 512 KB — Mega.nz ramps chunks starting at
+  // 128 KB, 256 KB, 384 KB to *.userstorage.mega.co.nz/ul/...
+  function isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySize, bodyMime, bodyName, isBinaryLike) {
+    // 1. Explicit thumbnail/preview/poster/cover/avatar URL or filename
     if (isThumbnailOrPreviewUrl(absUrl)) {
       return true;
     }
+    var pf = getFreshOsPickedFile();
     if (bodyName && THUMB_FIELD_REGEX.test(String(bodyName))) {
-      var pfCheck = getFreshOsPickedFile();
-      if (!pfCheck || String(pfCheck.name || '').toLowerCase() !== String(bodyName).toLowerCase()) {
+      if (!pf || String(pf.name || '').toLowerCase() !== String(bodyName).toLowerCase()) {
         return true;
       }
     }
 
-    var ct = String(bodyMime || getHeaderCaseInsensitive(headersMap, 'content-type') || '').toLowerCase();
-    if (isStrictNonFileContentType(ct)) {
-      return true;
-    }
+    // 2. Mega RPC endpoints (/cs, /sc, /wsc) are always control-plane API calls
+    try {
+      var uPath = (new URL(absUrl).pathname || '').toLowerCase();
+      if (uPath === '/cs' || uPath === '/sc' || uPath === '/wsc' || uPath.indexOf('/cs/') === 0) {
+        return true;
+      }
+    } catch (e) {}
 
-    var hasChunkCue = isChunkedEndpointUrl(absUrl) || hasChunkedHeaders(headersMap);
-    var pf = getFreshOsPickedFile();
-    if (pf && pf.size > 0) {
+    var ct = String(bodyMime || getHeaderCaseInsensitive(headersMap, 'content-type') || '').toLowerCase();
+    var isBinaryMime = !ct || ct.indexOf('application/octet-stream') === 0 || ct.indexOf('binary/') === 0;
+
+    // 3. Explicit image/* preview/thumbnail (< 512 KB) when picked file is NOT an image and > 2 MB
+    if (pf && pf.size > TWO_MB_BYTES) {
       var pfMime = String(pf.mime || pf.type || '').toLowerCase();
       var pickedIsImage = pfMime.indexOf('image/') === 0;
       var bodyIsImage = ct.indexOf('image/') === 0;
-
-      // Secondary thumbnail/preview image generated for a large non-image file (e.g. video/archive)
-      if (pf.size > TWO_MB_BYTES && !pickedIsImage) {
-        if (bodyIsImage) return true;
-        if (!hasChunkCue && bodySize > 0 && bodySize < HALF_MB_BYTES) {
-          return true;
-        }
-      }
-
-      // Small metadata / presign / commit / RPC call fired alongside a >= 256 KB picked file
-      if (pf.size >= QUARTER_MB_BYTES && !hasChunkCue && bodySize > 0 && bodySize < BINARY_THRESHOLD_BYTES) {
+      if (!pickedIsImage && bodyIsImage && bodySize > 0 && bodySize < HALF_MB_BYTES) {
         return true;
       }
     }
 
-    // Reject text/* payloads unless posting binary data to a cloud storage upload host (e.g. Mega)
-    if (ct.indexOf('text/') === 0 && !isMegaUserStorageUrl(absUrl)) {
-      if (!isCloudStorageUploadUrl(absUrl) || bodySize < BINARY_THRESHOLD_BYTES) {
+    // 4. Small JSON / text / form-urlencoded API RPC (< 64 KB)
+    var isRpcMime = isStrictNonFileContentType(ct) || ct.indexOf('text/') === 0;
+    if (isRpcMime && !isMegaUserStorageUrl(absUrl)) {
+      if (bodySize < BINARY_THRESHOLD_BYTES || isStrictNonFileContentType(ct)) {
         return true;
       }
+    }
+
+    // Never drop binary chunks (Uint8Array / ArrayBuffer / octet-stream / empty MIME) solely for < 512 KB
+    if (isBinaryLike || isBinaryMime) {
+      return false;
     }
 
     return false;
+  }
+
+  // Determines whether a request should use Mode B (Observed Native XHR/Fetch):
+  // Allows the browser's own authenticated XHR/fetch to stream directly (100% compatible with
+  // Mega's plain-text completion handle, SpaceByte/S3/R2 presigned ETag headers & CORS preflights)
+  // while forwarding real-time incremental deltaBytes + heartbeats into PutAirBridge -> Rust/C++20.
+  function shouldUseObservedNativeMode(absUrl, method, headersMap) {
+    try {
+      var u = new URL(absUrl);
+      var host = (u.hostname || '').toLowerCase();
+      var path = (u.pathname || '').toLowerCase();
+      var search = (u.search || '').toLowerCase();
+      var m = String(method || '').toUpperCase();
+
+      // Mega.nz encrypted chunk storage
+      if (host.indexOf('userstorage.mega.co.nz') >= 0) {
+        return true;
+      }
+      // SpaceByte direct & presigned uploads
+      if (host === 'spacebyte.in' || host.endsWith('.spacebyte.in')) {
+        return true;
+      }
+      // Presigned S3 / Cloudflare R2 / GCS / B2 / Azure Blob / Spaces / Wasabi streams
+      var isPresignedQuery = search.indexOf('x-amz-signature=') >= 0 ||
+        search.indexOf('x-goog-signature=') >= 0 ||
+        search.indexOf('x-amz-credential=') >= 0 ||
+        search.indexOf('sig=') >= 0 ||
+        search.indexOf('uploadid=') >= 0 ||
+        search.indexOf('partnumber=') >= 0;
+      if (isPresignedQuery) {
+        return true;
+      }
+      var isObjectStorageHost = host.indexOf('r2.cloudflarestorage.com') >= 0 ||
+        host.indexOf('amazonaws.com') >= 0 ||
+        host.indexOf('storage.googleapis.com') >= 0 ||
+        host.indexOf('backblazeb2.com') >= 0 ||
+        host.indexOf('blob.core.windows.net') >= 0 ||
+        host.indexOf('digitaloceanspaces.com') >= 0 ||
+        host.indexOf('wasabisys.com') >= 0;
+      if (isObjectStorageHost && (m === 'PUT' || path.indexOf('/ul/') >= 0)) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // Synchronously inspects a Mode-B outgoing body without copying/draining bytes so native XHR/fetch
+  // runs immediately at full Chromium speed while reporting accurate pickedFileId & byte deltas.
+  function inspectObservedUploadBody(body, headersMap, absUrl, method) {
+    if (!body) return null;
+    if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
+      return null;
+    }
+    if (isThumbnailOrPreviewUrl(absUrl)) return null;
+
+    var reqCt = getHeaderCaseInsensitive(headersMap, 'content-type');
+    var isApiEndpoint = isSmallAuthOrApiEndpoint(absUrl, headersMap);
+    var isMegaUrl = isMegaUserStorageUrl(absUrl);
+    var bodySize = 0;
+    var bodyMime = reqCt;
+    var bodyName = '';
+    var isBinaryLike = false;
+    var sliceMeta = null;
+    var hasExplicitFile = false;
+
+    if (typeof FormData !== 'undefined' && body instanceof FormData) {
+      var pfF = getFreshOsPickedFile();
+      var pickedIsLargeNonImageF = !!(pfF && pfF.size > TWO_MB_BYTES && String(pfF.mime || pfF.type || '').toLowerCase().indexOf('image/') !== 0);
+      var bestSize = 0;
+      var bestMime = '';
+      var bestName = '';
+      var bestSlice = null;
+      var bestIsFile = false;
+      if (typeof body.forEach === 'function') {
+        body.forEach(function (val, key) {
+          var isF = typeof File !== 'undefined' && val instanceof File;
+          var isB = typeof Blob !== 'undefined' && val instanceof Blob;
+          if (!isF && !isB) return;
+          var sz = val.size || 0;
+          var tp = String(val.type || '').toLowerCase();
+          var nm = isF ? String(val.name || '') : '';
+          var szMatch = matchesSelectedFileSize(sz);
+          var isThumb = isThumbnailFieldKey(key) ||
+            (nm && THUMB_FIELD_REGEX.test(nm) && (!pfF || pfF.name.toLowerCase() !== nm.toLowerCase())) ||
+            (pickedIsLargeNonImageF && !szMatch && tp.indexOf('image/') === 0 && sz < HALF_MB_BYTES);
+          var isJsonBlob = !isF && !szMatch && isStrictNonFileContentType(tp) && sz < BINARY_THRESHOLD_BYTES;
+          if (!isThumb && !isJsonBlob && sz >= bestSize) {
+            bestSize = sz;
+            bestMime = tp || 'application/octet-stream';
+            bestName = nm;
+            bestSlice = sliceMetaMap ? sliceMetaMap.get(val) : null;
+            bestIsFile = isF;
+          }
+        });
+      }
+      if (bestSize <= 0 && !bestIsFile) return null;
+      bodySize = bestSize;
+      bodyMime = bestMime || reqCt || 'application/octet-stream';
+      bodyName = bestName;
+      sliceMeta = bestSlice;
+      hasExplicitFile = bestIsFile;
+      isBinaryLike = !bodyMime || bodyMime.indexOf('application/octet-stream') === 0;
+    } else if ((typeof File !== 'undefined' && body instanceof File) ||
+               (typeof Blob !== 'undefined' && body instanceof Blob)) {
+      hasExplicitFile = typeof File !== 'undefined' && body instanceof File;
+      bodySize = body.size || 0;
+      bodyMime = body.type || reqCt || 'application/octet-stream';
+      bodyName = hasExplicitFile ? String(body.name || '') : '';
+      sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
+      isBinaryLike = !bodyMime || bodyMime.indexOf('application/octet-stream') === 0;
+    } else if (typeof ArrayBuffer !== 'undefined' &&
+               (body instanceof ArrayBuffer || (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body)))) {
+      bodySize = body.byteLength || 0;
+      bodyMime = reqCt || 'application/octet-stream';
+      bodyName = '';
+      isBinaryLike = true;
+    } else {
+      return null;
+    }
+
+    if (bodySize <= 0) return null;
+    if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySize, bodyMime, bodyName, isBinaryLike)) {
+      return null;
+    }
+    if (isApiEndpoint && !isMegaUrl && !hasExplicitFile && !matchesSelectedFileSize(bodySize) && bodySize < BINARY_THRESHOLD_BYTES) {
+      return null;
+    }
+
+    syncOsPickedFilesToSessions();
+    var fileSession = findMatchingFileSession(absUrl, bodyName, bodySize, sliceMeta);
+    var pf = getFreshOsPickedFile();
+    var host = extractHost(absUrl);
+    var rootDomain = extractRootDomain(host);
+    var pickedFileId = (fileSession && fileSession.pickedFileId)
+      ? fileSession.pickedFileId
+      : (pf && pf.id ? pf.id : '');
+
+    var realFileName = !isGenericBlobName(bodyName)
+      ? bodyName
+      : (fileSession && !isGenericBlobName(fileSession.realFileName)
+          ? fileSession.realFileName
+          : (pf && pf.name && !isGenericBlobName(pf.name)
+              ? pf.name
+              : (host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin')));
+
+    var rangeInfo = detectContentRangeOrTusTotal(headersMap);
+    var hasRangeHeaders = hasChunkedHeaders(headersMap);
+    var selectedSize = Math.max(
+      fileSession ? (fileSession.totalSizeBytes || 0) : 0,
+      sliceMeta ? (sliceMeta.parentSize || 0) : 0,
+      pf ? (pf.size || 0) : 0
+    );
+    var expectedTotalBytes = (rangeInfo && rangeInfo.total > 0)
+      ? Math.max(rangeInfo.total, selectedSize, bodySize)
+      : Math.max(selectedSize, bodySize);
+
+    var isChunked = isMegaUrl ||
+      isChunkedEndpointUrl(absUrl) ||
+      hasRangeHeaders ||
+      !!sliceMeta ||
+      (selectedSize > 0 && bodySize < Math.floor(selectedSize * 0.95));
+    var isSingleShot = !isChunked;
+
+    if (fileSession) {
+      fileSession.chunkCount += 1;
+      fileSession.bytesDispatched += bodySize;
+      fileSession.lastUsedAt = Date.now();
+    }
+
+    var sessionKey = pickedFileId
+      ? ('obs_' + pickedFileId)
+      : (fileSession ? fileSession.sessionId : ('obs_' + rootDomain));
+
+    return {
+      bodySize: bodySize,
+      bodyMime: bodyMime,
+      pickedFileId: pickedFileId,
+      realFileName: realFileName,
+      expectedTotalBytes: expectedTotalBytes,
+      isMegaUrl: isMegaUrl,
+      isChunked: isChunked,
+      isSingleShot: isSingleShot,
+      sessionKey: sessionKey
+    };
+  }
+
+  function isMegaFinalHandleResponse(respText) {
+    if (typeof respText !== 'string') return false;
+    var trimmed = respText.trim();
+    // Mega returns "" or "0" on intermediate chunks, negative integer "-..." on error,
+    // and a base64url node upload handle (~27-44 chars) on the final chunk.
+    if (trimmed.length < 20 || trimmed.charAt(0) === '-') return false;
+    return /^[A-Za-z0-9_-]{20,128}$/.test(trimmed);
+  }
+
+  function reportExternalProgressSafe(bridge, obs, deltaBytes, isDone, isFailed) {
+    if (!bridge || typeof bridge.onExternalUploadProgress !== 'function') return;
+    try {
+      bridge.onExternalUploadProgress(
+        getWebViewId(),
+        String(obs.pickedFileId || ''),
+        String(obs.realFileName || 'upload.bin'),
+        String(obs.absUrl || ''),
+        Math.max(0, Math.floor(deltaBytes || 0)),
+        Math.max(0, Math.floor(obs.expectedTotalBytes || 0)),
+        !!isDone,
+        !!isFailed
+      );
+    } catch (e) {}
   }
 
   function getFreshOsPickedFile() {
@@ -1285,7 +1499,8 @@
 
       if (eligibleFileCount === 0 || largestFileIdx < 0) return Promise.resolve(null);
       var bestEntry = entries[largestFileIdx];
-      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bestEntry.size, bestEntry.mime, bestEntry.name)) {
+      var bestIsBinary = !bestEntry.mime || bestEntry.mime.indexOf('application/octet-stream') === 0;
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bestEntry.size, bestEntry.mime, bestEntry.name, bestIsBinary)) {
         return Promise.resolve(null);
       }
       if (isApiEndpoint && largestFileSize < BINARY_THRESHOLD_BYTES && !hasExplicitRealFile && !hasSizeMatch) {
@@ -1349,8 +1564,9 @@
       var matchesSelected = matchesSelectedFileSize(bodySizeB);
       var isCloudUrlB = isCloudStorageUploadUrl(absUrl);
       var hasPickedB = hasFreshPickedFile();
+      var isBinaryBlobB = !blobCt || String(blobCt).toLowerCase().indexOf('application/octet-stream') === 0;
 
-      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySizeB, blobCt, blobNameB)) {
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySizeB, blobCt, blobNameB, isBinaryBlobB)) {
         return Promise.resolve(null);
       }
       if (!isFileObjB && !matchesSelected && bodySizeB < BINARY_THRESHOLD_BYTES &&
@@ -1382,7 +1598,7 @@
       });
     }
 
-    // Case C: ArrayBuffer or ArrayBufferView (Uint8Array, Int8Array, DataView — including Mega.nz encrypted chunks)
+    // Case C: ArrayBuffer or ArrayBufferView (Uint8Array, Int8Array, DataView — exact byteOffset/byteLength slicing)
     var isArrayBuffer = typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer;
     var isArrayView = typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body);
     if (isArrayBuffer || isArrayView) {
@@ -1392,7 +1608,7 @@
       var hasPickedC = hasFreshPickedFile();
       var isStrictRpcC = isStrictNonFileContentType(reqCt);
 
-      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, byteLen, reqCt, '')) {
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, byteLen, reqCt, '', true)) {
         return Promise.resolve(null);
       }
       var allowBinaryC = !isStrictRpcC && (
@@ -1403,7 +1619,12 @@
       );
       if (allowBinaryC) {
         var contentType = reqCt || 'application/octet-stream';
-        var wrappedBlob = new Blob([body], { type: contentType });
+        // CRITICAL: always slice exact [byteOffset .. byteOffset + byteLength) for ArrayBufferView
+        var exactPart = isArrayView
+          ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+          : new Uint8Array(body);
+        var wrappedBlob = new Blob([exactPart], { type: contentType });
+        exactPart = null;
         body = null;
         return resolveFileOrBlobToNativeToken(wrappedBlob, '', absUrl).then(function (resolved) {
           wrappedBlob = null;
@@ -1829,6 +2050,79 @@
         return Reflect.apply(origXhrSend, xhr, arguments);
       }
 
+      // MODE B: Observed Native XHR for strict presigned/encrypted streams
+      // (Mega.nz *.userstorage.mega.co.nz, SpaceByte, S3/R2/GCS/B2 presigned PUTs).
+      // Lets Chromium execute the authenticated XHR directly (preserving Mega's plain-text
+      // completion handle, S3/R2 ETag/Location headers, and CORS preflights) while reporting
+      // live incremental deltaBytes + heartbeats into PutAirBridge -> Rust/C++20.
+      if (shouldUseObservedNativeMode(absUrl, method, headersMap)) {
+        var obs = inspectObservedUploadBody(body, headersMap, absUrl, method);
+        if (obs) {
+          obs.absUrl = absUrl;
+          var lastReportedLoaded = 0;
+          var lastProgressPushMs = 0;
+          var finalized = false;
+
+          markChunkStarted(obs.sessionKey, true);
+          reportExternalProgressSafe(bridge, obs, 0, false, false);
+
+          if (xhr.upload && typeof xhr.upload.addEventListener === 'function') {
+            xhr.upload.addEventListener('progress', function (ev) {
+              if (finalized) return;
+              try {
+                var loaded = Math.max(0, Number(ev && ev.loaded) || 0);
+                var delta = loaded - lastReportedLoaded;
+                var nowMs = Date.now();
+                if (delta > 0 && (delta >= 32768 || (nowMs - lastProgressPushMs) >= 100 || (ev.total && loaded >= ev.total))) {
+                  lastReportedLoaded = loaded;
+                  lastProgressPushMs = nowMs;
+                  reportExternalProgressSafe(bridge, obs, delta, false, false);
+                }
+              } catch (e) {}
+            });
+          }
+
+          xhr.addEventListener('load', function () {
+            if (finalized) return;
+            finalized = true;
+            try {
+              var ok = xhr.status >= 200 && xhr.status < 300;
+              var remaining = Math.max(0, obs.bodySize - lastReportedLoaded);
+              if (ok) {
+                var respIsMegaDone = false;
+                if (obs.isMegaUrl && (!xhr.responseType || xhr.responseType === 'text')) {
+                  try { respIsMegaDone = isMegaFinalHandleResponse(xhr.responseText); } catch (e) {}
+                }
+                var isDone = obs.isSingleShot || respIsMegaDone;
+                reportExternalProgressSafe(bridge, obs, remaining, isDone, false);
+                markChunkFinished(obs.sessionKey, true, isDone);
+              } else {
+                reportExternalProgressSafe(bridge, obs, 0, false, true);
+                markChunkFinished(obs.sessionKey, true, true);
+              }
+            } catch (e) {
+              markChunkFinished(obs.sessionKey, true, false);
+            }
+          });
+
+          xhr.addEventListener('error', function () {
+            if (finalized) return;
+            finalized = true;
+            reportExternalProgressSafe(bridge, obs, 0, false, true);
+            markChunkFinished(obs.sessionKey, true, true);
+          });
+
+          xhr.addEventListener('abort', function () {
+            if (finalized) return;
+            finalized = true;
+            reportExternalProgressSafe(bridge, obs, 0, false, true);
+            markChunkFinished(obs.sessionKey, true, true);
+          });
+        }
+        return Reflect.apply(origXhrSend, xhr, arguments);
+      }
+
+      // MODE A: Full Rust Native Handoff (Proton Drive, standard forms & non-presigned uploads)
       var args = arguments;
       analyzeBody(body, headersMap, absUrl).then(function (analyzed) {
         if (!analyzed) {
@@ -1869,7 +2163,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 6. window.fetch Interception (preserves Request/Response/Headers untouched)
+  // 6. window.fetch Interception (Dual-Mode: Mode B Observed Native + Mode A Rust)
   // ---------------------------------------------------------------------------
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
@@ -1892,6 +2186,49 @@
       Object.keys(initHeaders).forEach(function (k) { mergedHeaders[k] = initHeaders[k]; });
 
       var body = init && init.body !== undefined ? init.body : null;
+
+      // MODE B for Fetch: stream directly via native Chromium fetch while pushing
+      // real-time progress + heartbeats into PutAirBridge -> Rust/C++20.
+      if (body && shouldUseObservedNativeMode(absUrl, method, mergedHeaders)) {
+        var obsFetch = inspectObservedUploadBody(body, mergedHeaders, absUrl, method);
+        if (obsFetch) {
+          obsFetch.absUrl = absUrl;
+          markChunkStarted(obsFetch.sessionKey, true);
+          reportExternalProgressSafe(bridge, obsFetch, 0, false, false);
+          return Reflect.apply(origFetch, this, arguments).then(function (resp) {
+            if (resp && resp.ok) {
+              if (obsFetch.isMegaUrl) {
+                try {
+                  resp.clone().text().then(function (txt) {
+                    var megaDone = isMegaFinalHandleResponse(txt);
+                    reportExternalProgressSafe(bridge, obsFetch, obsFetch.bodySize, megaDone, false);
+                    markChunkFinished(obsFetch.sessionKey, true, megaDone);
+                  }).catch(function () {
+                    reportExternalProgressSafe(bridge, obsFetch, obsFetch.bodySize, false, false);
+                    markChunkFinished(obsFetch.sessionKey, true, false);
+                  });
+                } catch (e) {
+                  reportExternalProgressSafe(bridge, obsFetch, obsFetch.bodySize, false, false);
+                  markChunkFinished(obsFetch.sessionKey, true, false);
+                }
+              } else {
+                reportExternalProgressSafe(bridge, obsFetch, obsFetch.bodySize, obsFetch.isSingleShot, false);
+                markChunkFinished(obsFetch.sessionKey, true, obsFetch.isSingleShot);
+              }
+            } else {
+              reportExternalProgressSafe(bridge, obsFetch, 0, false, true);
+              markChunkFinished(obsFetch.sessionKey, true, true);
+            }
+            return resp;
+          }, function (err) {
+            reportExternalProgressSafe(bridge, obsFetch, 0, false, true);
+            markChunkFinished(obsFetch.sessionKey, true, true);
+            throw err;
+          });
+        }
+        return Reflect.apply(origFetch, this, arguments);
+      }
+
       if (!body && typeof Request !== 'undefined' && input instanceof Request) {
         if (isSmallAuthOrApiEndpoint(absUrl, mergedHeaders)) {
           return Reflect.apply(origFetch, this, arguments);
@@ -1903,6 +2240,38 @@
             ct.indexOf('multipart/') >= 0 ||
             isCloudStorageUploadUrl(absUrl) ||
             hasFreshPickedFile()) {
+          if (shouldUseObservedNativeMode(absUrl, method, mergedHeaders)) {
+            var pfReq = getFreshOsPickedFile();
+            var reqCl = cl > 0 ? cl : (pfReq ? (pfReq.size || 0) : 0);
+            if (reqCl > 0 && !isAuxiliaryThumbnailOrMetadataRequest(absUrl, mergedHeaders, reqCl, ct, '', true)) {
+              var obsReq = inspectObservedUploadBody(new Uint8Array(1), mergedHeaders, absUrl, method);
+              if (obsReq) {
+                var selSz = Math.max(obsReq.expectedTotalBytes || 0, pfReq ? (pfReq.size || 0) : 0, reqCl);
+                obsReq.absUrl = absUrl;
+                obsReq.bodySize = reqCl;
+                obsReq.expectedTotalBytes = selSz;
+                obsReq.isChunked = obsReq.isMegaUrl || isChunkedEndpointUrl(absUrl) || hasChunkedHeaders(mergedHeaders) || (selSz > 0 && reqCl < Math.floor(selSz * 0.95));
+                obsReq.isSingleShot = !obsReq.isChunked;
+                markChunkStarted(obsReq.sessionKey, true);
+                reportExternalProgressSafe(bridge, obsReq, 0, false, false);
+                return Reflect.apply(origFetch, this, arguments).then(function (resp) {
+                  if (resp && resp.ok) {
+                    reportExternalProgressSafe(bridge, obsReq, obsReq.bodySize, obsReq.isSingleShot, false);
+                    markChunkFinished(obsReq.sessionKey, true, obsReq.isSingleShot);
+                  } else {
+                    reportExternalProgressSafe(bridge, obsReq, 0, false, true);
+                    markChunkFinished(obsReq.sessionKey, true, true);
+                  }
+                  return resp;
+                }, function (err) {
+                  reportExternalProgressSafe(bridge, obsReq, 0, false, true);
+                  markChunkFinished(obsReq.sessionKey, true, true);
+                  throw err;
+                });
+              }
+            }
+            return Reflect.apply(origFetch, this, arguments);
+          }
           var cloned = input.clone();
           return cloned.blob().then(function (reqBlob) {
             return handleFetchUpload(input, init, absUrl, method, mergedHeaders, reqBlob, null);
@@ -1915,13 +2284,45 @@
 
       if (!body) return Reflect.apply(origFetch, this, arguments);
 
-      // ReadableStream body support (drains safely to Blob once; replays Blob if not intercepted)
+      // ReadableStream body support: Mode B streams natively without draining; Mode A drains once
       if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
         if (isSmallAuthOrApiEndpoint(absUrl, mergedHeaders)) {
           return Reflect.apply(origFetch, this, arguments);
         }
         var streamCt = getHeaderCaseInsensitive(mergedHeaders, 'content-type') || 'application/octet-stream';
         var streamCl = parseInt(getHeaderCaseInsensitive(mergedHeaders, 'content-length') || '0', 10) || 0;
+        if (shouldUseObservedNativeMode(absUrl, method, mergedHeaders)) {
+          var pfStream = getFreshOsPickedFile();
+          var estStreamSize = streamCl > 0 ? streamCl : (pfStream ? (pfStream.size || 0) : 0);
+          if (estStreamSize > 0 && !isAuxiliaryThumbnailOrMetadataRequest(absUrl, mergedHeaders, estStreamSize, streamCt, '', true)) {
+            var obsStream = inspectObservedUploadBody(new Uint8Array(1), mergedHeaders, absUrl, method);
+            if (obsStream) {
+              var selStreamSz = Math.max(obsStream.expectedTotalBytes || 0, pfStream ? (pfStream.size || 0) : 0, estStreamSize);
+              obsStream.absUrl = absUrl;
+              obsStream.bodySize = estStreamSize;
+              obsStream.expectedTotalBytes = selStreamSz;
+              obsStream.isChunked = obsStream.isMegaUrl || isChunkedEndpointUrl(absUrl) || hasChunkedHeaders(mergedHeaders) || (selStreamSz > 0 && estStreamSize < Math.floor(selStreamSz * 0.95));
+              obsStream.isSingleShot = !obsStream.isChunked;
+              markChunkStarted(obsStream.sessionKey, true);
+              reportExternalProgressSafe(bridge, obsStream, 0, false, false);
+              return Reflect.apply(origFetch, this, arguments).then(function (resp) {
+                if (resp && resp.ok) {
+                  reportExternalProgressSafe(bridge, obsStream, obsStream.bodySize, obsStream.isSingleShot, false);
+                  markChunkFinished(obsStream.sessionKey, true, obsStream.isSingleShot);
+                } else {
+                  reportExternalProgressSafe(bridge, obsStream, 0, false, true);
+                  markChunkFinished(obsStream.sessionKey, true, true);
+                }
+                return resp;
+              }, function (err) {
+                reportExternalProgressSafe(bridge, obsStream, 0, false, true);
+                markChunkFinished(obsStream.sessionKey, true, true);
+                throw err;
+              });
+            }
+          }
+          return Reflect.apply(origFetch, this, arguments);
+        }
         if (streamCl >= BINARY_THRESHOLD_BYTES ||
             streamCt.toLowerCase().indexOf('octet-stream') >= 0 ||
             isCloudStorageUploadUrl(absUrl) ||

@@ -247,28 +247,30 @@ Java_com_putair_putair_NativeBridge_putair_1report_1external_1upload_1progress(
     JNIEnv* env,
     jobject /*thiz*/,
     jstring webviewId,
-    jstring sessionId,
+    jstring pickedFileId,
     jstring fileName,
     jstring targetUrl,
-    jlong uploadedBytes,
+    jlong deltaBytes,
     jlong totalBytes,
-    jboolean isDone
+    jboolean isDone,
+    jboolean isFailed
 ) {
     try {
         const std::string wvid = jstringToStdString(env, webviewId);
-        const std::string sid = jstringToStdString(env, sessionId);
+        const std::string pid = jstringToStdString(env, pickedFileId);
         const std::string fname = jstringToStdString(env, fileName);
         const std::string url = jstringToStdString(env, targetUrl);
-        const uint64_t up = uploadedBytes > 0 ? static_cast<uint64_t>(uploadedBytes) : 0ULL;
+        const uint64_t delta = deltaBytes > 0 ? static_cast<uint64_t>(deltaBytes) : 0ULL;
         const uint64_t tot = totalBytes > 0 ? static_cast<uint64_t>(totalBytes) : 0ULL;
         char* resp = putair_report_external_upload_progress(
             wvid.c_str(),
-            sid.c_str(),
+            pid.c_str(),
             fname.c_str(),
             url.c_str(),
-            up,
+            delta,
             tot,
-            isDone == JNI_TRUE
+            isDone == JNI_TRUE,
+            isFailed == JNI_TRUE
         );
         return rustStringToJstringAndFree(env, resp);
     } catch (...) {
