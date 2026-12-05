@@ -39,3 +39,8 @@ Quick Setup for Best Results
 ​1. Allow Unrestricted Battery: Open your phone's App Info → Battery → Unrestricted (or tap the prompt inside the app) so Android doesn't put uploads to sleep when your screen is locked.
 
 2. Optional Tor Uploads: Install and turn on Orbot, then toggle Tor on in the top-right corner of the Uploads screen.
+
+
+my notes 
+i build this app by ai i have zero knowledge of code,
+I built this app because on the internet I wasn't able to find any of this kind of app
