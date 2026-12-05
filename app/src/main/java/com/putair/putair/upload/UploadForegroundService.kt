@@ -200,7 +200,10 @@ class UploadForegroundService : Service() {
 
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         isScreenOff = pm != null && !pm.isInteractive
-        NativeBridge.setScreenOffState(isScreenOff)
+        val initialScreenOff = isScreenOff
+        serviceScope.launch(Dispatchers.IO) {
+            NativeBridge.setScreenOffState(initialScreenOff)
+        }
 
         registerScreenStateReceiver()
         observeNativeTelemetry()
@@ -826,7 +829,11 @@ class UploadForegroundService : Service() {
             }
         }
 
+        @Volatile
+        private var channelsInitialized: Boolean = false
+
         fun ensureNotificationChannels(context: Context) {
+            if (channelsInitialized) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val uploadChannel = NotificationChannel(
                 CHANNEL_UPLOADS,
@@ -844,6 +851,7 @@ class UploadForegroundService : Service() {
             }
             nm.createNotificationChannel(uploadChannel)
             nm.createNotificationChannel(captchaChannel)
+            channelsInitialized = true
         }
 
         fun showCaptchaNotification(context: Context, challenge: CaptchaChallenge) {

@@ -232,6 +232,15 @@ object NativeBridge {
     private external fun nativePing(): String
     private external fun putair_init(dbPath: String, adblockDir: String): Int
     private external fun putair_start_upload(requestJson: String, detachedFd: Int): String
+    private external fun putair_report_external_upload_progress(
+        webviewId: String,
+        sessionId: String,
+        fileName: String,
+        targetUrl: String,
+        uploadedBytes: Long,
+        totalBytes: Long,
+        isDone: Boolean
+    ): String
     private external fun putair_notify_session_heartbeat(
         webviewId: String,
         sessionId: String,
@@ -877,6 +886,110 @@ object NativeBridge {
         return uploadId
     }
 
+    /**
+     * Ingests real-time byte progress from WebWorker-driven encrypted chunk uploads (e.g., Mega's
+     * `blob:https://mega.nz/...` workers posting to `*.userstorage.mega.co.nz`) into Rust
+     * `UploadEngine::report_external_upload_progress`, unifying them into 1 SQLite card and
+     * keeping `isJsSessionActive(webviewId) == true` so `KeepAliveWebView` parks cleanly.
+     */
+    fun reportExternalUploadProgress(
+        webviewId: String,
+        sessionId: String,
+        fileName: String,
+        targetUrl: String,
+        uploadedBytes: Long,
+        totalBytes: Long,
+        isDone: Boolean
+    ): String? {
+        val cleanWvid = webviewId.trim()
+        val safeUp = uploadedBytes.coerceAtLeast(0L)
+        val safeTotal = maxOf(totalBytes.coerceAtLeast(0L), safeUp)
+        val now = System.currentTimeMillis()
+
+        if (cleanWvid.isNotEmpty() && !isDone) {
+            val prevCount = webviewJsHeartbeats[cleanWvid]?.first ?: 0
+            webviewJsHeartbeats[cleanWvid] = maxOf(1, prevCount) to now
+            recomputeTotalWebActiveCount()
+        }
+
+        if (!isNativeLoaded) {
+            val existing = _uploads.value.firstOrNull { rec ->
+                rec.status != "CANCELLED" && (
+                    (sessionId.isNotBlank() && rec.parentSessionId == sessionId) ||
+                        (cleanWvid.isNotEmpty() && rec.webviewId == cleanWvid &&
+                            fileName.isNotBlank() && rec.fileName.equals(fileName, ignoreCase = true))
+                    )
+            }
+            val finalStatus = if (isDone) "COMPLETED" else "ACTIVE"
+            val finalUploaded = if (isDone) safeTotal else maxOf(existing?.uploadedBytes ?: 0L, safeUp)
+            if (existing != null) {
+                val updated = existing.copy(
+                    status = finalStatus,
+                    uploadedBytes = finalUploaded,
+                    totalBytes = maxOf(existing.totalBytes, safeTotal),
+                    chunkCount = existing.chunkCount + 1,
+                    speedBps = if (isDone) 0L else existing.speedBps,
+                    etaSeconds = if (isDone) 0L else existing.etaSeconds,
+                    lastChunkTimestampMs = now,
+                    updatedAtMs = now
+                )
+                _uploads.update { list -> list.map { if (it.id == existing.id) updated else it } }
+                if (isDone && cleanWvid.isNotEmpty()) {
+                    webviewJsHeartbeats.remove(cleanWvid)
+                    recomputeTotalWebActiveCount()
+                    _webviewSessionDoneEvents.tryEmit(cleanWvid)
+                }
+                return existing.id
+            }
+            val previewId = "worker_${UUID.randomUUID().toString().take(8)}"
+            val route = if (targetUrl.contains(".onion", ignoreCase = true)) {
+                "Tor .onion"
+            } else if (_torEnabled.value) {
+                "Tor"
+            } else {
+                "Direct"
+            }
+            val rec = UploadRecord(
+                id = previewId,
+                requestId = sessionId,
+                webviewId = cleanWvid,
+                parentSessionId = sessionId,
+                fileName = fileName.ifBlank { "encrypted_upload.bin" },
+                targetUrl = targetUrl,
+                httpMethod = "POST",
+                status = finalStatus,
+                routeBadge = route,
+                totalBytes = safeTotal,
+                uploadedBytes = finalUploaded,
+                lastChunkTimestampMs = now,
+                updatedAtMs = now
+            )
+            _uploads.update { listOf(rec) + it }
+            return previewId
+        }
+
+        val respRaw = runCatching {
+            putair_report_external_upload_progress(
+                cleanWvid,
+                sessionId,
+                fileName,
+                targetUrl,
+                safeUp,
+                safeTotal,
+                isDone
+            )
+        }.getOrDefault("")
+        val obj = runCatching { JSONObject(respRaw) }.getOrNull()
+        val uploadId = obj?.optString("upload_id")?.takeIf { it.isNotEmpty() }
+        if (uploadId != null) {
+            val isNewCard = _uploads.value.none { it.id == uploadId }
+            if (isNewCard || isDone) {
+                scope.launch { refreshHistoryFromNative() }
+            }
+        }
+        return uploadId
+    }
+
     fun pauseUpload(uploadId: String) {
         updateLocalStatus(uploadId, "PAUSED")
         if (isNativeLoaded) {
@@ -1126,7 +1239,7 @@ object NativeBridge {
 
                 _uploads.update { list ->
                     list.map { rec ->
-                        if (rec.id == id) {
+                        if (rec.id == id && rec.status != "COMPLETED" && rec.status != "FAILED") {
                             val nextTotal = if (isRollback) {
                                 maxOf(rec.totalBytes, total)
                             } else {
@@ -1196,15 +1309,23 @@ object NativeBridge {
                 val screenOffBytes = obj.optLong("bytes_uploaded_while_screen_off", 0L)
                 val lastChunkTs = obj.optLong("last_chunk_timestamp_ms", System.currentTimeMillis())
 
-                if (!sessionCompleted && id.isNotEmpty() && uploaded >= 0L) {
+                if (id.isNotEmpty() && uploaded >= 0L) {
                     _uploads.update { list ->
                         list.map { rec ->
                             if (rec.id == id) {
+                                val nextTotal = maxOf(rec.totalBytes, total, uploaded)
+                                val nextUploaded = if (sessionCompleted) {
+                                    nextTotal
+                                } else {
+                                    maxOf(rec.uploadedBytes, uploaded)
+                                }
                                 rec.copy(
-                                    status = "ACTIVE",
-                                    uploadedBytes = maxOf(rec.uploadedBytes, uploaded),
-                                    totalBytes = maxOf(rec.totalBytes, total, uploaded),
-                                    isParked = isParked || rec.isParked,
+                                    status = if (sessionCompleted) "COMPLETED" else "ACTIVE",
+                                    uploadedBytes = nextUploaded,
+                                    totalBytes = nextTotal,
+                                    speedBps = if (sessionCompleted) 0L else rec.speedBps,
+                                    etaSeconds = if (sessionCompleted) 0L else rec.etaSeconds,
+                                    isParked = if (sessionCompleted) false else (isParked || rec.isParked),
                                     isScreenOff = isScreenOff,
                                     bytesUploadedWhileParked = maxOf(rec.bytesUploadedWhileParked, parkedBytes),
                                     bytesUploadedWhileScreenOff = maxOf(rec.bytesUploadedWhileScreenOff, screenOffBytes),
@@ -1273,7 +1394,25 @@ object NativeBridge {
                         "DELETED", "CANCELLED" -> {
                             _uploads.update { list -> list.filterNot { it.id == id } }
                         }
-                        "PAUSED", "ACTIVE" -> {
+                        "COMPLETED" -> {
+                            _uploads.update { list ->
+                                list.map { rec ->
+                                    if (rec.id == id) {
+                                        val fullBytes = maxOf(rec.uploadedBytes, rec.totalBytes)
+                                        rec.copy(
+                                            status = "COMPLETED",
+                                            uploadedBytes = fullBytes,
+                                            totalBytes = fullBytes,
+                                            speedBps = 0L,
+                                            etaSeconds = 0L,
+                                            isParked = false,
+                                            updatedAtMs = System.currentTimeMillis()
+                                        )
+                                    } else rec
+                                }
+                            }
+                        }
+                        "PAUSED", "ACTIVE", "FAILED" -> {
                             updateLocalStatus(id, status)
                         }
                     }

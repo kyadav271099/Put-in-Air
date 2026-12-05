@@ -99,6 +99,15 @@ int32_t putair_init(
 );
 
 char* putair_start_upload(const char* request_json, int32_t fd);
+char* putair_report_external_upload_progress(
+    const char* webview_id,
+    const char* session_id,
+    const char* file_name,
+    const char* target_url,
+    uint64_t uploaded_bytes,
+    uint64_t total_bytes,
+    bool is_done
+);
 int32_t putair_notify_session_heartbeat(
     const char* webview_id,
     const char* session_id,

@@ -49,6 +49,9 @@ class KeepAliveWebView @JvmOverloads constructor(
     @Volatile
     private var lastRealWindowFocus: Boolean = true
 
+    @Volatile
+    private var importantPriorityApplied: Boolean = false
+
     var keepAliveActive: Boolean
         get() = _keepAliveActive
         set(value) {
@@ -169,10 +172,14 @@ class KeepAliveWebView @JvmOverloads constructor(
     }
 
     fun applyImportantRendererPriority() {
+        if (importantPriorityApplied) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                importantPriorityApplied = true
             }
+        } else {
+            importantPriorityApplied = true
         }
     }
 }

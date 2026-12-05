@@ -128,6 +128,17 @@ class WebViewHolder(private val appContext: Context) {
     @Volatile
     private var lastPulseElapsedMs: Long = 0L
 
+    private val pulseRunnable = Runnable {
+        _activeWebView.value?.webView?.let { wv ->
+            wv.keepAliveActive = true
+            wv.pulseKeepAlive()
+        }
+        _parkedWebViews.value.forEach { parked ->
+            parked.webView.keepAliveActive = true
+            parked.webView.pulseKeepAlive()
+        }
+    }
+
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
@@ -504,21 +515,17 @@ class WebViewHolder(private val appContext: Context) {
      * `resumeTimers()`) so Chromium never freezes active JS/WebWorker chunking loops when the
      * user presses the Android Home button, switches apps, switches tabs, or turns off the screen.
      */
-    fun pulseActiveUploadWebViews(force: Boolean = false) {
+    fun pulseActiveUploadWebViews(force: Boolean = false, delayMs: Long = 0L) {
         val nowElapsed = SystemClock.elapsedRealtime()
         if (!force && (nowElapsed - lastPulseElapsedMs) < PULSE_MIN_INTERVAL_MS) {
             return
         }
         lastPulseElapsedMs = nowElapsed
-        mainHandler.post {
-            _activeWebView.value?.webView?.let { wv ->
-                wv.keepAliveActive = true
-                wv.pulseKeepAlive()
-            }
-            _parkedWebViews.value.forEach { parked ->
-                parked.webView.keepAliveActive = true
-                parked.webView.pulseKeepAlive()
-            }
+        mainHandler.removeCallbacks(pulseRunnable)
+        if (delayMs > 0L) {
+            mainHandler.postDelayed(pulseRunnable, delayMs)
+        } else {
+            mainHandler.post(pulseRunnable)
         }
     }
 
@@ -918,12 +925,52 @@ class WebViewHolder(private val appContext: Context) {
         webView.addJavascriptInterface(
             object {
                 @JavascriptInterface
+                fun onWebUploadHeartbeat(jsWebViewId: String, sessionId: String) {
+                    onWebUploadHeartbeat(jsWebViewId, sessionId, 1)
+                }
+
+                @JavascriptInterface
                 fun onWebUploadHeartbeat(jsWebViewId: String, sessionId: String, activeCount: Int) {
                     val resolvedWvid = jsWebViewId.ifBlank { webviewId }
                     managed.lastActivityMs = System.currentTimeMillis()
+                    if (activeCount > 0) {
+                        NativeBridge.markJsSessionStarting(resolvedWvid)
+                    }
                     ioScope.launch {
                         NativeBridge.onWebUploadHeartbeat(resolvedWvid, sessionId, activeCount)
                         if (activeCount > 0) {
+                            ensureActiveForBackgroundUpload()
+                            UploadForegroundService.ensureRunning(appContext)
+                        }
+                    }
+                }
+
+                @JavascriptInterface
+                fun onWebWorkerUploadProgress(
+                    jsWebViewId: String,
+                    sessionId: String,
+                    realFileName: String,
+                    uploadedBytes: Long,
+                    totalBytes: Long,
+                    targetUrl: String,
+                    isDone: Boolean
+                ) {
+                    val resolvedWvid = jsWebViewId.ifBlank { webviewId }
+                    managed.lastActivityMs = System.currentTimeMillis()
+                    if (!isDone) {
+                        NativeBridge.markJsSessionStarting(resolvedWvid)
+                    }
+                    ioScope.launch {
+                        NativeBridge.reportExternalUploadProgress(
+                            webviewId = resolvedWvid,
+                            sessionId = sessionId,
+                            fileName = realFileName,
+                            targetUrl = targetUrl,
+                            uploadedBytes = uploadedBytes,
+                            totalBytes = totalBytes,
+                            isDone = isDone
+                        )
+                        if (!isDone) {
                             ensureActiveForBackgroundUpload()
                             UploadForegroundService.ensureRunning(appContext)
                         }
@@ -1006,7 +1053,8 @@ class WebViewHolder(private val appContext: Context) {
 
                     val resolvedWebViewId = payload.optString("webviewId").ifBlank { webviewId }
                     val requestId = payload.optString("requestId")
-                    val isChunk = payload.optBoolean(
+                    val isSingleShot = payload.optBoolean("isSingleShot", false)
+                    val isChunk = !isSingleShot && payload.optBoolean(
                         "isChunk",
                         payload.optBoolean("isChunkedSession", false)
                     )
@@ -1115,6 +1163,7 @@ class WebViewHolder(private val appContext: Context) {
                             .put("expected_total_bytes", expectedTotal)
                             .put("slice_start", sliceStart)
                             .put("is_chunk", isChunk)
+                            .put("is_single_shot", isSingleShot)
                             .put("headers", headersObj)
                             .put("text_parts", textParts)
                             .put("cookies", cookies)

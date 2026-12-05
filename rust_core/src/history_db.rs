@@ -644,6 +644,55 @@ impl HistoryDb {
         }
     }
 
+    /// Finds an active upload matching `(webview_id, LOWER(file_name), total_bytes ± 1%)`
+    /// regardless of `target_url` host, preventing duplicate cards when sites POST metadata
+    /// to an API host and binary data to an external S3/R2/CDN storage host.
+    pub fn find_by_file_identity(
+        &self,
+        webview_id: &str,
+        file_name: &str,
+        expected_total_bytes: u64,
+        window_ms: i64,
+    ) -> rusqlite::Result<Option<UploadHistoryRecord>> {
+        let trimmed_name = file_name.trim();
+        if trimmed_name.is_empty() || expected_total_bytes == 0 {
+            return Ok(None);
+        }
+        let cutoff = Self::now_ms().saturating_sub(window_ms);
+        let tolerance = (expected_total_bytes / 100).max(1024);
+        let min_bytes = expected_total_bytes.saturating_sub(tolerance) as i64;
+        let max_bytes = expected_total_bytes.saturating_add(tolerance) as i64;
+        let sql = format!(
+            "
+            SELECT {}
+            FROM upload_history
+            WHERE LOWER(file_name) = LOWER(?1)
+              AND (?2 = '' OR webview_id = ?2)
+              AND status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED')
+              AND updated_at_ms >= ?3
+              AND total_bytes >= ?4
+              AND total_bytes <= ?5
+            ORDER BY updated_at_ms DESC
+            LIMIT 1
+            ",
+            UPLOAD_SELECT_COLS
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![
+            trimmed_name,
+            webview_id,
+            cutoff,
+            min_bytes,
+            max_bytes
+        ])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(Self::row_to_record(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_progress(
         &self,

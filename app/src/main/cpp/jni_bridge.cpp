@@ -242,6 +242,41 @@ Java_com_putair_putair_NativeBridge_putair_1start_1upload(
     }
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1report_1external_1upload_1progress(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jstring sessionId,
+    jstring fileName,
+    jstring targetUrl,
+    jlong uploadedBytes,
+    jlong totalBytes,
+    jboolean isDone
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string sid = jstringToStdString(env, sessionId);
+        const std::string fname = jstringToStdString(env, fileName);
+        const std::string url = jstringToStdString(env, targetUrl);
+        const uint64_t up = uploadedBytes > 0 ? static_cast<uint64_t>(uploadedBytes) : 0ULL;
+        const uint64_t tot = totalBytes > 0 ? static_cast<uint64_t>(totalBytes) : 0ULL;
+        char* resp = putair_report_external_upload_progress(
+            wvid.c_str(),
+            sid.c_str(),
+            fname.c_str(),
+            url.c_str(),
+            up,
+            tot,
+            isDone == JNI_TRUE
+        );
+        return rustStringToJstringAndFree(env, resp);
+    } catch (...) {
+        LOGE("Exception in putair_report_external_upload_progress");
+        return env->NewStringUTF("{\"error\":\"Native JNI exception\"}");
+    }
+}
+
 JNIEXPORT jint JNICALL
 Java_com_putair_putair_NativeBridge_putair_1notify_1session_1heartbeat(
     JNIEnv* env,

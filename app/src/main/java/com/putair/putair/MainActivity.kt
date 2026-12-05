@@ -38,19 +38,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import com.putair.putair.ui.theme.PutInAirTheme
 import com.putair.putair.upload.UploadForegroundService
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val lifecycleIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingBrowserUrl = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,22 +92,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Zero blocking work on the main thread (<2ms): offload NativeBridge checks,
-        // CookieManager flush, and foreground service handoff strictly to Dispatchers.IO.
-        keepUploadsAliveIfBackgroundedAsync(flushCookies = true)
+        // Zero blocking work on the main thread (<2ms): offload CookieManager flush and
+        // foreground service handoff strictly to Dispatchers.IO without pulsing WebViews
+        // during the IApplicationThread visibility transition.
+        keepUploadsAliveIfBackgroundedAsync(flushCookies = true, pulseWebViews = false)
     }
 
     override fun onStop() {
         super.onStop()
         // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext WITHOUT
-        // detaching, pausing, or running blocking JNI/disk work on the main thread.
+        // detaching, pausing, or running blocking JNI/Binder work on the main thread.
         (application as? PutInAirApp)?.onActivityStopped(this)
-        keepUploadsAliveIfBackgroundedAsync(flushCookies = false)
-    }
-
-    override fun onDestroy() {
-        lifecycleIoScope.cancel()
-        super.onDestroy()
+        keepUploadsAliveIfBackgroundedAsync(flushCookies = false, pulseWebViews = true, pulseDelayMs = 250L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -118,18 +111,22 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    private fun keepUploadsAliveIfBackgroundedAsync(flushCookies: Boolean) {
+    private fun keepUploadsAliveIfBackgroundedAsync(
+        flushCookies: Boolean,
+        pulseWebViews: Boolean,
+        pulseDelayMs: Long = 250L
+    ) {
         val app = application as? PutInAirApp ?: return
         val appCtx = applicationContext
-        lifecycleIoScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             if (flushCookies && app.isWebViewRetained()) {
                 runCatching { CookieManager.getInstance().flush() }
             }
             val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
             if (NativeBridge.hasActiveUploadsOrSessions() || hasParked) {
                 UploadForegroundService.ensureRunning(appCtx)
-                if (app.isWebViewRetained()) {
-                    app.webViewHolder.pulseActiveUploadWebViews(force = true)
+                if (pulseWebViews && app.isWebViewRetained()) {
+                    app.webViewHolder.pulseActiveUploadWebViews(force = true, delayMs = pulseDelayMs)
                 }
             }
         }
