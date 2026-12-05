@@ -1,29 +1,30 @@
 (function () {
   'use strict';
-  if (window.__putAirUniversalHookInstalled) return;
+  if (window.__putairHookInstalled) return;
+  window.__putairHookInstalled = true;
   window.__putAirUniversalHookInstalled = true;
 
   var BRIDGE_NAME = 'PutAirBridge';
   var BINARY_THRESHOLD_BYTES = 64 * 1024; // 64 KiB threshold for raw binary blobs/buffers
+  var TWO_MB_BYTES = 2 * 1024 * 1024;
+  var HALF_MB_BYTES = 512 * 1024;
+  var QUARTER_MB_BYTES = 256 * 1024;
   var BLOB_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB base64 handoff slices (paced to prevent GC spikes)
-  var MAX_CONCURRENT_BLOB_HANDOFFS = 4; // Cap simultaneous Blob.arrayBuffer() handoffs so 15-block bursts never spike heap
+  var MAX_CONCURRENT_BLOB_HANDOFFS = 4; // Cap simultaneous Blob.arrayBuffer() handoffs so bursts never spike heap
   var CHUNK_BURST_WINDOW_MS = 120000; // 120s window for multi-chunk / encrypted block bursts
   var FILE_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes max retention for active file sessions
   var HEARTBEAT_INTERVAL_MS = 10000; // 10s keep-alive heartbeat pulse for parked WebViews
   var WEBLOCK_NAME = 'putair_active_upload';
   var WEBLOCK_INTER_CHUNK_GRACE_MS = 25000; // Bridge brief WebWorker encryption gaps between chunks
-  var WORKER_COMPLETION_GRACE_MS = 2000; // 2s grace after worker reaches >=99% with 0 in-flight
-  var MAX_TRACKED_BLOB_URLS = 128;
+
+  var THUMB_URL_REGEX = /thumb|thumbnail|preview|poster|cover|avatar/i;
+  var THUMB_FIELD_REGEX = /thumb|thumbnail|preview|poster|cover|avatar/i;
 
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
   var sessionSeq = 0;
   var sliceMetaMap = typeof WeakMap === 'function' ? new WeakMap() : null;
   var xhrStateMap = typeof WeakMap === 'function' ? new WeakMap() : null;
-  var workerLastSessionMap = typeof WeakMap === 'function' ? new WeakMap() : null;
-  var workerListenerWrappers = typeof WeakMap === 'function' ? new WeakMap() : null;
-  var blobUrlSourceMap = typeof Map === 'function' ? new Map() : null;
-  var wrappedBlobUrls = typeof Map === 'function' ? new Map() : null;
   var hostBurstHistory = Object.create(null);
   var domainFallbackSessions = Object.create(null);
   var fileSessions = []; // ordered newest-first
@@ -170,15 +171,14 @@
     return ct.indexOf('application/json') >= 0 ||
       ct.indexOf('+json') >= 0 ||
       ct.indexOf('application/x-www-form-urlencoded') >= 0 ||
-      ct.indexOf('application/graphql') >= 0;
+      ct.indexOf('application/graphql') >= 0 ||
+      ct.indexOf('text/html') >= 0;
   }
 
   function isNonFileContentType(contentType) {
     var ct = String(contentType || '').toLowerCase();
     if (!ct) return false;
-    return isStrictNonFileContentType(ct) ||
-      ct.indexOf('text/plain') >= 0 ||
-      ct.indexOf('text/html') >= 0;
+    return isStrictNonFileContentType(ct) || ct.indexOf('text/') === 0;
   }
 
   function getHeaderCaseInsensitive(headersMap, targetLower) {
@@ -192,7 +192,68 @@
     return '';
   }
 
-  // Always pass small auth, key-exchange, SRP, presign/init/commit, and RPC metadata calls straight through
+  function isMegaUserStorageUrl(absUrl) {
+    try {
+      var u = new URL(absUrl);
+      var host = (u.hostname || '').toLowerCase();
+      return host.indexOf('userstorage.mega.co.nz') >= 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isChunkedEndpointUrl(absUrl) {
+    try {
+      var u = new URL(absUrl);
+      var host = (u.hostname || '').toLowerCase();
+      var path = (u.pathname || '').toLowerCase();
+      var search = (u.search || '').toLowerCase();
+      return host.indexOf('userstorage.mega.co.nz') >= 0 ||
+        path.indexOf('/ul/') >= 0 ||
+        path.indexOf('/storage/blocks') >= 0 ||
+        path.indexOf('/blocks') >= 0 ||
+        path.indexOf('/chunks') >= 0 ||
+        path.indexOf('/parts') >= 0 ||
+        search.indexOf('uploadid=') >= 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isCloudStorageUploadUrl(absUrl) {
+    try {
+      var u = new URL(absUrl);
+      var host = (u.hostname || '').toLowerCase();
+      var path = (u.pathname || '').toLowerCase();
+      var search = (u.search || '').toLowerCase();
+      if (path === '/cs' || path === '/sc' || path === '/wsc' || path.indexOf('/cs/') === 0) {
+        return false;
+      }
+      if (host.indexOf('userstorage.mega.co.nz') >= 0 ||
+          host.indexOf('storage.proton.me') >= 0 ||
+          host.indexOf('r2.cloudflarestorage.com') >= 0 ||
+          host.indexOf('amazonaws.com') >= 0 ||
+          host.indexOf('storage.googleapis.com') >= 0 ||
+          host.indexOf('backblazeb2.com') >= 0 ||
+          host.indexOf('blob.core.windows.net') >= 0 ||
+          host.indexOf('digitaloceanspaces.com') >= 0 ||
+          host.indexOf('wasabisys.com') >= 0 ||
+          host.indexOf('spacebyte.in') >= 0) {
+        return true;
+      }
+      if (search.indexOf('x-amz-signature=') >= 0 ||
+          search.indexOf('x-goog-signature=') >= 0 ||
+          search.indexOf('uploadid=') >= 0) {
+        return true;
+      }
+      if (path.indexOf('/ul/') >= 0 || path.indexOf('/storage/blocks') >= 0) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // Always pass small auth, key-exchange, SRP, presign/init/commit, Mega RPC, and metadata calls straight through
   function isSmallAuthOrApiEndpoint(absUrl, headersMap) {
     try {
       var ct = getHeaderCaseInsensitive(headersMap, 'content-type');
@@ -236,46 +297,67 @@
     return false;
   }
 
-  function isCloudStorageUploadUrl(absUrl) {
-    try {
-      var u = new URL(absUrl);
-      var host = (u.hostname || '').toLowerCase();
-      var path = (u.pathname || '').toLowerCase();
-      var search = (u.search || '').toLowerCase();
-      if (host.indexOf('userstorage.mega.co.nz') >= 0 ||
-          host.indexOf('.mega.co.nz') >= 0 ||
-          host.indexOf('r2.cloudflarestorage.com') >= 0 ||
-          host.indexOf('amazonaws.com') >= 0 ||
-          host.indexOf('storage.googleapis.com') >= 0 ||
-          host.indexOf('backblazeb2.com') >= 0 ||
-          host.indexOf('blob.core.windows.net') >= 0 ||
-          host.indexOf('digitaloceanspaces.com') >= 0 ||
-          host.indexOf('wasabisys.com') >= 0 ||
-          host.indexOf('spacebyte.in') >= 0) {
-        return path !== '/cs' && path !== '/sc' && path !== '/wsc';
-      }
-      if (search.indexOf('x-amz-signature=') >= 0 ||
-          search.indexOf('x-goog-signature=') >= 0 ||
-          search.indexOf('uploadid=') >= 0) {
-        return true;
-      }
-      if (path.indexOf('/ul/') >= 0 || path.indexOf('/storage/blocks') >= 0) {
-        return true;
-      }
-    } catch (e) {}
-    return false;
+  function isThumbnailFieldKey(key) {
+    return THUMB_FIELD_REGEX.test(String(key || ''));
   }
 
-  function isCloudDriveWorkerHost(host) {
-    var h = String(host || '').toLowerCase();
-    return h === 'mega.nz' ||
-      h.endsWith('.mega.nz') ||
-      h === 'mega.io' ||
-      h.endsWith('.mega.io') ||
-      h === 'mega.co.nz' ||
-      h.endsWith('.mega.co.nz') ||
-      h.indexOf('proton.me') >= 0 ||
-      h.indexOf('spacebyte.in') >= 0;
+  function isThumbnailOrPreviewUrl(absUrl) {
+    try {
+      var u = new URL(absUrl);
+      var pathAndSearch = String((u.pathname || '') + (u.search || ''));
+      return THUMB_URL_REGEX.test(pathAndSearch);
+    } catch (e) {
+      return THUMB_URL_REGEX.test(String(absUrl || ''));
+    }
+  }
+
+  // Filters out secondary thumbnail/preview/cover/poster/avatar and tiny metadata/RPC requests
+  // so sites like spacebyte.in NEVER spawn a 2nd card alongside the user's real file upload.
+  function isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySize, bodyMime, bodyName) {
+    if (isThumbnailOrPreviewUrl(absUrl)) {
+      return true;
+    }
+    if (bodyName && THUMB_FIELD_REGEX.test(String(bodyName))) {
+      var pfCheck = getFreshOsPickedFile();
+      if (!pfCheck || String(pfCheck.name || '').toLowerCase() !== String(bodyName).toLowerCase()) {
+        return true;
+      }
+    }
+
+    var ct = String(bodyMime || getHeaderCaseInsensitive(headersMap, 'content-type') || '').toLowerCase();
+    if (isStrictNonFileContentType(ct)) {
+      return true;
+    }
+
+    var hasChunkCue = isChunkedEndpointUrl(absUrl) || hasChunkedHeaders(headersMap);
+    var pf = getFreshOsPickedFile();
+    if (pf && pf.size > 0) {
+      var pfMime = String(pf.mime || pf.type || '').toLowerCase();
+      var pickedIsImage = pfMime.indexOf('image/') === 0;
+      var bodyIsImage = ct.indexOf('image/') === 0;
+
+      // Secondary thumbnail/preview image generated for a large non-image file (e.g. video/archive)
+      if (pf.size > TWO_MB_BYTES && !pickedIsImage) {
+        if (bodyIsImage) return true;
+        if (!hasChunkCue && bodySize > 0 && bodySize < HALF_MB_BYTES) {
+          return true;
+        }
+      }
+
+      // Small metadata / presign / commit / RPC call fired alongside a >= 256 KB picked file
+      if (pf.size >= QUARTER_MB_BYTES && !hasChunkCue && bodySize > 0 && bodySize < BINARY_THRESHOLD_BYTES) {
+        return true;
+      }
+    }
+
+    // Reject text/* payloads unless posting binary data to a cloud storage upload host (e.g. Mega)
+    if (ct.indexOf('text/') === 0 && !isMegaUserStorageUrl(absUrl)) {
+      if (!isCloudStorageUploadUrl(absUrl) || bodySize < BINARY_THRESHOLD_BYTES) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   function getFreshOsPickedFile() {
@@ -287,10 +369,14 @@
       var name = String(pf.name || '').trim();
       var size = Number(pf.size || 0);
       if (!name && size <= 0) return null;
+      var mime = String(pf.mime || pf.type || 'application/octet-stream');
       return {
+        id: String(pf.id || ''),
         name: name,
         size: size,
-        type: String(pf.type || 'application/octet-stream'),
+        mime: mime,
+        type: mime,
+        token: String(pf.token || ''),
         ts: ts || Date.now()
       };
     } catch (e) {
@@ -324,7 +410,7 @@
     var now = Date.now();
     for (var i = 0; i < fileSessions.length; i++) {
       var s = fileSessions[i];
-      if (s && !s.workerDoneReported && (now - s.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
+      if (s && (now - s.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
         return true;
       }
     }
@@ -348,7 +434,6 @@
       if (!s || (now - s.lastUsedAt) > FILE_SESSION_TTL_MS) continue;
       if (s.totalSizeBytes > 0) {
         if (s.totalSizeBytes === byteLen) return true;
-        // Allow small encryption/framing overhead when matching a full selected file
         var diff = Math.abs(s.totalSizeBytes - byteLen);
         var tol = Math.max(512, Math.floor(s.totalSizeBytes * 0.05));
         if (diff <= tol && byteLen >= 256) return true;
@@ -363,7 +448,7 @@
   function pruneExpiredFileSessions() {
     var now = Date.now();
     fileSessions = fileSessions.filter(function (s) {
-      var active = (activeInFlightBySession[s.sessionId] || 0) > 0 || (s.workerActiveCount || 0) > 0;
+      var active = (activeInFlightBySession[s.sessionId] || 0) > 0;
       return active || (now - s.lastUsedAt) <= FILE_SESSION_TTL_MS;
     });
     if (fileSessions.length > 24) {
@@ -376,26 +461,35 @@
     var now = Date.now();
     var pageHost = extractHost(window.location.href);
     var rootDomain = extractRootDomain(pageHost);
+    var osPf = getFreshOsPickedFile();
     var lastRegistered = null;
+
     for (var i = 0; i < fileList.length; i++) {
       var f = fileList[i];
       if (!f || typeof f.name !== 'string') continue;
       var cleanName = f.name.trim();
       if (!cleanName || isGenericBlobName(cleanName)) continue;
 
-      // Avoid duplicating identical file entry selected milliseconds ago
+      var explicitPid = typeof f.id === 'string' && f.id.trim()
+        ? f.id.trim()
+        : ((osPf && osPf.id && osPf.name === cleanName && (osPf.size === (f.size || 0) || !f.size)) ? osPf.id : '');
+
       var existing = null;
       for (var j = 0; j < fileSessions.length; j++) {
         var s = fileSessions[j];
-        if (s.realFileName === cleanName &&
-            s.totalSizeBytes === (f.size || 0) &&
-            s.pageHost === pageHost &&
-            (now - s.startedAt) < 15000) {
+        if ((explicitPid && s.pickedFileId === explicitPid) ||
+            (s.realFileName === cleanName &&
+             s.totalSizeBytes === (f.size || 0) &&
+             s.pageHost === pageHost &&
+             (now - s.startedAt) < 15000)) {
           existing = s;
           break;
         }
       }
       if (existing) {
+        if (!existing.pickedFileId && explicitPid) {
+          existing.pickedFileId = explicitPid;
+        }
         existing.lastUsedAt = now;
         lastRegistered = existing;
         continue;
@@ -403,22 +497,17 @@
 
       var created = {
         sessionId: nextSessionId('file'),
+        pickedFileId: explicitPid,
         realFileName: cleanName,
         totalSizeBytes: f.size || 0,
-        mimeType: f.type || 'application/octet-stream',
+        mimeType: f.mime || f.type || 'application/octet-stream',
         lastModified: f.lastModified || 0,
         pageHost: pageHost,
         rootDomain: rootDomain,
         startedAt: now,
         lastUsedAt: now,
         chunkCount: 0,
-        bytesDispatched: 0,
-        workerCommittedBytes: 0,
-        workerInFlight: Object.create(null),
-        workerActiveCount: 0,
-        workerTargetUrl: '',
-        workerDoneReported: false,
-        workerGraceTimerId: null
+        bytesDispatched: 0
       };
       fileSessions.unshift(created);
       lastRegistered = created;
@@ -517,12 +606,10 @@
     for (var i = 0; i < fileSessions.length; i++) {
       var s = fileSessions[i];
       if (!s) continue;
-      if ((s.workerActiveCount || 0) > 0) return true;
-      var progressed = Math.max(s.bytesDispatched || 0, s.workerCommittedBytes || 0);
+      var progressed = s.bytesDispatched || 0;
       if (s.totalSizeBytes > 0 &&
           progressed > 0 &&
           progressed < s.totalSizeBytes &&
-          !s.workerDoneReported &&
           (now - s.lastUsedAt) <= WEBLOCK_INTER_CHUNK_GRACE_MS) {
         return true;
       }
@@ -587,7 +674,6 @@
       releaseUploadWebLockNow();
       return;
     }
-    // Keep WebLock held briefly while WebWorker encrypts the next chunk so Chromium does not freeze
     if (webLockReleaseTimerId === null) {
       webLockReleaseTimerId = window.setTimeout(function () {
         webLockReleaseTimerId = null;
@@ -679,8 +765,6 @@
         }
         emitHeartbeat(primarySid);
       }
-      // Dispatch a microtask + zero-delay macrotask wake so Chromium's JS event loop and
-      // WebWorkers never stall when the Android display is off and locked.
       if (typeof queueMicrotask === 'function') {
         queueMicrotask(function () {
           if (hasPending) acquireUploadWebLock();
@@ -736,10 +820,9 @@
     var bestDomainMatch = null;
     for (var k = 0; k < fileSessions.length; k++) {
       var s3 = fileSessions[k];
-      if (s3.workerDoneReported) continue;
       var hostMatches = (s3.pageHost === targetHost || s3.rootDomain === targetRoot || s3.rootDomain === pageRoot);
       if (hostMatches) {
-        var progressed = Math.max(s3.bytesDispatched || 0, s3.workerCommittedBytes || 0);
+        var progressed = s3.bytesDispatched || 0;
         var overheadAllowance = Math.max(256 * 1024, Math.ceil(s3.totalSizeBytes * 1.15));
         if (s3.totalSizeBytes <= 0 || progressed < overheadAllowance) {
           s3.lastUsedAt = now;
@@ -756,7 +839,7 @@
     // 4. Presigned external storage URL (S3/R2/GCS/CDN/userstorage.mega.co.nz) triggered after picking a file on current page
     for (var m = 0; m < fileSessions.length; m++) {
       var candidate = fileSessions[m];
-      if (!candidate || candidate.workerDoneReported) continue;
+      if (!candidate) continue;
       if (candidate.pageHost === pageHost && (now - candidate.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
         candidate.lastUsedAt = now;
         return candidate;
@@ -778,7 +861,7 @@
   function getOrCreateDomainFallbackSession(targetHost, rootDomain) {
     var now = Date.now();
     var existing = domainFallbackSessions[rootDomain];
-    if (existing && !existing.workerDoneReported && (now - existing.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
+    if (existing && (now - existing.lastUsedAt) <= CHUNK_BURST_WINDOW_MS) {
       existing.lastUsedAt = now;
       return existing;
     }
@@ -786,13 +869,7 @@
       sessionId: nextSessionId('blobburst'),
       realFileName: targetHost + '_upload_' + Math.floor(now / 1000) + '.bin',
       totalSizeBytes: 0,
-      lastUsedAt: now,
-      workerCommittedBytes: 0,
-      workerInFlight: Object.create(null),
-      workerActiveCount: 0,
-      workerTargetUrl: '',
-      workerDoneReported: false,
-      workerGraceTimerId: null
+      lastUsedAt: now
     };
     domainFallbackSessions[rootDomain] = created;
     return created;
@@ -800,6 +877,9 @@
 
   // ---------------------------------------------------------------------------
   // 0B. Track File.prototype.slice() / Blob.prototype.slice() via Reflect.apply
+  //     NOTE: window.Worker and URL.createObjectURL are intentionally UNTOUCHED
+  //     so Mega.nz workers (encrypter.js, naclworker.js, nodedec.js, sqlite3)
+  //     execute 100% natively with zero relative importScripts() errors.
   // ---------------------------------------------------------------------------
   try {
     if (sliceMetaMap && typeof Blob !== 'undefined' && Blob.prototype && typeof Blob.prototype.slice === 'function') {
@@ -835,568 +915,6 @@
         } catch (err) {}
         return sliced;
       });
-    }
-  } catch (e) {}
-
-  // ---------------------------------------------------------------------------
-  // 0C. WebWorker (`blob:` Worker) Upload Progress Observer + Parking Trigger
-  //     Captures Mega.nz (`*.userstorage.mega.co.nz`) and other WebWorker chunked
-  //     uploads without interfering with Worker encryption or message protocols.
-  // ---------------------------------------------------------------------------
-  function buildWorkerObserverShimSource(pageOrigin) {
-    var originLiteral = JSON.stringify(String(pageOrigin || ''));
-    return [
-      '(function(){',
-      'try{',
-      'if(self.__putAirWorkerShimInstalled)return;',
-      'self.__putAirWorkerShimInstalled=true;',
-      'var PAGE_ORIGIN=' + originLiteral + ';',
-      'var origPostMessage=self.postMessage.bind(self);',
-      'var wReqSeq=0;',
-      'function nextWReqId(){wReqSeq+=1;return "wreq_"+Date.now()+"_"+wReqSeq;}',
-      'function emit(payload){try{payload.__putairWorkerUpload=true;payload.__putAirWorkerUploadEvent=true;origPostMessage(payload);}catch(e){}}',
-      'function resolveWorkerUrl(raw){try{if(!raw)return "";if(/^https?:\\/\\//i.test(raw))return raw;if(PAGE_ORIGIN)return new URL(raw,PAGE_ORIGIN).href;return new URL(raw,self.location.href).href;}catch(e){return String(raw||"");}}',
-      'function isStrictRpcCt(ct){var c=String(ct||"").toLowerCase();return c.indexOf("application/json")>=0||c.indexOf("+json")>=0||c.indexOf("application/x-www-form-urlencoded")>=0||c.indexOf("application/graphql")>=0;}',
-      'function isRpcUrl(absUrl){try{var u=new URL(absUrl);var p=(u.pathname||"").toLowerCase();return p==="/cs"||p==="/sc"||p==="/wsc"||p.indexOf("/cs/")===0||p.indexOf("/auth")>=0||p.indexOf("/login")>=0||p.indexOf("/upload/init")>=0||p.indexOf("/presign")>=0;}catch(e){return false;}}',
-      'function measureBinaryBody(body,ct){',
-      '  if(!body||typeof body==="string")return 0;',
-      '  if(typeof URLSearchParams!=="undefined"&&body instanceof URLSearchParams)return 0;',
-      '  if(typeof Blob!=="undefined"&&body instanceof Blob){var bSz=body.size||0;if(bSz<65536&&isStrictRpcCt(body.type||ct))return 0;return bSz;}',
-      '  if(typeof ArrayBuffer!=="undefined"){',
-      '    if(body instanceof ArrayBuffer){var abSz=body.byteLength||0;return (abSz<65536&&isStrictRpcCt(ct))?0:abSz;}',
-      '    if(typeof ArrayBuffer.isView==="function"&&ArrayBuffer.isView(body)){var vwSz=body.byteLength||0;return (vwSz<65536&&isStrictRpcCt(ct))?0:vwSz;}',
-      '  }',
-      '  if(typeof FormData!=="undefined"&&body instanceof FormData&&typeof body.forEach==="function"){',
-      '    var sum=0;',
-      '    body.forEach(function(v){if(typeof Blob!=="undefined"&&v instanceof Blob&&!isStrictRpcCt(v.type)){sum+=(v.size||0);}});',
-      '    return sum;',
-      '  }',
-      '  return 0;',
-      '}',
-      'if(typeof XMLHttpRequest!=="undefined"&&XMLHttpRequest.prototype){',
-      '  var origOpen=XMLHttpRequest.prototype.open;',
-      '  var origSetHdr=XMLHttpRequest.prototype.setRequestHeader;',
-      '  var origSend=XMLHttpRequest.prototype.send;',
-      '  var xhrMeta=typeof WeakMap==="function"?new WeakMap():null;',
-      '  XMLHttpRequest.prototype.open=function(method,url){',
-      '    try{if(xhrMeta)xhrMeta.set(this,{method:String(method||"GET").toUpperCase(),url:resolveWorkerUrl(url),ct:""});}catch(e){}',
-      '    return origOpen.apply(this,arguments);',
-      '  };',
-      '  XMLHttpRequest.prototype.setRequestHeader=function(k,v){',
-      '    try{var m=xhrMeta&&xhrMeta.get(this);if(m&&String(k||"").toLowerCase()==="content-type")m.ct=String(v||"");}catch(e){}',
-      '    return origSetHdr.apply(this,arguments);',
-      '  };',
-      '  XMLHttpRequest.prototype.send=function(body){',
-      '    try{',
-      '      var m=xhrMeta&&xhrMeta.get(this);',
-      '      if(m&&(m.method==="POST"||m.method==="PUT"||m.method==="PATCH")&&/^https?:\\/\\//i.test(m.url)&&!isRpcUrl(m.url)){',
-      '        var bSize=measureBinaryBody(body,m.ct);',
-      '        if(bSize>=256){',
-      '          var rid=nextWReqId();',
-      '          var lastEmitTs=0;',
-      '          var finished=false;',
-      '          emit({kind:"start",reqId:rid,url:m.url,targetUrl:m.url,loaded:0,total:bSize,bodyBytes:bSize,done:false,failed:false});',
-      '          if(this.upload&&typeof this.upload.addEventListener==="function"){',
-      '            this.upload.addEventListener("progress",function(ev){',
-      '              if(finished)return;',
-      '              var now=Date.now();',
-      '              var loaded=(ev&&typeof ev.loaded==="number")?ev.loaded:0;',
-      '              var total=(ev&&typeof ev.total==="number"&&ev.total>0)?ev.total:bSize;',
-      '              if(now-lastEmitTs>=100||loaded>=total){',
-      '                lastEmitTs=now;',
-      '                emit({kind:"progress",reqId:rid,url:m.url,targetUrl:m.url,loaded:loaded,total:total,bodyBytes:bSize,done:false,failed:false});',
-      '              }',
-      '            });',
-      '          }',
-      '          var selfXhr=this;',
-      '          this.addEventListener("load",function(){',
-      '            if(finished)return;finished=true;',
-      '            var ok=selfXhr.status>=200&&selfXhr.status<300;',
-      '            emit({kind:ok?"chunk_done":"error",reqId:rid,url:m.url,targetUrl:m.url,loaded:ok?bSize:0,total:bSize,bodyBytes:bSize,done:ok,failed:!ok,status:selfXhr.status||0});',
-      '          });',
-      '          this.addEventListener("error",function(){',
-      '            if(finished)return;finished=true;',
-      '            emit({kind:"error",reqId:rid,url:m.url,targetUrl:m.url,loaded:0,total:bSize,bodyBytes:bSize,done:false,failed:true});',
-      '          });',
-      '          this.addEventListener("abort",function(){',
-      '            if(finished)return;finished=true;',
-      '            emit({kind:"error",reqId:rid,url:m.url,targetUrl:m.url,loaded:0,total:bSize,bodyBytes:bSize,done:false,failed:true});',
-      '          });',
-      '        }',
-      '      }',
-      '    }catch(e){}',
-      '    return origSend.apply(this,arguments);',
-      '  };',
-      '}',
-      'if(typeof self.fetch==="function"){',
-      '  var origWFetch=self.fetch;',
-      '  self.fetch=function(input,init){',
-      '    var p=origWFetch.apply(this,arguments);',
-      '    try{',
-      '      var rawUrl=typeof input==="string"?input:(input&&input.url?input.url:"");',
-      '      var absUrl=resolveWorkerUrl(rawUrl);',
-      '      var method=String((init&&init.method)||(input&&input.method)||"GET").toUpperCase();',
-      '      var body=init&&init.body!==undefined?init.body:null;',
-      '      var ct="";',
-      '      var cl=0;',
-      '      if(init&&init.headers){',
-      '        if(typeof Headers!=="undefined"&&init.headers instanceof Headers){ct=init.headers.get("content-type")||"";cl=parseInt(init.headers.get("content-length")||"0",10)||0;}',
-      '        else if(typeof init.headers==="object"){ct=init.headers["Content-Type"]||init.headers["content-type"]||"";cl=parseInt(init.headers["Content-Length"]||init.headers["content-length"]||"0",10)||0;}',
-      '      }',
-      '      if((method==="POST"||method==="PUT"||method==="PATCH")&&/^https?:\\/\\//i.test(absUrl)&&!isRpcUrl(absUrl)&&body){',
-      '        var bSize=measureBinaryBody(body,ct);',
-      '        if(bSize===0&&typeof ReadableStream!=="undefined"&&body instanceof ReadableStream&&!isStrictRpcCt(ct)){bSize=cl>0?cl:65536;}',
-      '        if(bSize>=256){',
-      '          var rid=nextWReqId();',
-      '          emit({kind:"start",reqId:rid,url:absUrl,targetUrl:absUrl,loaded:0,total:bSize,bodyBytes:bSize,done:false,failed:false});',
-      '          p.then(function(resp){',
-      '            var ok=resp&&resp.status>=200&&resp.status<300;',
-      '            emit({kind:ok?"chunk_done":"error",reqId:rid,url:absUrl,targetUrl:absUrl,loaded:ok?bSize:0,total:bSize,bodyBytes:bSize,done:ok,failed:!ok,status:resp?resp.status:0});',
-      '          },function(){',
-      '            emit({kind:"error",reqId:rid,url:absUrl,targetUrl:absUrl,loaded:0,total:bSize,bodyBytes:bSize,done:false,failed:true});',
-      '          });',
-      '        }',
-      '      }',
-      '    }catch(e){}',
-      '    return p;',
-      '  };',
-      '}',
-      '}catch(err){}',
-      '})();'
-    ].join('\n');
-  }
-
-  function isPutAirWorkerMessage(data) {
-    return !!(data && (data.__putairWorkerUpload === true || data.__putAirWorkerUploadEvent === true));
-  }
-
-  function inspectPostedMessageForFiles(msg, workerRef) {
-    if (!msg || typeof msg !== 'object') return;
-    try {
-      var foundFiles = [];
-      if (typeof File !== 'undefined' && msg instanceof File) {
-        foundFiles.push(msg);
-      } else if (Array.isArray(msg)) {
-        for (var i = 0; i < Math.min(msg.length, 16); i++) {
-          if (typeof File !== 'undefined' && msg[i] instanceof File) {
-            foundFiles.push(msg[i]);
-          }
-        }
-      } else {
-        var keys = Object.keys(msg);
-        for (var j = 0; j < Math.min(keys.length, 24); j++) {
-          var v = msg[keys[j]];
-          if (typeof File !== 'undefined' && v instanceof File) {
-            foundFiles.push(v);
-          } else if (Array.isArray(v)) {
-            for (var k = 0; k < Math.min(v.length, 8); k++) {
-              if (typeof File !== 'undefined' && v[k] instanceof File) {
-                foundFiles.push(v[k]);
-              }
-            }
-          }
-        }
-      }
-      if (foundFiles.length > 0) {
-        var registered = registerSelectedFileList(foundFiles);
-        if (registered && workerLastSessionMap && workerRef) {
-          workerLastSessionMap.set(workerRef, registered);
-        }
-        // Immediately prime heartbeat on cloud drives like mega.nz as soon as a File enters the Worker
-        var host = extractHost(window.location.href);
-        if (registered && isCloudDriveWorkerHost(host)) {
-          activeInFlightBySession[registered.sessionId] = Math.max(1, activeInFlightBySession[registered.sessionId] || 0);
-          ensureHeartbeatLoop(registered.sessionId);
-        }
-      }
-    } catch (e) {}
-  }
-
-  function sumWorkerInFlight(session) {
-    if (!session || !session.workerInFlight) return 0;
-    var sum = 0;
-    var keys = Object.keys(session.workerInFlight);
-    for (var i = 0; i < keys.length; i++) {
-      sum += Math.max(0, session.workerInFlight[keys[i]] || 0);
-    }
-    return sum;
-  }
-
-  function emitWorkerProgressToNative(session, targetUrl, isDone) {
-    var bridge = getBridge();
-    if (!bridge || !session) return;
-    var pf = getFreshOsPickedFile();
-    if (pf) {
-      if (isGenericBlobName(session.realFileName) && pf.name && !isGenericBlobName(pf.name)) {
-        session.realFileName = pf.name;
-      }
-      if (pf.size > 0 && (session.totalSizeBytes || 0) < pf.size) {
-        session.totalSizeBytes = pf.size;
-      }
-    }
-    var inFlightSum = sumWorkerInFlight(session);
-    var rawUploaded = (session.workerCommittedBytes || 0) + inFlightSum;
-    var totalBytes = Math.max(session.totalSizeBytes || 0, rawUploaded);
-    var uploadedBytes = isDone && totalBytes > 0
-      ? totalBytes
-      : (totalBytes > 0 ? Math.min(totalBytes, rawUploaded) : rawUploaded);
-    var wvid = getWebViewId();
-    var resolvedTarget = targetUrl || session.workerTargetUrl || window.location.href;
-
-    try {
-      if (typeof bridge.onWebWorkerUploadProgress === 'function') {
-        bridge.onWebWorkerUploadProgress(
-          wvid,
-          String(session.sessionId || ''),
-          String(session.realFileName || 'upload.bin'),
-          Math.max(0, Math.floor(uploadedBytes)),
-          Math.max(0, Math.floor(totalBytes)),
-          String(resolvedTarget),
-          !!isDone
-        );
-      }
-    } catch (e) {}
-  }
-
-  function scheduleWorkerGraceCompletion(session, targetUrl) {
-    if (!session || session.workerDoneReported) return;
-    if (session.workerGraceTimerId !== null) {
-      window.clearTimeout(session.workerGraceTimerId);
-      session.workerGraceTimerId = null;
-    }
-    session.workerGraceTimerId = window.setTimeout(function () {
-      session.workerGraceTimerId = null;
-      if (session.workerDoneReported || (session.workerActiveCount || 0) > 0) return;
-      var total = session.totalSizeBytes || 0;
-      var committed = session.workerCommittedBytes || 0;
-      var tol = total > 0 ? Math.max(1024, Math.floor(total * 0.01)) : 0;
-      if (total > 0 && committed + tol >= total) {
-        session.workerDoneReported = true;
-        delete activeInFlightBySession[session.sessionId];
-        emitWorkerProgressToNative(session, targetUrl, true);
-        emitHeartbeat(session.sessionId);
-        if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
-          window.clearInterval(heartbeatTimerId);
-          heartbeatTimerId = null;
-        }
-        scheduleWebLockReleaseIfIdle(true);
-      }
-    }, WORKER_COMPLETION_GRACE_MS);
-  }
-
-  function handleWorkerUploadEvent(workerRef, data) {
-    if (!isPutAirWorkerMessage(data)) return;
-    var targetUrl = String(data.url || data.targetUrl || '');
-    var bodyBytes = Number(data.bodyBytes || data.total || 0);
-    var loaded = Number(data.loaded || 0);
-    var kind = String(data.kind || (data.failed ? 'error' : (data.done ? 'chunk_done' : 'progress')));
-    var reqId = String(data.reqId || ('wreq_' + targetUrl));
-    if (!reqId || !isHttpUrl(targetUrl)) return;
-
-    // Enforce binary upload filter while always allowing picked-file sizes and cloud storage chunks
-    var isSubstantial = bodyBytes >= BINARY_THRESHOLD_BYTES ||
-      matchesSelectedFileSize(bodyBytes) ||
-      (isCloudStorageUploadUrl(targetUrl) && bodyBytes >= 256) ||
-      (hasFreshPickedFile() && bodyBytes >= 512);
-    if (!isSubstantial) return;
-
-    syncOsPickedFilesToSessions();
-    var session = (workerLastSessionMap && workerRef) ? workerLastSessionMap.get(workerRef) : null;
-    if (session && session.workerDoneReported) {
-      session = null;
-    }
-    if (!session) {
-      session = findMatchingFileSession(targetUrl, '', bodyBytes, null);
-    }
-    if (!session) {
-      var host = extractHost(targetUrl);
-      session = getOrCreateDomainFallbackSession(host, extractRootDomain(host));
-      var pf = getFreshOsPickedFile();
-      if (pf && pf.name && !isGenericBlobName(pf.name)) {
-        session.realFileName = pf.name;
-      }
-      if (pf && pf.size > 0) {
-        session.totalSizeBytes = Math.max(session.totalSizeBytes || 0, pf.size);
-      } else if (bodyBytes > 0) {
-        session.totalSizeBytes = Math.max(session.totalSizeBytes || 0, (session.workerCommittedBytes || 0) + bodyBytes);
-      }
-    }
-    if (!session) return;
-    if (workerLastSessionMap && workerRef) {
-      workerLastSessionMap.set(workerRef, session);
-    }
-
-    session.lastUsedAt = Date.now();
-    session.workerTargetUrl = targetUrl;
-    if (session.workerGraceTimerId !== null) {
-      window.clearTimeout(session.workerGraceTimerId);
-      session.workerGraceTimerId = null;
-    }
-
-    if (kind === 'start') {
-      session.workerDoneReported = false;
-      session.workerInFlight[reqId] = Math.max(0, loaded);
-      session.workerActiveCount = Object.keys(session.workerInFlight).length;
-      activeInFlightBySession[session.sessionId] = Math.max(1, session.workerActiveCount);
-      ensureHeartbeatLoop(session.sessionId);
-      emitWorkerProgressToNative(session, targetUrl, false);
-      return;
-    }
-
-    if (kind === 'progress') {
-      session.workerInFlight[reqId] = Math.max(session.workerInFlight[reqId] || 0, Math.min(bodyBytes || loaded, loaded));
-      session.workerActiveCount = Object.keys(session.workerInFlight).length;
-      activeInFlightBySession[session.sessionId] = Math.max(1, session.workerActiveCount);
-      ensureHeartbeatLoop(session.sessionId);
-      emitWorkerProgressToNative(session, targetUrl, false);
-      return;
-    }
-
-    if (kind === 'chunk_done') {
-      delete session.workerInFlight[reqId];
-      session.workerCommittedBytes = (session.workerCommittedBytes || 0) + Math.max(0, bodyBytes);
-      session.workerActiveCount = Object.keys(session.workerInFlight).length;
-
-      var total = session.totalSizeBytes || 0;
-      var isSingleShotWorker = total > 0 && bodyBytes >= Math.floor(total * 0.95) && session.workerActiveCount === 0;
-      var tol = total > 0 ? Math.max(1024, Math.floor(total * 0.01)) : 0;
-      var reachedTotal = total > 0 && (session.workerCommittedBytes + tol >= total) && session.workerActiveCount === 0;
-
-      if (isSingleShotWorker) {
-        session.workerDoneReported = true;
-        delete activeInFlightBySession[session.sessionId];
-        emitWorkerProgressToNative(session, targetUrl, true);
-        emitHeartbeat(session.sessionId);
-        if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
-          window.clearInterval(heartbeatTimerId);
-          heartbeatTimerId = null;
-        }
-        scheduleWebLockReleaseIfIdle(true);
-      } else if (reachedTotal) {
-        delete activeInFlightBySession[session.sessionId];
-        emitWorkerProgressToNative(session, targetUrl, false);
-        scheduleWorkerGraceCompletion(session, targetUrl);
-      } else {
-        activeInFlightBySession[session.sessionId] = Math.max(1, session.workerActiveCount);
-        ensureHeartbeatLoop(session.sessionId);
-        emitWorkerProgressToNative(session, targetUrl, false);
-      }
-      return;
-    }
-
-    if (kind === 'error') {
-      delete session.workerInFlight[reqId];
-      session.workerActiveCount = Object.keys(session.workerInFlight).length;
-      if (session.workerActiveCount <= 0) {
-        delete activeInFlightBySession[session.sessionId];
-        emitHeartbeat(session.sessionId);
-        if (computeTotalActiveCount() <= 0 && heartbeatTimerId !== null) {
-          window.clearInterval(heartbeatTimerId);
-          heartbeatTimerId = null;
-        }
-        scheduleWebLockReleaseIfIdle(false);
-      }
-    }
-  }
-
-  // Install URL.createObjectURL + window.Worker hooks to intercept blob: & classic WebWorkers (Mega.nz, etc.)
-  try {
-    var origCreateObjectURL = (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function')
-      ? URL.createObjectURL
-      : null;
-    var origRevokeObjectURL = (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function')
-      ? URL.revokeObjectURL
-      : null;
-
-    if (origCreateObjectURL && blobUrlSourceMap) {
-      defineSafeMethod(URL, 'createObjectURL', function createObjectURL(obj) {
-        var createdUrl = Reflect.apply(origCreateObjectURL, this, arguments);
-        try {
-          if (typeof createdUrl === 'string' &&
-              createdUrl.indexOf('blob:') === 0 &&
-              typeof Blob !== 'undefined' &&
-              obj instanceof Blob &&
-              (obj.size || 0) <= 32 * 1024 * 1024) {
-            var t = String(obj.type || '').toLowerCase();
-            var isMediaBlob = t.indexOf('image/') === 0 ||
-              t.indexOf('video/') === 0 ||
-              t.indexOf('audio/') === 0 ||
-              t.indexOf('font/') === 0;
-            if (!isMediaBlob) {
-              if (blobUrlSourceMap.size >= MAX_TRACKED_BLOB_URLS) {
-                var oldestKey = blobUrlSourceMap.keys().next().value;
-                if (oldestKey !== undefined) blobUrlSourceMap.delete(oldestKey);
-              }
-              blobUrlSourceMap.set(createdUrl, obj);
-            }
-          }
-        } catch (e) {}
-        return createdUrl;
-      });
-    }
-
-    if (origRevokeObjectURL && blobUrlSourceMap) {
-      defineSafeMethod(URL, 'revokeObjectURL', function revokeObjectURL(url) {
-        try {
-          blobUrlSourceMap.delete(url);
-          if (wrappedBlobUrls && wrappedBlobUrls.has(url)) {
-            var wrapped = wrappedBlobUrls.get(url);
-            wrappedBlobUrls.delete(url);
-            if (wrapped) Reflect.apply(origRevokeObjectURL, this, [wrapped]);
-          }
-        } catch (e) {}
-        return Reflect.apply(origRevokeObjectURL, this, arguments);
-      });
-    }
-
-    if (typeof window.Worker === 'function') {
-      var OrigWorker = window.Worker;
-      var origWorkerPostMessage = OrigWorker.prototype && OrigWorker.prototype.postMessage;
-      var origWorkerAddEventListener = OrigWorker.prototype && OrigWorker.prototype.addEventListener;
-      var origWorkerRemoveEventListener = OrigWorker.prototype && OrigWorker.prototype.removeEventListener;
-      var onmessageDescriptor = OrigWorker.prototype
-        ? Object.getOwnPropertyDescriptor(OrigWorker.prototype, 'onmessage')
-        : null;
-
-      if (origWorkerPostMessage) {
-        defineSafeMethod(OrigWorker.prototype, 'postMessage', function postMessage(message) {
-          try {
-            inspectPostedMessageForFiles(message, this);
-          } catch (e) {}
-          return Reflect.apply(origWorkerPostMessage, this, arguments);
-        });
-      }
-
-      var WrappedWorker = function Worker(scriptURL, options) {
-        var resolvedScriptUrl = scriptURL;
-        var urlStr = '';
-        try {
-          urlStr = typeof scriptURL === 'string' ? scriptURL : String(scriptURL || '');
-        } catch (e) {}
-
-        var usedWrappedBlob = false;
-        var tempWrappedUrl = null;
-        var isModuleWorker = !!(options && String(options.type || '').toLowerCase() === 'module');
-        if (origCreateObjectURL && blobUrlSourceMap && urlStr.indexOf('blob:') === 0 && blobUrlSourceMap.has(urlStr)) {
-          try {
-            var origBlob = blobUrlSourceMap.get(urlStr);
-            if (origBlob) {
-              var shimCode = buildWorkerObserverShimSource(window.location.origin);
-              var wrappedBlob = new Blob([shimCode, '\n;\n', origBlob], {
-                type: origBlob.type || 'application/javascript'
-              });
-              tempWrappedUrl = Reflect.apply(origCreateObjectURL, URL, [wrappedBlob]);
-              resolvedScriptUrl = tempWrappedUrl;
-              usedWrappedBlob = true;
-              if (wrappedBlobUrls) {
-                wrappedBlobUrls.set(urlStr, tempWrappedUrl);
-              }
-            }
-          } catch (e) {
-            resolvedScriptUrl = scriptURL;
-            usedWrappedBlob = false;
-          }
-        } else if (origCreateObjectURL && !isModuleWorker && urlStr && urlStr.indexOf('blob:') !== 0 && isCloudDriveWorkerHost(extractHost(window.location.href))) {
-          try {
-            var absWorkerUrl = resolveAbsoluteUrl(urlStr);
-            if (isHttpUrl(absWorkerUrl)) {
-              var shimCode2 = buildWorkerObserverShimSource(window.location.origin);
-              var trampolineCode = shimCode2 + '\n;importScripts(' + JSON.stringify(absWorkerUrl) + ');\n';
-              var trampBlob = new Blob([trampolineCode], { type: 'application/javascript' });
-              tempWrappedUrl = Reflect.apply(origCreateObjectURL, URL, [trampBlob]);
-              resolvedScriptUrl = tempWrappedUrl;
-              usedWrappedBlob = true;
-            }
-          } catch (e) {
-            resolvedScriptUrl = scriptURL;
-            usedWrappedBlob = false;
-          }
-        }
-
-        var worker;
-        try {
-          worker = options !== undefined
-            ? new OrigWorker(resolvedScriptUrl, options)
-            : new OrigWorker(resolvedScriptUrl);
-        } catch (e) {
-          if (usedWrappedBlob) {
-            worker = options !== undefined
-              ? new OrigWorker(scriptURL, options)
-              : new OrigWorker(scriptURL);
-          } else {
-            throw e;
-          }
-        }
-
-        // Intercept internal PutAir telemetry events before Mega/site listeners ever see them
-        try {
-          if (origWorkerAddEventListener) {
-            origWorkerAddEventListener.call(worker, 'message', function (ev) {
-              try {
-                if (ev && isPutAirWorkerMessage(ev.data)) {
-                  if (typeof ev.stopImmediatePropagation === 'function') {
-                    ev.stopImmediatePropagation();
-                  }
-                  handleWorkerUploadEvent(worker, ev.data);
-                }
-              } catch (err) {}
-            });
-
-            var userOnMessageHandler = null;
-            var wrappedOnMessageHandler = null;
-            Object.defineProperty(worker, 'onmessage', {
-              configurable: true,
-              enumerable: true,
-              get: function () {
-                return userOnMessageHandler;
-              },
-              set: function (fn) {
-                userOnMessageHandler = typeof fn === 'function' ? fn : null;
-                wrappedOnMessageHandler = userOnMessageHandler
-                  ? function (ev) {
-                      if (ev && isPutAirWorkerMessage(ev.data)) return;
-                      return userOnMessageHandler.call(this, ev);
-                    }
-                  : null;
-                if (onmessageDescriptor && typeof onmessageDescriptor.set === 'function') {
-                  onmessageDescriptor.set.call(worker, wrappedOnMessageHandler);
-                }
-              }
-            });
-
-            defineSafeMethod(worker, 'addEventListener', function addEventListener(type, listener, opts) {
-              if (type === 'message' && listener && (typeof listener === 'function' || typeof listener.handleEvent === 'function')) {
-                var wrappedListener = function (ev) {
-                  if (ev && isPutAirWorkerMessage(ev.data)) return;
-                  if (typeof listener === 'function') return listener.call(this, ev);
-                  return listener.handleEvent(ev);
-                };
-                if (workerListenerWrappers) {
-                  workerListenerWrappers.set(listener, wrappedListener);
-                }
-                return origWorkerAddEventListener.call(this, type, wrappedListener, opts);
-              }
-              return origWorkerAddEventListener.apply(this, arguments);
-            });
-
-            if (origWorkerRemoveEventListener) {
-              defineSafeMethod(worker, 'removeEventListener', function removeEventListener(type, listener, opts) {
-                if (type === 'message' && listener && workerListenerWrappers && workerListenerWrappers.has(listener)) {
-                  var wrapped = workerListenerWrappers.get(listener);
-                  return origWorkerRemoveEventListener.call(this, type, wrapped, opts);
-                }
-                return origWorkerRemoveEventListener.apply(this, arguments);
-              });
-            }
-          }
-        } catch (e) {}
-
-        return worker;
-      };
-
-      WrappedWorker.prototype = OrigWorker.prototype;
-      try { Object.setPrototypeOf(WrappedWorker, OrigWorker); } catch (e) {}
-      defineSafeMethod(window, 'Worker', WrappedWorker);
     }
   } catch (e) {}
 
@@ -1476,7 +994,7 @@
   function streamBlobToNative(blobRef, fileName, mimeType, parentKey, sliceStart, sliceEnd) {
     return withBlobHandoffSlot(function () {
       var localBlob = blobRef;
-      blobRef = null; // Drop outer closure reference immediately
+      blobRef = null;
       var bridge = getBridge();
       if (!bridge || typeof bridge.beginBlobTransfer !== 'function' || !localBlob) {
         localBlob = null;
@@ -1499,7 +1017,7 @@
       var offset = 0;
       function pumpNext() {
         if (offset >= totalSize) {
-          localBlob = null; // Release Blob reference immediately once written to native temp file
+          localBlob = null;
           var finalToken = bridge.finishBlobTransfer(blobToken);
           return Promise.resolve(finalToken || null);
         }
@@ -1509,7 +1027,7 @@
         return readBlobSliceAsArrayBuffer(part).then(function (ab) {
           part = null;
           var b64 = arrayBufferToBase64(ab);
-          ab = null; // Release ArrayBuffer immediately before native write
+          ab = null;
           var ok = bridge.appendBlobChunk(blobToken, b64);
           b64 = null;
           if (!ok) {
@@ -1603,7 +1121,7 @@
       } catch (e) {}
     }
 
-    // 3. Dynamically generated / WebCrypto-encrypted Blob (e.g. Proton Drive 4 MB blocks)
+    // 3. Dynamically generated / encrypted Blob or ArrayBuffer (Mega.nz *.userstorage.mega.co.nz, Proton Drive blocks)
     var isGeneric = isGenericBlobName(rawName);
     var wireName = (isFile && fileOrBlob.name) ? fileOrBlob.name : (isGeneric ? 'blob' : resolvedDisplayName);
     var parentKey = matchedSession
@@ -1705,40 +1223,57 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Inspect outgoing body (FormData / File / Blob / ArrayBuffer)
-  //    Strictly rejects JSON/text API, auth, presign, init, and commit calls.
+  // 2. Inspect outgoing body (FormData / File / Blob / ArrayBuffer / TypedArray)
+  //    Strictly filters out thumbnail/preview/cover/poster/avatar uploads AND
+  //    JSON/text API, auth, presign, init, commit, and Mega RPC calls.
   // ---------------------------------------------------------------------------
   function analyzeBody(body, headersMap, absUrl) {
     if (!body) return Promise.resolve(null);
     if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
       return Promise.resolve(null);
     }
+    if (isThumbnailOrPreviewUrl(absUrl)) {
+      return Promise.resolve(null);
+    }
 
     var reqCt = getHeaderCaseInsensitive(headersMap, 'content-type');
     var isApiEndpoint = isSmallAuthOrApiEndpoint(absUrl, headersMap);
 
-    // Case A: FormData (only when containing a real File or substantial binary Blob)
+    // Case A: FormData (ignores thumbnail/preview fields and picks the largest real File/Blob)
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       var entries = [];
       var eligibleFileCount = 0;
-      var totalBinaryBytes = 0;
+      var largestFileSize = 0;
+      var largestFileIdx = -1;
       var hasExplicitRealFile = false;
       var hasSizeMatch = false;
+      var pfA = getFreshOsPickedFile();
+      var pickedIsLargeNonImage = !!(pfA && pfA.size > TWO_MB_BYTES && String(pfA.mime || pfA.type || '').toLowerCase().indexOf('image/') !== 0);
+
       if (typeof body.forEach === 'function') {
         body.forEach(function (value, key) {
           var isFileObj = typeof File !== 'undefined' && value instanceof File;
           var isBlobObj = typeof Blob !== 'undefined' && value instanceof Blob;
           if (isFileObj || isBlobObj) {
             var valSize = value.size || 0;
-            var valType = value.type || '';
+            var valType = String(value.type || '').toLowerCase();
+            var valName = isFileObj ? String(value.name || '') : '';
             var valSizeMatches = matchesSelectedFileSize(valSize);
             var isJsonOrTextBlob = !isFileObj && !valSizeMatches && isStrictNonFileContentType(valType) && valSize < BINARY_THRESHOLD_BYTES;
-            if (!isJsonOrTextBlob) {
+            var isThumbPart = isThumbnailFieldKey(key) ||
+              (valName && THUMB_FIELD_REGEX.test(valName) && (!pfA || pfA.name.toLowerCase() !== valName.toLowerCase())) ||
+              (pickedIsLargeNonImage && !valSizeMatches && valType.indexOf('image/') === 0 && valSize < HALF_MB_BYTES);
+
+            if (!isJsonOrTextBlob && !isThumbPart) {
               eligibleFileCount += 1;
-              totalBinaryBytes += valSize;
-              if (isFileObj && !isGenericBlobName(value.name)) hasExplicitRealFile = true;
+              if (isFileObj && !isGenericBlobName(valName)) hasExplicitRealFile = true;
               if (valSizeMatches) hasSizeMatch = true;
-              entries.push({ isFile: true, key: key, value: value });
+              var entryIdx = entries.length;
+              if (valSize >= largestFileSize) {
+                largestFileSize = valSize;
+                largestFileIdx = entryIdx;
+              }
+              entries.push({ isFile: true, key: key, value: value, size: valSize, mime: valType, name: valName });
             } else {
               entries.push({ isFile: false, key: key, value: '[metadata]' });
             }
@@ -1747,20 +1282,24 @@
           }
         });
       }
-      if (eligibleFileCount === 0) return Promise.resolve(null);
-      if (isApiEndpoint && totalBinaryBytes < BINARY_THRESHOLD_BYTES && !hasExplicitRealFile && !hasSizeMatch) {
+
+      if (eligibleFileCount === 0 || largestFileIdx < 0) return Promise.resolve(null);
+      var bestEntry = entries[largestFileIdx];
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bestEntry.size, bestEntry.mime, bestEntry.name)) {
         return Promise.resolve(null);
       }
-      // Pass through small non-file FormData metadata/encryption-key blobs untouched
-      if (!hasExplicitRealFile && !hasSizeMatch && totalBinaryBytes < BINARY_THRESHOLD_BYTES &&
-          !(hasFreshPickedFile() && !isApiEndpoint && totalBinaryBytes >= 512)) {
+      if (isApiEndpoint && largestFileSize < BINARY_THRESHOLD_BYTES && !hasExplicitRealFile && !hasSizeMatch) {
+        return Promise.resolve(null);
+      }
+      if (!hasExplicitRealFile && !hasSizeMatch && largestFileSize < BINARY_THRESHOLD_BYTES &&
+          !(hasFreshPickedFile() && !isApiEndpoint && largestFileSize >= 512)) {
         return Promise.resolve(null);
       }
 
       var orderedParts = [];
       var primaryFileInfo = null;
       var chain = Promise.resolve();
-      entries.forEach(function (entry) {
+      entries.forEach(function (entry, idx) {
         chain = chain.then(function () {
           if (!entry.isFile) {
             orderedParts.push({ kind: 'text', name: entry.key, value: entry.value });
@@ -1771,7 +1310,9 @@
           return resolveFileOrBlobToNativeToken(fileRef, entry.key, absUrl).then(function (resolved) {
             fileRef = null;
             if (resolved) {
-              if (!primaryFileInfo) primaryFileInfo = resolved;
+              if (idx === largestFileIdx || !primaryFileInfo) {
+                primaryFileInfo = resolved;
+              }
               orderedParts.push({
                 kind: 'file',
                 name: entry.key,
@@ -1804,11 +1345,14 @@
       var bodySizeB = body.size || 0;
       var sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
       var blobCt = body.type || reqCt;
+      var blobNameB = isFileObjB ? String(body.name || '') : '';
       var matchesSelected = matchesSelectedFileSize(bodySizeB);
       var isCloudUrlB = isCloudStorageUploadUrl(absUrl);
       var hasPickedB = hasFreshPickedFile();
 
-      // Skip small strict JSON/form-urlencoded RPC payloads unless matching a picked File
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySizeB, blobCt, blobNameB)) {
+        return Promise.resolve(null);
+      }
       if (!isFileObjB && !matchesSelected && bodySizeB < BINARY_THRESHOLD_BYTES &&
           (isStrictNonFileContentType(blobCt) || isStrictNonFileContentType(reqCt))) {
         return Promise.resolve(null);
@@ -1838,7 +1382,7 @@
       });
     }
 
-    // Case C: ArrayBuffer or ArrayBufferView (Uint8Array, Int8Array, DataView, etc.)
+    // Case C: ArrayBuffer or ArrayBufferView (Uint8Array, Int8Array, DataView — including Mega.nz encrypted chunks)
     var isArrayBuffer = typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer;
     var isArrayView = typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body);
     if (isArrayBuffer || isArrayView) {
@@ -1847,6 +1391,10 @@
       var isCloudUrlC = isCloudStorageUploadUrl(absUrl);
       var hasPickedC = hasFreshPickedFile();
       var isStrictRpcC = isStrictNonFileContentType(reqCt);
+
+      if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, byteLen, reqCt, '')) {
+        return Promise.resolve(null);
+      }
       var allowBinaryC = !isStrictRpcC && (
         (byteLen >= BINARY_THRESHOLD_BYTES && !isApiEndpoint) ||
         matchesSelectedC ||
@@ -1882,15 +1430,20 @@
     var fileSession = primary.fileSession;
 
     var pfFallback = getFreshOsPickedFile();
+    var pickedFileId = (fileSession && fileSession.pickedFileId)
+      ? fileSession.pickedFileId
+      : (pfFallback && pfFallback.id ? pfFallback.id : '');
+
     var selectedFileSize = fileSession
       ? (fileSession.totalSizeBytes || 0)
       : Math.max(primary.parentTotalBytes || 0, pfFallback ? (pfFallback.size || 0) : 0);
     var primarySize = primary.sizeBytes || 0;
 
-    // Single-shot detection: body size >= 95% of selected/OS-picked File.size with NO Content-Range / TUS / slice
+    // Single-shot detection: body size >= 95% of selected/OS-picked File.size with NO Content-Range / TUS / slice / chunked endpoint
     var isSingleShot = !hasRangeHeaders &&
       !sliceMeta &&
       !primary.isSliceOfParentFd &&
+      !isChunkedEndpointUrl(absUrl) &&
       primarySize > 0 &&
       (
         (selectedFileSize > 0 && primarySize >= Math.floor(selectedFileSize * 0.95)) ||
@@ -1902,6 +1455,7 @@
       !!sliceMeta ||
       primary.isSliceOfParentFd ||
       primary.isGenericBlob ||
+      isChunkedEndpointUrl(absUrl) ||
       (selectedFileSize > 0 && selectedFileSize > primarySize)
     );
 
@@ -1909,17 +1463,15 @@
 
     var realFileName = primary.fileName;
     var expectedTotalBytes = isSingleShot
-      ? Math.max(primarySize, selectedFileSize > 0 ? Math.min(selectedFileSize, primarySize) : primarySize)
+      ? Math.max(selectedFileSize, primarySize)
       : ((rangeInfo && rangeInfo.total > 0)
           ? rangeInfo.total
           : Math.max(
               fileSession ? (fileSession.totalSizeBytes || 0) : 0,
               primary.parentTotalBytes || 0,
+              pfFallback ? (pfFallback.size || 0) : 0,
               primarySize
             ));
-    if (isSingleShot && selectedFileSize > 0) {
-      expectedTotalBytes = Math.max(selectedFileSize, primarySize);
-    }
 
     var isChunk = !isSingleShot && (hasExplicitChunkCue || isBurst || (expectedTotalBytes > primarySize));
     var uploadSessionId = '';
@@ -1947,12 +1499,15 @@
 
     // Never allow raw "blob" as display filename
     if (isGenericBlobName(realFileName)) {
-      realFileName = host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin';
+      realFileName = (pfFallback && pfFallback.name && !isGenericBlobName(pfFallback.name))
+        ? pfFallback.name
+        : (host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin');
     }
 
     return {
       requestId: requestId,
       webviewId: getWebViewId(),
+      pickedFileId: pickedFileId,
       uploadSessionId: uploadSessionId,
       parentSessionId: uploadSessionId,
       aggregationKey: isChunk ? uploadSessionId : '',
@@ -2195,7 +1750,8 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 5. XMLHttpRequest Interception (preserves prototype chain via WeakMap + Reflect.apply)
+  // 5. XMLHttpRequest Interception (handles Mega.nz *.userstorage.mega.co.nz
+  //    ArrayBuffer/Uint8Array/Blob chunks & SpaceByte uploads cleanly)
   // ---------------------------------------------------------------------------
   if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
     var origXhrOpen = XMLHttpRequest.prototype.open;
@@ -2327,7 +1883,7 @@
       var absUrl = resolveAbsoluteUrl(rawUrl);
       var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
-      if (!isHttpUrl(absUrl) || !isUploadMethod(method)) {
+      if (!isHttpUrl(absUrl) || !isUploadMethod(method) || isThumbnailOrPreviewUrl(absUrl)) {
         return Reflect.apply(origFetch, this, arguments);
       }
 

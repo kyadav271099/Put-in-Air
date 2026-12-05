@@ -84,6 +84,8 @@ pub struct StartUploadRequest {
     #[serde(default)]
     pub webview_id: String,
     #[serde(default)]
+    pub picked_file_id: String,
+    #[serde(default)]
     pub parent_session_id: String,
     #[serde(default)]
     pub aggregation_key: String,
@@ -238,11 +240,63 @@ fn is_within_size_tolerance(a: u64, b: u64) -> bool {
 
 fn is_chunked_endpoint_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.contains("/storage/blocks")
+    lower.contains("userstorage.mega.co.nz")
+        || lower.contains("/ul/")
+        || lower.contains("/storage/blocks")
         || lower.contains("/blocks")
         || lower.contains("/chunks")
         || lower.contains("/parts")
         || lower.contains("uploadid=")
+}
+
+/// Detects secondary/auxiliary thumbnail, preview, cover, poster, avatar, or tiny metadata
+/// requests fired alongside a large real file upload (e.g. SpaceByte generating a preview
+/// image before or during the main file upload) so Rust executes them transparently over
+/// HTTP without creating a second DB card or corrupting `uploaded_bytes`.
+fn is_auxiliary_thumbnail_or_metadata(
+    target_url: &str,
+    mime_type: &str,
+    file_name: &str,
+    body_bytes: u64,
+    expected_total_bytes: u64,
+) -> bool {
+    const TWO_MB: u64 = 2 * 1024 * 1024;
+    const HALF_MB: u64 = 512 * 1024;
+
+    if expected_total_bytes <= TWO_MB || body_bytes >= HALF_MB {
+        return false;
+    }
+    if is_chunked_endpoint_url(target_url) {
+        return false;
+    }
+
+    let url_lower = target_url.to_ascii_lowercase();
+    let mime_lower = mime_type.trim().to_ascii_lowercase();
+    let name_lower = file_name.trim().to_ascii_lowercase();
+
+    let url_looks_aux = url_lower.contains("thumb")
+        || url_lower.contains("thumbnail")
+        || url_lower.contains("preview")
+        || url_lower.contains("poster")
+        || url_lower.contains("cover")
+        || url_lower.contains("avatar")
+        || url_lower.contains("/meta")
+        || url_lower.contains("metadata");
+
+    let name_looks_aux = name_lower.contains("thumb")
+        || name_lower.contains("thumbnail")
+        || name_lower.contains("preview")
+        || name_lower.contains("poster")
+        || name_lower.contains("cover")
+        || name_lower.contains("avatar");
+
+    let mime_looks_aux = mime_lower.starts_with("image/")
+        || mime_lower.starts_with("application/json")
+        || mime_lower.contains("+json")
+        || mime_lower.starts_with("text/")
+        || mime_lower.starts_with("application/x-www-form-urlencoded");
+
+    url_looks_aux || name_looks_aux || mime_looks_aux
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -294,6 +348,7 @@ impl ActiveTaskControl {
 struct UploadSessionState {
     upload_id: String,
     webview_id: String,
+    picked_file_id: String,
     parent_session_id: String,
     root_domain: String,
     file_identity_key: Mutex<Option<(String, String, u64)>>,
@@ -331,6 +386,7 @@ impl UploadSessionState {
     fn new(
         upload_id: String,
         webview_id: String,
+        picked_file_id: String,
         parent_session_id: String,
         root_domain: String,
         file_identity_key: Option<(String, String, u64)>,
@@ -353,6 +409,7 @@ impl UploadSessionState {
         Self {
             upload_id,
             webview_id,
+            picked_file_id,
             parent_session_id,
             root_domain,
             file_identity_key: Mutex::new(file_identity_key),
@@ -587,6 +644,8 @@ pub struct UploadEngine {
     telemetry_commit_chunk_cb: TelemetryCommitChunkFn,
     telemetry_rollback_cb: TelemetryRollbackFn,
     sessions: Arc<Mutex<HashMap<String, Arc<UploadSessionState>>>>,
+    /// Hard 1-File = 1-Card deduplication by `(webview_id, picked_file_id)` -> `upload_id`
+    picked_file_to_upload_id: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Host-agnostic deduplication by `(webview_id, real_file_name_lower, expected_total_bytes)` -> `upload_id`
     file_identity_to_upload_id: Arc<Mutex<HashMap<(String, String, u64), String>>>,
     /// Isolated by `(webview_id, parent_session_id)` -> `upload_id`
@@ -595,8 +654,8 @@ pub struct UploadEngine {
     domain_to_upload_id: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
     /// Active JS chunker heartbeats per `webview_id` -> `(active_count, last_heartbeat_ms)`
     active_js_heartbeats: Arc<Mutex<HashMap<String, (i32, i64)>>>,
-    /// Latest OS-picked file metadata per `webview_id` -> `(file_name, total_bytes, picked_at_ms)`
-    picked_files_by_webview: Arc<Mutex<HashMap<String, (String, u64, i64)>>>,
+    /// Latest OS-picked file metadata per `webview_id` -> `(picked_file_id, file_name, total_bytes, picked_at_ms)`
+    picked_files_by_webview: Arc<Mutex<HashMap<String, (String, String, u64, i64)>>>,
     /// Currently parked background WebView IDs (authoritative proof of website switching)
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
@@ -633,6 +692,7 @@ impl UploadEngine {
             telemetry_commit_chunk_cb,
             telemetry_rollback_cb,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            picked_file_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             file_identity_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             session_key_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
             domain_to_upload_id: Arc::new(Mutex::new(HashMap::new())),
@@ -647,37 +707,55 @@ impl UploadEngine {
     }
 
     /// Registers the latest OS-layer picked file metadata (`onShowFileChooser` / `ContentResolver`)
-    /// for `webview_id` so detached `<input type="file">` uploads (SpaceByte, Mega.nz) always
-    /// resolve the authoritative filename and total byte size even if DOM `change` never fired.
-    pub fn register_picked_file(&self, webview_id: &str, file_name: &str, total_bytes: u64) -> bool {
+    /// with a unique `picked_file_id` for `webview_id` so detached `<input type="file">` uploads
+    /// (SpaceByte, Mega.nz) strictly bind to 1 card and resolve authoritative filename + byte size.
+    pub fn register_picked_file(
+        &self,
+        webview_id: &str,
+        picked_file_id: &str,
+        file_name: &str,
+        total_bytes: u64,
+    ) -> bool {
         let clean_name = file_name.trim().to_string();
+        let clean_pid = if picked_file_id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            picked_file_id.trim().to_string()
+        };
         if clean_name.is_empty() && total_bytes == 0 {
             return false;
         }
         let wvid = webview_id.trim().to_string();
         let now = HistoryDb::now_ms();
         let mut guard = self.picked_files_by_webview.lock();
-        guard.retain(|_, (_, _, ts)| now.saturating_sub(*ts) <= PICKED_FILE_TTL_MS);
+        guard.retain(|_, (_, _, _, ts)| now.saturating_sub(*ts) <= PICKED_FILE_TTL_MS);
         if !wvid.is_empty() {
-            guard.insert(wvid, (clean_name.clone(), total_bytes, now));
+            guard.insert(
+                wvid,
+                (clean_pid.clone(), clean_name.clone(), total_bytes, now),
+            );
         }
-        guard.insert(String::new(), (clean_name, total_bytes, now));
+        guard.insert(String::new(), (clean_pid, clean_name, total_bytes, now));
         true
     }
 
-    fn resolve_picked_file_fallback(&self, webview_id: &str, now_ms: i64) -> Option<(String, u64)> {
+    fn resolve_picked_file_fallback(
+        &self,
+        webview_id: &str,
+        now_ms: i64,
+    ) -> Option<(String, String, u64)> {
         let wvid = webview_id.trim();
         let guard = self.picked_files_by_webview.lock();
         if !wvid.is_empty() {
-            if let Some((name, size, ts)) = guard.get(wvid) {
+            if let Some((pid, name, size, ts)) = guard.get(wvid) {
                 if now_ms.saturating_sub(*ts) <= PICKED_FILE_TTL_MS {
-                    return Some((name.clone(), *size));
+                    return Some((pid.clone(), name.clone(), *size));
                 }
             }
         }
-        guard.get("").and_then(|(name, size, ts)| {
+        guard.get("").and_then(|(pid, name, size, ts)| {
             if now_ms.saturating_sub(*ts) <= PICKED_FILE_TTL_MS {
-                Some((name.clone(), *size))
+                Some((pid.clone(), name.clone(), *size))
             } else {
                 None
             }
@@ -868,11 +946,18 @@ impl UploadEngine {
         };
 
         let picked_fallback = self.resolve_picked_file_fallback(&webview_id, now);
+        let resolved_picked_file_id = if !req.picked_file_id.trim().is_empty() {
+            req.picked_file_id.trim().to_string()
+        } else if let Some((ref pid, _, _)) = picked_fallback {
+            pid.clone()
+        } else {
+            String::new()
+        };
         let fallback_real_name = if !is_generic_blob_name(&req.real_file_name) {
             req.real_file_name.as_str()
         } else if !is_generic_blob_name(&req.file_name) {
             req.file_name.as_str()
-        } else if let Some((ref pname, _)) = picked_fallback {
+        } else if let Some((_, ref pname, _)) = picked_fallback {
             if !is_generic_blob_name(pname) {
                 pname.as_str()
             } else {
@@ -883,7 +968,7 @@ impl UploadEngine {
         };
         let display_name = sanitize_display_name(&req.file_name, fallback_real_name, &req.target_url);
 
-        let picked_total = picked_fallback.as_ref().map(|(_, sz)| *sz).unwrap_or(0);
+        let picked_total = picked_fallback.as_ref().map(|(_, _, sz)| *sz).unwrap_or(0);
         let explicit_req_total = req.expected_total_bytes.max(req.parent_total_bytes);
         let expected_total = if explicit_req_total > 0 {
             explicit_req_total.max(req.file_size_bytes)
@@ -895,6 +980,25 @@ impl UploadEngine {
         } else {
             req.file_size_bytes
         };
+
+        // Transparent Auxiliary / Thumbnail Bypass:
+        // If this request is a small thumbnail/preview/cover/poster/avatar/metadata request
+        // (< 512 KB) arriving alongside a > 2 MB real file upload, execute it transparently
+        // over HTTP and replay its exact response to JS WITHOUT creating a DB card or touching
+        // the real upload session's byte counters.
+        if is_auxiliary_thumbnail_or_metadata(
+            &req.target_url,
+            &req.mime_type,
+            &req.file_name,
+            req.file_size_bytes,
+            expected_total,
+        ) {
+            let engine = Arc::clone(self);
+            rt.spawn(async move {
+                engine.run_transparent_passthrough(req, fd).await;
+            });
+            return Ok("passthrough".to_string());
+        }
 
         let raw_is_generic = is_generic_blob_name(&req.file_name);
         let single_shot_from_picked = !req.is_chunk
@@ -915,10 +1019,12 @@ impl UploadEngine {
         let file_identity_key = build_file_identity_key(&webview_id, &display_name, expected_total);
 
         // 1. Resolve existing parent upload:
-        //    First by host-agnostic (webview_id, real_file_name, expected_total_bytes),
-        //    then by (webview_id, parent_session_id), then by (webview_id, root_domain).
+        //    HARD 1-File = 1-Card invariant keyed FIRST by (webview_id, picked_file_id),
+        //    then host-agnostic (webview_id, real_file_name, expected_total_bytes),
+        //    then (webview_id, parent_session_id), then (webview_id, root_domain).
         let existing_record = self.find_parent_record(
             &webview_id,
+            &resolved_picked_file_id,
             &parent_session_key,
             &root_domain,
             &display_name,
@@ -937,6 +1043,9 @@ impl UploadEngine {
             }
             if existing.webview_id.is_empty() && !webview_id.is_empty() {
                 existing.webview_id = webview_id.clone();
+            }
+            if existing.picked_file_id.is_empty() && !resolved_picked_file_id.is_empty() {
+                existing.picked_file_id = resolved_picked_file_id.clone();
             }
             if existing.parent_session_id.is_empty() && !parent_session_key.is_empty() {
                 existing.parent_session_id = parent_session_key.clone();
@@ -1001,6 +1110,7 @@ impl UploadEngine {
                     let created = Arc::new(UploadSessionState::new(
                         existing.id.clone(),
                         existing.webview_id.clone(),
+                        existing.picked_file_id.clone(),
                         existing.parent_session_id.clone(),
                         existing.root_domain.clone(),
                         merged_identity_key.clone(),
@@ -1031,6 +1141,12 @@ impl UploadEngine {
                 }
             };
 
+            if !existing.picked_file_id.is_empty() {
+                self.picked_file_to_upload_id.lock().insert(
+                    (sess.webview_id.clone(), existing.picked_file_id.clone()),
+                    existing.id.clone(),
+                );
+            }
             if let Some(fid_key) = merged_identity_key {
                 self.file_identity_to_upload_id
                     .lock()
@@ -1064,6 +1180,7 @@ impl UploadEngine {
                 id: id.clone(),
                 request_id: req.request_id.clone(),
                 webview_id: webview_id.clone(),
+                picked_file_id: resolved_picked_file_id.clone(),
                 parent_session_id: resolved_session_key.clone(),
                 aggregation_key: resolved_session_key.clone(),
                 root_domain: root_domain.clone(),
@@ -1101,6 +1218,7 @@ impl UploadEngine {
             let sess = Arc::new(UploadSessionState::new(
                 id.clone(),
                 webview_id.clone(),
+                resolved_picked_file_id.clone(),
                 resolved_session_key.clone(),
                 root_domain.clone(),
                 file_identity_key.clone(),
@@ -1120,6 +1238,11 @@ impl UploadEngine {
             // Initialize C++20 TelemetryEngine slot with expected total bytes
             self.telemetry_commit_chunk(&id, 0, 0, expected_total);
             self.sessions.lock().insert(id.clone(), Arc::clone(&sess));
+            if !resolved_picked_file_id.is_empty() {
+                self.picked_file_to_upload_id
+                    .lock()
+                    .insert((webview_id.clone(), resolved_picked_file_id), id.clone());
+            }
             if let Some(fid_key) = file_identity_key {
                 self.file_identity_to_upload_id
                     .lock()
@@ -1169,6 +1292,146 @@ impl UploadEngine {
         Ok(upload_id)
     }
 
+    /// Transparently executes an auxiliary thumbnail/preview/metadata HTTP request over
+    /// Reqwest (preserving headers, cookies, multipart/raw body, and Tor routing), closes
+    /// `fd` cleanly, and replays exact HTTP `status`, `headers`, and `body` back to JS
+    /// WITHOUT creating an upload card or modifying any real upload session.
+    async fn run_transparent_passthrough(self: Arc<Self>, req: StartUploadRequest, fd: i32) {
+        let mut raw_body = Vec::with_capacity(req.file_size_bytes.min(1024 * 1024) as usize);
+        if fd >= 0 && req.file_size_bytes > 0 {
+            let mut offset = req.slice_start;
+            let end_offset = req.slice_start.saturating_add(req.file_size_bytes);
+            let mut buf = vec![0u8; 32 * 1024];
+            while offset < end_offset {
+                let to_read = (end_offset - offset).min(buf.len() as u64);
+                let n = (self.fd_read)(fd, offset, buf.as_mut_ptr(), to_read);
+                if n <= 0 {
+                    break;
+                }
+                let got = n as usize;
+                raw_body.extend_from_slice(&buf[..got]);
+                offset = offset.saturating_add(got as u64);
+            }
+        }
+        if fd >= 0 {
+            (self.fd_close)(fd);
+        }
+
+        let client = match self.build_http_client(false, &req.target_url, false) {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_error_event("", &req.webview_id, &req.request_id, &err);
+                return;
+            }
+        };
+
+        let mut headers = HeaderMap::new();
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(hn, hv);
+            }
+        }
+        if !req.cookies.is_empty() {
+            if let Ok(cv) = HeaderValue::from_str(&req.cookies) {
+                headers.insert(COOKIE, cv);
+            }
+        }
+
+        let wire_name = if !req.wire_file_name.trim().is_empty() {
+            req.wire_file_name.trim()
+        } else if !req.file_name.trim().is_empty() {
+            req.file_name.trim()
+        } else {
+            "blob"
+        };
+
+        let final_body = if req.body_kind.eq_ignore_ascii_case("multipart") {
+            let boundary = format!("----PutAirBoundary{}", Uuid::new_v4().simple());
+            let mut out = Vec::with_capacity(raw_body.len() + 512);
+            for part in &req.text_parts {
+                out.extend_from_slice(
+                    format!(
+                        "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                        boundary, part.name, part.value
+                    )
+                    .as_bytes(),
+                );
+            }
+            out.extend_from_slice(
+                format!(
+                    "--{}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                    boundary, req.file_field_name, wire_name, req.mime_type
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(&raw_body);
+            out.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+            if let Ok(ct) =
+                HeaderValue::from_str(&format!("multipart/form-data; boundary={}", boundary))
+            {
+                headers.insert(CONTENT_TYPE, ct);
+            }
+            out
+        } else {
+            if !headers.contains_key(CONTENT_TYPE) {
+                if let Ok(ct) = HeaderValue::from_str(&req.mime_type) {
+                    headers.insert(CONTENT_TYPE, ct);
+                }
+            }
+            raw_body
+        };
+
+        if !final_body.is_empty() {
+            if let Ok(cl) = HeaderValue::from_str(&final_body.len().to_string()) {
+                headers.insert(CONTENT_LENGTH, cl);
+            }
+        }
+
+        let method = Method::from_bytes(req.method.as_bytes()).unwrap_or(Method::POST);
+        match client
+            .request(method, &req.target_url)
+            .headers(headers)
+            .body(final_body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let mut flat_headers = HashMap::new();
+                for (k, v) in resp.headers().iter() {
+                    if let Ok(vs) = v.to_str() {
+                        flat_headers.insert(k.as_str().to_string(), vs.to_string());
+                    }
+                }
+                let body_text = match tokio::time::timeout(Duration::from_secs(20), resp.text()).await {
+                    Ok(Ok(txt)) => txt,
+                    _ => String::new(),
+                };
+                let ev = serde_json::json!({
+                    "type": "complete",
+                    "upload_id": "",
+                    "webview_id": req.webview_id,
+                    "request_id": req.request_id,
+                    "session_completed": false,
+                    "status": status,
+                    "headers": flat_headers,
+                    "body": body_text.chars().take(16384).collect::<String>(),
+                    "sha256": ""
+                });
+                (self.emit_event)(&ev.to_string());
+            }
+            Err(err) => {
+                self.emit_error_event("", &req.webview_id, &req.request_id, &err.to_string());
+            }
+        }
+    }
+
     /// Ingests real-time byte progress from browser-side WebWorker uploads (e.g. Mega's
     /// `blob:https://mega.nz/...` encrypted chunk workers posting to `*.userstorage.mega.co.nz`),
     /// unifying them into 1 SQLite WAL card, streaming deltas into C++20 `TelemetryEngine`,
@@ -1192,9 +1455,13 @@ impl UploadEngine {
         let clean_url = target_url.trim().to_string();
         let root_domain = extract_root_domain(&clean_url);
         let picked_fallback = self.resolve_picked_file_fallback(&wvid, now);
+        let resolved_picked_file_id = picked_fallback
+            .as_ref()
+            .map(|(pid, _, _)| pid.clone())
+            .unwrap_or_default();
         let resolved_real_name = if !is_generic_blob_name(file_name) {
             file_name
-        } else if let Some((ref pname, _)) = picked_fallback {
+        } else if let Some((_, ref pname, _)) = picked_fallback {
             if !is_generic_blob_name(pname) {
                 pname.as_str()
             } else {
@@ -1204,7 +1471,7 @@ impl UploadEngine {
             file_name
         };
         let display_name = sanitize_display_name(file_name, resolved_real_name, &clean_url);
-        let picked_total = picked_fallback.as_ref().map(|(_, sz)| *sz).unwrap_or(0);
+        let picked_total = picked_fallback.as_ref().map(|(_, _, sz)| *sz).unwrap_or(0);
         let expected_total = total_bytes.max(picked_total).max(uploaded_bytes);
         let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
 
@@ -1220,6 +1487,7 @@ impl UploadEngine {
 
         let existing_record = self.find_parent_record(
             &wvid,
+            &resolved_picked_file_id,
             &sess_key,
             &root_domain,
             &display_name,
@@ -1237,6 +1505,9 @@ impl UploadEngine {
             }
             if existing.webview_id.is_empty() && !wvid.is_empty() {
                 existing.webview_id = wvid.clone();
+            }
+            if existing.picked_file_id.is_empty() && !resolved_picked_file_id.is_empty() {
+                existing.picked_file_id = resolved_picked_file_id.clone();
             }
             if existing.parent_session_id.is_empty() && !sess_key.is_empty() {
                 existing.parent_session_id = sess_key.clone();
@@ -1289,6 +1560,7 @@ impl UploadEngine {
                     let created = Arc::new(UploadSessionState::new(
                         existing.id.clone(),
                         existing.webview_id.clone(),
+                        existing.picked_file_id.clone(),
                         existing.parent_session_id.clone(),
                         existing.root_domain.clone(),
                         merged_identity_key.clone(),
@@ -1313,6 +1585,12 @@ impl UploadEngine {
                 }
             };
 
+            if !existing.picked_file_id.is_empty() {
+                self.picked_file_to_upload_id.lock().insert(
+                    (sess.webview_id.clone(), existing.picked_file_id.clone()),
+                    existing.id.clone(),
+                );
+            }
             if let Some(fid_key) = merged_identity_key {
                 self.file_identity_to_upload_id
                     .lock()
@@ -1344,6 +1622,7 @@ impl UploadEngine {
                 id: id.clone(),
                 request_id: resolved_session_key.clone(),
                 webview_id: wvid.clone(),
+                picked_file_id: resolved_picked_file_id.clone(),
                 parent_session_id: resolved_session_key.clone(),
                 aggregation_key: resolved_session_key.clone(),
                 root_domain: root_domain.clone(),
@@ -1384,6 +1663,7 @@ impl UploadEngine {
             let sess = Arc::new(UploadSessionState::new(
                 id.clone(),
                 wvid.clone(),
+                resolved_picked_file_id.clone(),
                 resolved_session_key.clone(),
                 root_domain.clone(),
                 file_identity_key.clone(),
@@ -1399,6 +1679,11 @@ impl UploadEngine {
             ));
             self.telemetry_commit_chunk(&id, 0, 0, expected_total);
             self.sessions.lock().insert(id.clone(), Arc::clone(&sess));
+            if !resolved_picked_file_id.is_empty() {
+                self.picked_file_to_upload_id
+                    .lock()
+                    .insert((wvid.clone(), resolved_picked_file_id), id.clone());
+            }
             if let Some(fid_key) = file_identity_key {
                 self.file_identity_to_upload_id
                     .lock()
@@ -1559,6 +1844,7 @@ impl UploadEngine {
     fn find_parent_record(
         &self,
         webview_id: &str,
+        picked_file_id: &str,
         parent_session_key: &str,
         root_domain: &str,
         display_name: &str,
@@ -1567,8 +1853,30 @@ impl UploadEngine {
         raw_is_generic: bool,
         now_ms: i64,
     ) -> Option<UploadHistoryRecord> {
-        // 0. Host-agnostic deduplication by (webview_id, real_file_name_lower, expected_total_bytes ± 1%)
-        //    Prevents creating 2 cards when an API host + storage host (e.g. SpaceByte/S3/R2) both upload.
+        // 0. HARD 1-File = 1-Card INVARIANT:
+        //    Match strictly by (webview_id, picked_file_id) FIRST — NEVER create a second
+        //    row in memory or SQLite for the same picked file across different hosts or methods.
+        if !picked_file_id.trim().is_empty() {
+            let pid = picked_file_id.trim();
+            if let Some(existing_id) = self
+                .picked_file_to_upload_id
+                .lock()
+                .get(&(webview_id.to_string(), pid.to_string()))
+                .cloned()
+            {
+                if let Ok(Some(rec)) = self.db.get_by_id(&existing_id) {
+                    if rec.status != "CANCELLED" {
+                        return Some(rec);
+                    }
+                }
+            }
+            if let Ok(Some(rec)) = self.db.find_by_picked_file_id(webview_id, pid) {
+                return Some(rec);
+            }
+        }
+
+        // 0b. Host-agnostic fallback deduplication by (webview_id, real_file_name_lower, expected_total_bytes ± 1%)
+        //     Prevents creating 2 cards when an API host + storage host (e.g. SpaceByte/S3/R2) both upload.
         if !is_synthetic_fallback_name(display_name) && expected_total_bytes > 0 {
             let lower_name = display_name.trim().to_ascii_lowercase();
             let matched_id = {
@@ -1839,6 +2147,9 @@ impl UploadEngine {
 
         // Sweep any residual map references pointing to this upload_id
         self.sessions.lock().remove(clean_id);
+        self.picked_file_to_upload_id
+            .lock()
+            .retain(|_, v| v.as_str() != clean_id);
         self.file_identity_to_upload_id
             .lock()
             .retain(|_, v| v.as_str() != clean_id);
@@ -1906,6 +2217,7 @@ impl UploadEngine {
             }
         }
         self.sessions.lock().clear();
+        self.picked_file_to_upload_id.lock().clear();
         self.file_identity_to_upload_id.lock().clear();
         self.session_key_to_upload_id.lock().clear();
         self.domain_to_upload_id.lock().clear();
@@ -1916,6 +2228,16 @@ impl UploadEngine {
 
     fn cleanup_session_maps(&self, session: &UploadSessionState) {
         self.sessions.lock().remove(&session.upload_id);
+        if !session.picked_file_id.is_empty() {
+            let mut pid_map = self.picked_file_to_upload_id.lock();
+            let composite = (session.webview_id.clone(), session.picked_file_id.clone());
+            if pid_map.get(&composite).map(|s| s.as_str()) == Some(session.upload_id.as_str()) {
+                pid_map.remove(&composite);
+            }
+        }
+        self.picked_file_to_upload_id
+            .lock()
+            .retain(|_, v| v.as_str() != session.upload_id.as_str());
         if let Some(fid_key) = session.file_identity_key.lock().clone() {
             let mut fid_map = self.file_identity_to_upload_id.lock();
             if fid_map.get(&fid_key).map(|s| s.as_str()) == Some(session.upload_id.as_str()) {
@@ -1998,27 +2320,32 @@ impl UploadEngine {
             let screen_off_bytes = session.bytes_uploaded_while_screen_off.load(Ordering::Acquire);
             let last_chunk_ts = session.last_chunk_timestamp_ms.load(Ordering::Acquire);
 
-            let _ = engine.db.update_progress(
-                &session.upload_id,
-                uploaded,
-                total,
-                0,
-                avg_bps,
-                0,
-                parked_bytes,
-                screen_off_bytes,
-                last_chunk_ts,
-            );
-
-            // STRICT COMPLETION GUARD: NEVER transition partial uploads to COMPLETED
+            // STRICT COMPLETION GUARD: NEVER transition partial uploads to COMPLETED.
+            // When chunked uploads reach >= 99% (or explicit_complete) and 0 chunks remain in flight,
+            // clamp uploaded_bytes = total_bytes so the card cleanly enters Completed at 100%.
             if is_byte_complete(uploaded, expected, explicit_complete) {
+                let final_uploaded = total.max(uploaded);
+                session
+                    .completed_bytes
+                    .fetch_max(final_uploaded, Ordering::AcqRel);
+                let _ = engine.db.update_progress(
+                    &session.upload_id,
+                    final_uploaded,
+                    total,
+                    0,
+                    avg_bps,
+                    0,
+                    parked_bytes,
+                    screen_off_bytes,
+                    last_chunk_ts,
+                );
                 let sha = session.last_sha256.lock().clone();
                 let final_resp = session.last_response_body.lock().clone();
                 let log_msg = if screen_off_bytes > 0 && parked_bytes > 0 {
                     format!(
                         "Unified upload completed ({} chunks, {} — {} while locked, {} while parked)",
                         chunks,
-                        format_bytes_human(uploaded),
+                        format_bytes_human(final_uploaded),
                         format_bytes_human(screen_off_bytes),
                         format_bytes_human(parked_bytes)
                     )
@@ -2026,20 +2353,20 @@ impl UploadEngine {
                     format!(
                         "Unified upload completed ({} chunks, {} — {} uploaded while screen off)",
                         chunks,
-                        format_bytes_human(uploaded),
+                        format_bytes_human(final_uploaded),
                         format_bytes_human(screen_off_bytes)
                     )
                 } else if parked_bytes > 0 {
                     format!(
                         "Unified upload completed ({} chunks, {} — {} transferred while parked)",
                         chunks,
-                        format_bytes_human(uploaded),
+                        format_bytes_human(final_uploaded),
                         format_bytes_human(parked_bytes)
                     )
                 } else {
                     format!(
                         "Unified upload completed ({} chunks, {} bytes)",
-                        chunks, uploaded
+                        chunks, final_uploaded
                     )
                 };
 
@@ -2061,6 +2388,17 @@ impl UploadEngine {
                 engine.emit_status_event(&session.upload_id, "COMPLETED", &log_msg);
                 engine.maybe_emit_webview_session_done(&session.webview_id);
             } else {
+                let _ = engine.db.update_progress(
+                    &session.upload_id,
+                    uploaded,
+                    total,
+                    0,
+                    avg_bps,
+                    0,
+                    parked_bytes,
+                    screen_off_bytes,
+                    last_chunk_ts,
+                );
                 // If JS is still actively heartbeating on the 180s parked timeout, extend cleanly
                 let idle_secs = session.idle_timeout_secs.load(Ordering::Acquire).max(1);
                 let has_fresh_hb = if !session.webview_id.is_empty()

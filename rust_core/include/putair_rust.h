@@ -110,6 +110,7 @@ char* putair_report_external_upload_progress(
 );
 int32_t putair_register_picked_file(
     const char* webview_id,
+    const char* picked_file_id,
     const char* file_name,
     uint64_t total_bytes
 );

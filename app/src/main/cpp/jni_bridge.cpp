@@ -282,14 +282,18 @@ Java_com_putair_putair_NativeBridge_putair_1register_1picked_1file(
     JNIEnv* env,
     jobject /*thiz*/,
     jstring webviewId,
+    jstring pickedFileId,
     jstring fileName,
     jlong totalBytes
 ) {
     try {
         const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string pid = jstringToStdString(env, pickedFileId);
         const std::string fname = jstringToStdString(env, fileName);
         const uint64_t tot = totalBytes > 0 ? static_cast<uint64_t>(totalBytes) : 0ULL;
-        return static_cast<jint>(putair_register_picked_file(wvid.c_str(), fname.c_str(), tot));
+        return static_cast<jint>(
+            putair_register_picked_file(wvid.c_str(), pid.c_str(), fname.c_str(), tot)
+        );
     } catch (...) {
         LOGE("Exception in putair_register_picked_file");
         return -99;

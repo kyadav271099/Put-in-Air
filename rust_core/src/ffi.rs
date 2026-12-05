@@ -599,6 +599,7 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
 #[no_mangle]
 pub unsafe extern "C" fn putair_register_picked_file(
     webview_id: *const c_char,
+    picked_file_id: *const c_char,
     file_name: *const c_char,
     total_bytes: u64,
 ) -> i32 {
@@ -607,8 +608,12 @@ pub unsafe extern "C" fn putair_register_picked_file(
             return -1;
         };
         let wvid = cstr_to_string(webview_id);
+        let pid = cstr_to_string(picked_file_id);
         let fname = cstr_to_string(file_name);
-        if core.uploader.register_picked_file(&wvid, &fname, total_bytes) {
+        if core
+            .uploader
+            .register_picked_file(&wvid, &pid, &fname, total_bytes)
+        {
             0
         } else {
             -2

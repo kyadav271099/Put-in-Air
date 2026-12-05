@@ -92,6 +92,7 @@ class ManagedWebView(
 
 private data class RegisteredFile(
     val token: String,
+    val pickedFileId: String,
     val uri: Uri,
     val displayName: String,
     val sizeBytes: Long,
@@ -356,6 +357,7 @@ class WebViewHolder(private val appContext: Context) {
                 metas.add(meta)
                 NativeBridge.registerPickedFile(
                     webviewId = targetWvid,
+                    pickedFileId = meta.pickedFileId,
                     fileName = meta.displayName,
                     fileSizeBytes = meta.sizeBytes
                 )
@@ -367,8 +369,10 @@ class WebViewHolder(private val appContext: Context) {
                 for (m in metas) {
                     arr.put(
                         JSONObject()
+                            .put("id", m.pickedFileId)
                             .put("name", m.displayName)
                             .put("size", m.sizeBytes)
+                            .put("mime", m.mimeType)
                             .put("type", m.mimeType)
                             .put("token", m.token)
                             .put("ts", nowMs)
@@ -1215,6 +1219,9 @@ class WebViewHolder(private val appContext: Context) {
                         val parentSessionId = payload.optString("uploadSessionId")
                             .ifBlank { payload.optString("parentSessionId") }
                             .ifBlank { payload.optString("aggregationKey") }
+                        val pickedFileId = payload.optString("pickedFileId")
+                            .ifBlank { selectedFiles[token]?.pickedFileId.orEmpty() }
+                            .ifBlank { NativeBridge.getLatestPickedFileMeta(resolvedWebViewId)?.id.orEmpty() }
                         val realFileName = payload.optString("realFileName")
                             .ifBlank { payload.optString("fileName", "upload.bin") }
                         val wireFileName = payload.optString("wireFileName")
@@ -1227,6 +1234,7 @@ class WebViewHolder(private val appContext: Context) {
                         val nativeReq = JSONObject()
                             .put("request_id", requestId)
                             .put("webview_id", resolvedWebViewId)
+                            .put("picked_file_id", pickedFileId)
                             .put("parent_session_id", parentSessionId)
                             .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
                             .put("root_domain", payload.optString("rootDomain"))
@@ -1251,8 +1259,10 @@ class WebViewHolder(private val appContext: Context) {
 
                         val uploadId = NativeBridge.startUpload(nativeReq, pfd)
                         if (uploadId != null) {
-                            ensureActiveForBackgroundUpload()
-                            UploadForegroundService.ensureRunning(appContext)
+                            if (uploadId != "passthrough") {
+                                ensureActiveForBackgroundUpload()
+                                UploadForegroundService.ensureRunning(appContext)
+                            }
                         } else {
                             NativeBridge.emitSyntheticJsError(
                                 resolvedWebViewId,
@@ -1439,6 +1449,12 @@ class WebViewHolder(private val appContext: Context) {
                     "window.__putairWebViewId = ${JSONObject.quote(webviewId)};",
                     null
                 )
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    val uploadHookJs = readAssetText("universal_upload_hook.js")
+                    if (uploadHookJs.isNotEmpty()) {
+                        view?.evaluateJavascript(uploadHookJs, null)
+                    }
+                }
                 if (favicon != null && _activeWebView.value?.webviewId == managed.webviewId) {
                     currentFaviconBitmap = favicon
                 }
@@ -1492,6 +1508,25 @@ class WebViewHolder(private val appContext: Context) {
                     return super.shouldInterceptRequest(view, request)
                 }
                 val url = request.url?.toString() ?: return null
+                val method = request.method.orEmpty()
+
+                // Native WebWorker parking safety net: without blocking or modifying the request,
+                // detect cloud storage chunk POST/PUT requests (e.g. Mega *.userstorage.mega.co.nz,
+                // Proton Drive, SpaceByte, S3/R2) after a recent file pick and trigger a lightweight
+                // async heartbeat so KeepAliveWebView parking is guaranteed on website switch.
+                if (isLikelyCloudStorageUploadRequest(method, url) &&
+                    NativeBridge.hasFreshPickedFile(managed.webviewId)
+                ) {
+                    managed.lastActivityMs = System.currentTimeMillis()
+                    NativeBridge.markJsSessionStarting(managed.webviewId)
+                    ioScope.launch {
+                        NativeBridge.onNativeUploadHeartbeat(managed.webviewId)
+                        ensureActiveForBackgroundUpload()
+                        UploadForegroundService.ensureRunning(appContext)
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
                 val sourceUrl = request.requestHeaders["Referer"]?.takeIf { it.isNotBlank() }
                     ?: managed.lastObservedUrl
 
@@ -1570,12 +1605,40 @@ class WebViewHolder(private val appContext: Context) {
         val mime = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
         return RegisteredFile(
             token = "file_${UUID.randomUUID()}",
+            pickedFileId = UUID.randomUUID().toString(),
             uri = uri,
             displayName = name,
             sizeBytes = size,
             mimeType = mime,
             lastModified = lastMod
         )
+    }
+
+    private fun isLikelyCloudStorageUploadRequest(method: String, url: String): Boolean {
+        if (!method.equals("POST", ignoreCase = true) && !method.equals("PUT", ignoreCase = true)) {
+            return false
+        }
+        val lower = url.lowercase()
+        // Exclude Mega RPC endpoints and auxiliary thumbnail/preview/metadata endpoints
+        if (lower.contains("/cs?") || lower.endsWith("/cs") ||
+            lower.contains("/sc?") || lower.endsWith("/sc") ||
+            lower.contains("/wsc") ||
+            lower.contains("thumb") || lower.contains("preview") ||
+            lower.contains("poster") || lower.contains("cover") ||
+            lower.contains("avatar")
+        ) {
+            return false
+        }
+        val host = NativeBridge.normalizeHost(url)
+        if (host.isEmpty()) return false
+        return host.endsWith("userstorage.mega.co.nz") ||
+            host.endsWith("storage.proton.me") ||
+            host.endsWith("r2.cloudflarestorage.com") ||
+            host.endsWith("amazonaws.com") ||
+            host.endsWith("storage.googleapis.com") ||
+            host.endsWith("backblazeb2.com") ||
+            host.endsWith("blob.core.windows.net") ||
+            (host == "spacebyte.in" || host.endsWith(".spacebyte.in"))
     }
 
     private fun readAssetText(fileName: String): String =

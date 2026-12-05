@@ -136,6 +136,14 @@ data class JsReplayEvent(
     val rawJson: String
 )
 
+@Immutable
+data class PickedFileMeta(
+    val id: String,
+    val name: String,
+    val sizeBytes: Long,
+    val timestampMs: Long
+)
+
 /**
  * Thin JNI binding layer connecting the Android OS shell directly to
  * `libputair_rust.so` (Tokio/Reqwest streaming uploads, Tor SOCKS5h, Brave Adblock 0.13.6, WAL SQLite)
@@ -185,8 +193,8 @@ object NativeBridge {
     // Tracks locally parked WebView IDs so Compose cards and fallback snapshots stay synchronized
     private val parkedWebViewIdsLocal = ConcurrentHashMap.newKeySet<String>()
 
-    // Tracks latest OS-picked file metadata per WebView -> (fileName, totalBytes, timestampMs)
-    private val pickedFilesByWebView = ConcurrentHashMap<String, Triple<String, Long, Long>>()
+    // Tracks latest OS-picked file metadata per WebView -> PickedFileMeta(id, name, sizeBytes, timestampMs)
+    private val pickedFilesByWebView = ConcurrentHashMap<String, PickedFileMeta>()
 
     private val _siteAdblockVersion = MutableStateFlow(0)
     val siteAdblockVersion: StateFlow<Int> = _siteAdblockVersion.asStateFlow()
@@ -246,6 +254,7 @@ object NativeBridge {
     ): String
     private external fun putair_register_picked_file(
         webviewId: String,
+        pickedFileId: String,
         fileName: String,
         totalBytes: Long
     ): Int
@@ -504,6 +513,18 @@ object NativeBridge {
                 _webviewSessionDoneEvents.tryEmit(cleanWvid)
             }
         }
+    }
+
+    /**
+     * Native parking safety net triggered from `WebViewClient.shouldInterceptRequest` when an
+     * isolated WebWorker posts directly to a known cloud storage host after a recent file pick.
+     * Guarantees `isJsSessionActive(webviewId) == true` so switching websites parks the WebView.
+     */
+    fun onNativeUploadHeartbeat(webviewId: String) {
+        val cleanWvid = webviewId.trim()
+        if (cleanWvid.isEmpty()) return
+        markJsSessionStarting(cleanWvid)
+        onWebUploadHeartbeat(cleanWvid, "native_worker", 1)
     }
 
     private fun recomputeTotalWebActiveCount() {
@@ -888,7 +909,7 @@ object NativeBridge {
         val respRaw = putair_start_upload(requestJson, detachedFd)
         val obj = runCatching { JSONObject(respRaw) }.getOrNull()
         val uploadId = obj?.optString("upload_id")?.takeIf { it.isNotEmpty() }
-        if (uploadId != null) {
+        if (uploadId != null && uploadId != "passthrough") {
             scope.launch { refreshHistoryFromNative() }
         }
         return uploadId
@@ -999,35 +1020,58 @@ object NativeBridge {
     }
 
     /**
-     * Registers OS-picked file metadata (`ContentResolver` display name & size) in Rust
-     * `UploadEngine` so detached `<input type="file">` uploads (SpaceByte, Mega.nz) always
-     * resolve the real filename and total byte size. Safe to call from `Dispatchers.IO`.
+     * Registers OS-picked file metadata (`ContentResolver` display name, size, and unique
+     * `pickedFileId`) in Rust `UploadEngine` so detached `<input type="file">` uploads
+     * (SpaceByte, Mega.nz) strictly bind to 1 card and always resolve real filename + size.
+     * Safe to call from `Dispatchers.IO`.
      */
-    fun registerPickedFile(webviewId: String, fileName: String, fileSizeBytes: Long) {
+    fun registerPickedFile(
+        webviewId: String,
+        pickedFileId: String,
+        fileName: String,
+        fileSizeBytes: Long
+    ) {
         val cleanWvid = webviewId.trim()
+        val cleanPid = pickedFileId.trim().ifEmpty { UUID.randomUUID().toString() }
         val cleanName = fileName.trim()
         val safeSize = fileSizeBytes.coerceAtLeast(0L)
         if (cleanName.isEmpty() && safeSize <= 0L) return
         val now = System.currentTimeMillis()
+        val meta = PickedFileMeta(
+            id = cleanPid,
+            name = cleanName,
+            sizeBytes = safeSize,
+            timestampMs = now
+        )
         if (cleanWvid.isNotEmpty()) {
-            pickedFilesByWebView[cleanWvid] = Triple(cleanName, safeSize, now)
+            pickedFilesByWebView[cleanWvid] = meta
         }
-        pickedFilesByWebView[""] = Triple(cleanName, safeSize, now)
+        pickedFilesByWebView[""] = meta
         if (isNativeLoaded) {
-            runCatching { putair_register_picked_file(cleanWvid, cleanName, safeSize) }
+            runCatching { putair_register_picked_file(cleanWvid, cleanPid, cleanName, safeSize) }
         }
     }
 
-    fun getLatestPickedFile(webviewId: String): Pair<String, Long>? {
+    fun getLatestPickedFileMeta(webviewId: String): PickedFileMeta? {
         val now = System.currentTimeMillis()
         val cleanWvid = webviewId.trim()
         val entry = (if (cleanWvid.isNotEmpty()) pickedFilesByWebView[cleanWvid] else null)
             ?: pickedFilesByWebView[""]
-        return if (entry != null && (now - entry.third) <= 30L * 60L * 1000L) {
-            entry.first to entry.second
+        return if (entry != null && (now - entry.timestampMs) <= 30L * 60L * 1000L) {
+            entry
         } else {
             null
         }
+    }
+
+    fun hasFreshPickedFile(webviewId: String, maxAgeMs: Long = 30L * 60L * 1000L): Boolean {
+        val meta = getLatestPickedFileMeta(webviewId) ?: return false
+        return (System.currentTimeMillis() - meta.timestampMs) <= maxAgeMs
+    }
+
+    fun getLatestPickedFile(webviewId: String): Pair<String, Long>? {
+        val meta = getLatestPickedFileMeta(webviewId) ?: return null
+        return meta.name to meta.sizeBytes
     }
 
     fun pauseUpload(uploadId: String) {
