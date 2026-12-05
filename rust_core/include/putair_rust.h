@@ -105,9 +105,18 @@ char* putair_report_external_upload_progress(
     const char* file_name,
     const char* target_url,
     uint64_t delta_bytes,
-    uint64_t total_bytes,
+    uint64_t body_size,
+    uint64_t expected_total_bytes,
+    bool is_single_shot,
     bool is_done,
     bool is_failed
+);
+char* putair_on_native_upload_observed(
+    const char* webview_id,
+    const char* url,
+    const char* method,
+    uint64_t content_length,
+    const char* content_range
 );
 int32_t putair_register_picked_file(
     const char* webview_id,

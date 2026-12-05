@@ -251,7 +251,9 @@ Java_com_putair_putair_NativeBridge_putair_1report_1external_1upload_1progress(
     jstring fileName,
     jstring targetUrl,
     jlong deltaBytes,
-    jlong totalBytes,
+    jlong bodySize,
+    jlong expectedTotalBytes,
+    jboolean isSingleShot,
     jboolean isDone,
     jboolean isFailed
 ) {
@@ -261,20 +263,53 @@ Java_com_putair_putair_NativeBridge_putair_1report_1external_1upload_1progress(
         const std::string fname = jstringToStdString(env, fileName);
         const std::string url = jstringToStdString(env, targetUrl);
         const uint64_t delta = deltaBytes > 0 ? static_cast<uint64_t>(deltaBytes) : 0ULL;
-        const uint64_t tot = totalBytes > 0 ? static_cast<uint64_t>(totalBytes) : 0ULL;
+        const uint64_t body = bodySize > 0 ? static_cast<uint64_t>(bodySize) : 0ULL;
+        const uint64_t expectedTot = expectedTotalBytes > 0 ? static_cast<uint64_t>(expectedTotalBytes) : 0ULL;
         char* resp = putair_report_external_upload_progress(
             wvid.c_str(),
             pid.c_str(),
             fname.c_str(),
             url.c_str(),
             delta,
-            tot,
+            body,
+            expectedTot,
+            isSingleShot == JNI_TRUE,
             isDone == JNI_TRUE,
             isFailed == JNI_TRUE
         );
         return rustStringToJstringAndFree(env, resp);
     } catch (...) {
         LOGE("Exception in putair_report_external_upload_progress");
+        return env->NewStringUTF("{\"error\":\"Native JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1on_1native_1upload_1observed(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring webviewId,
+    jstring url,
+    jstring method,
+    jlong contentLength,
+    jstring contentRange
+) {
+    try {
+        const std::string wvid = jstringToStdString(env, webviewId);
+        const std::string targetUrl = jstringToStdString(env, url);
+        const std::string httpMethod = jstringToStdString(env, method);
+        const uint64_t len = contentLength > 0 ? static_cast<uint64_t>(contentLength) : 0ULL;
+        const std::string range = jstringToStdString(env, contentRange);
+        char* resp = putair_on_native_upload_observed(
+            wvid.c_str(),
+            targetUrl.c_str(),
+            httpMethod.c_str(),
+            len,
+            range.c_str()
+        );
+        return rustStringToJstringAndFree(env, resp);
+    } catch (...) {
+        LOGE("Exception in putair_on_native_upload_observed");
         return env->NewStringUTF("{\"error\":\"Native JNI exception\"}");
     }
 }

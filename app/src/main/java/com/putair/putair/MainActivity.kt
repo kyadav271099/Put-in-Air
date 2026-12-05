@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.putair.putair.ui.theme.PutInAirTheme
 import com.putair.putair.upload.UploadForegroundService
@@ -153,11 +154,19 @@ private fun PutInAirRoot(
     var currentRoute by rememberSaveable { mutableStateOf(PutAirNavRoutes.UPLOADS) }
     val tabs = PutAirNavRoutes.defaultTabs
 
+    val context = LocalContext.current
+    val activity = remember(context) { context as? ComponentActivity }
+    val app = remember(context) { context.applicationContext as? PutInAirApp }
+
     val activeUploadCountFlow = remember {
         NativeBridge.uploads
             .map { list -> list.count { it.status == "ACTIVE" } }
             .distinctUntilChanged()
     }
+    val activeUploadCount by activeUploadCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val webActiveCount by NativeBridge.webUploadActiveCount.collectAsStateWithLifecycle()
+    val parkedCount by NativeBridge.parkedWebViewCount.collectAsStateWithLifecycle()
+    val hasActiveOrParked = activeUploadCount > 0 || webActiveCount > 0 || parkedCount > 0
 
     LaunchedEffect(pendingUrl) {
         if (!pendingUrl.isNullOrBlank()) {
@@ -168,6 +177,19 @@ private fun PutInAirRoot(
     // Back from secondary tabs (Diagnostics or Browser Home) returns cleanly to Uploads
     BackHandler(enabled = currentRoute != PutAirNavRoutes.UPLOADS) {
         currentRoute = PutAirNavRoutes.UPLOADS
+    }
+
+    // Back from root Uploads tab NEVER destroys MainActivity while uploads or parked WebViews
+    // are active: move task to background smoothly so parked KeepAliveWebViews stay attached.
+    BackHandler(enabled = currentRoute == PutAirNavRoutes.UPLOADS && hasActiveOrParked) {
+        val stillActive = NativeBridge.hasAnyActiveUpload() ||
+            (app?.isWebViewRetained() == true && app.webViewHolder.parkedCount() > 0)
+        if (stillActive) {
+            UploadForegroundService.ensureRunning(context.applicationContext)
+            activity?.moveTaskToBack(true)
+        } else {
+            activity?.finish()
+        }
     }
 
     val navigateTo: (String) -> Unit = remember {
@@ -257,11 +279,18 @@ private fun PersistentTabCanvas(
     val isUploadsTab = currentRoute == PutAirNavRoutes.UPLOADS
     val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
 
+    val hasRetainedWebViews = app?.isWebViewRetained() == true
     var hasMountedBrowser by rememberSaveable {
-        mutableStateOf(app?.isWebViewRetained() == true)
+        mutableStateOf(hasRetainedWebViews)
     }
-    if (!hasMountedBrowser && (isBrowserTab || !pendingUrl.isNullOrBlank())) {
+    if (!hasMountedBrowser && (hasRetainedWebViews || isBrowserTab || !pendingUrl.isNullOrBlank())) {
         hasMountedBrowser = true
+    }
+
+    LaunchedEffect(hasMountedBrowser, hasRetainedWebViews) {
+        if (hasMountedBrowser && app?.isWebViewRetained() == true) {
+            app.webViewHolder.resumeAllParkedWebViews()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {

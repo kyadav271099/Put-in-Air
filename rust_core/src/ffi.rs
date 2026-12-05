@@ -563,7 +563,9 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
     file_name: *const c_char,
     target_url: *const c_char,
     delta_bytes: u64,
-    total_bytes: u64,
+    body_size: u64,
+    expected_total_bytes: u64,
+    is_single_shot: bool,
     is_done: bool,
     is_failed: bool,
 ) -> *mut c_char {
@@ -583,7 +585,9 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
             &fname,
             &url,
             delta_bytes,
-            total_bytes,
+            body_size,
+            expected_total_bytes,
+            is_single_shot,
             is_done,
             is_failed,
         ) {
@@ -595,6 +599,42 @@ pub unsafe extern "C" fn putair_report_external_upload_progress(
     })
     .unwrap_or_else(|_| {
         string_to_cstr(r#"{"error":"panic in putair_report_external_upload_progress"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_on_native_upload_observed(
+    webview_id: *const c_char,
+    url: *const c_char,
+    method: *const c_char,
+    content_length: u64,
+    content_range: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"error":"PutAirCore not initialized"}"#.to_string());
+        };
+        let wvid = cstr_to_string(webview_id);
+        let u = cstr_to_string(url);
+        let m = cstr_to_string(method);
+        let cr = cstr_to_string(content_range);
+        let rt_handle = core.runtime.handle().clone();
+        match core.uploader.on_native_upload_observed(
+            &rt_handle,
+            &wvid,
+            &u,
+            &m,
+            content_length,
+            &cr,
+        ) {
+            Ok(upload_id) => {
+                string_to_cstr(serde_json::json!({ "upload_id": upload_id }).to_string())
+            }
+            Err(err) => string_to_cstr(serde_json::json!({ "error": err }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"error":"panic in putair_on_native_upload_observed"}"#.to_string())
     })
 }
 

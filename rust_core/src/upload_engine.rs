@@ -238,6 +238,28 @@ fn is_within_size_tolerance(a: u64, b: u64) -> bool {
     diff <= tolerance
 }
 
+fn parse_content_range_header(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let after_bytes = clean
+        .strip_prefix("bytes ")
+        .or_else(|| clean.strip_prefix("BYTES "))
+        .or_else(|| clean.split_once(' ').map(|(_, rest)| rest))?
+        .trim();
+    let (range_part, total_part) = after_bytes.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        0
+    } else {
+        total_part.trim().parse::<u64>().unwrap_or(0)
+    };
+    Some((start, end, total))
+}
+
 fn is_chunked_endpoint_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("userstorage.mega.co.nz")
@@ -1452,14 +1474,15 @@ impl UploadEngine {
     }
 
     /// Ingests real-time incremental `delta_bytes` from observed native XHR/Fetch uploads
-    /// (Mode B: Mega.nz `*.userstorage.mega.co.nz` encrypted chunks, SpaceByte S3/R2 `PUT`s,
-    /// presigned cloud portals):
+    /// (Mega.nz `*.userstorage.mega.co.nz` encrypted chunks, SpaceByte S3/R2 `PUT`s,
+    /// `fetch`-via-XHR streams, presigned cloud portals):
     /// - Strictly deduplicates 1 File = 1 Card keyed by `(webview_id, picked_file_id)`.
-    /// - Supports both single-shot (`is_done = true` jumps cleanly to 100%) and multi-chunk
-    ///   (accumulates `delta_bytes` atomically across chunks until `>= 99%` + 2s idle or `is_done`).
+    /// - Immediately persists & emits an `ACTIVE` snapshot on first creation so the card
+    ///   appears instantaneously in the `Uploading` tab.
+    /// - Supports both single-shot (`is_single_shot && is_done` -> immediately `COMPLETED` at 100%)
+    ///   and multi-chunk (accumulates `delta_bytes` monotonically, completing at `>= 99%` + 2s idle
+    ///   or explicit `is_done`).
     /// - Feeds every `delta_bytes` directly into C++20 lock-free `TelemetryEngine` (120ms UI ticks).
-    /// - Keeps `has_active_js_session(webview_id) == true` while active so `KeepAliveWebView` parks
-    ///   cleanly on website switch, and emits `COMPLETED` / `FAILED` + `WEBVIEW_SESSION_DONE` on finish.
     #[allow(clippy::too_many_arguments)]
     pub fn report_external_upload_progress(
         self: &Arc<Self>,
@@ -1469,7 +1492,9 @@ impl UploadEngine {
         file_name: &str,
         target_url: &str,
         delta_bytes: u64,
-        total_bytes: u64,
+        body_size: u64,
+        expected_total_bytes: u64,
+        is_single_shot: bool,
         is_done: bool,
         is_failed: bool,
     ) -> Result<String, String> {
@@ -1507,7 +1532,10 @@ impl UploadEngine {
         };
         let display_name = sanitize_display_name(file_name, resolved_real_name, &clean_url);
         let picked_total = picked_fallback.as_ref().map(|(_, _, sz)| *sz).unwrap_or(0);
-        let expected_total = total_bytes.max(picked_total).max(delta_bytes);
+        let expected_total = expected_total_bytes
+            .max(picked_total)
+            .max(body_size)
+            .max(delta_bytes);
         let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
 
         if !wvid.is_empty() && !is_done && !is_failed {
@@ -1527,7 +1555,7 @@ impl UploadEngine {
             &root_domain,
             &display_name,
             expected_total,
-            true,
+            !is_single_shot,
             raw_is_generic,
             now,
         );
@@ -1540,6 +1568,7 @@ impl UploadEngine {
             "ACTIVE"
         };
 
+        let mut is_newly_created = false;
         let (upload_id, session) = if let Some(mut existing) = existing_record {
             if is_synthetic_fallback_name(&existing.file_name)
                 && !is_synthetic_fallback_name(&display_name)
@@ -1608,7 +1637,7 @@ impl UploadEngine {
                         existing.root_domain.clone(),
                         merged_identity_key.clone(),
                         true,
-                        false,
+                        is_single_shot,
                         existing.total_bytes,
                         existing.uploaded_bytes,
                         next_chunks,
@@ -1652,6 +1681,7 @@ impl UploadEngine {
 
             (existing.id, sess)
         } else {
+            is_newly_created = true;
             let id = Uuid::new_v4().to_string();
             let resolved_session_key = if !sess_key.is_empty() {
                 sess_key.clone()
@@ -1711,7 +1741,7 @@ impl UploadEngine {
                 root_domain.clone(),
                 file_identity_key.clone(),
                 true,
-                false,
+                is_single_shot,
                 expected_total,
                 0,
                 1,
@@ -1767,7 +1797,8 @@ impl UploadEngine {
             accumulated
         };
 
-        let target_uploaded = if is_done && !is_failed {
+        let complete_now = !is_failed && is_done && (is_single_shot || is_byte_complete(accumulated, unified_total, true));
+        let target_uploaded = if complete_now {
             let final_val = unified_total.max(accumulated);
             session.completed_bytes.fetch_max(final_val, Ordering::AcqRel);
             final_val
@@ -1777,7 +1808,7 @@ impl UploadEngine {
             accumulated
         };
 
-        let telemetry_delta = if is_done && !is_failed {
+        let telemetry_delta = if complete_now {
             target_uploaded.saturating_sub(prev_completed)
         } else {
             delta_bytes
@@ -1788,7 +1819,7 @@ impl UploadEngine {
         let (parked_bytes, screen_off_bytes) =
             session.record_progress_delta(target_uploaded, is_parked, is_screen_off, now);
 
-        if telemetry_delta > 0 {
+        if telemetry_delta > 0 || is_newly_created {
             let upload_id_cstr = str_to_safe_cstr(&upload_id);
             let webview_id_cstr = str_to_safe_cstr(&session.webview_id);
             let request_id_cstr = str_to_safe_cstr(&sess_key);
@@ -1816,13 +1847,17 @@ impl UploadEngine {
             &upload_id,
             target_uploaded,
             unified_total,
-            if is_done || is_failed { 0 } else { speed_bps },
+            if complete_now || is_failed { 0 } else { speed_bps },
             avg_bps,
-            if is_done || is_failed { 0 } else { eta_sec },
+            if complete_now || is_failed { 0 } else { eta_sec },
             parked_bytes,
             screen_off_bytes,
             now,
         );
+
+        if is_newly_created && !complete_now && !is_failed {
+            self.emit_status_event(&upload_id, "ACTIVE", "Upload started");
+        }
 
         if is_failed {
             session.finalize_gen.fetch_add(1, Ordering::AcqRel);
@@ -1843,7 +1878,7 @@ impl UploadEngine {
             self.emit_status_event(&upload_id, "FAILED", &reason);
             self.emit_error_event(&upload_id, &session.webview_id, &sess_key, &reason);
             self.maybe_emit_webview_session_done(&session.webview_id);
-        } else if is_done {
+        } else if complete_now {
             session.explicit_session_complete.store(true, Ordering::Release);
             session.finalize_gen.fetch_add(1, Ordering::AcqRel);
             let chunks = session.chunk_count.load(Ordering::Acquire);
@@ -1915,6 +1950,262 @@ impl UploadEngine {
             };
             self.schedule_session_finalization(rt, Arc::clone(&session), next_gen, delay);
         }
+
+        Ok(upload_id)
+    }
+
+    /// Native upload observation fallback invoked from `WebViewClient.shouldInterceptRequest`
+    /// whenever a `POST`/`PUT` upload request is observed after `putair_register_picked_file`.
+    /// Immediately ensures the SINGLE unified upload card keyed by `(webview_id, picked_file_id)`
+    /// exists in SQLite WAL + C++20 `TelemetryEngine` and emits an `ACTIVE` status event so
+    /// uploads from WebWorkers, iframes, or `fetch()` are NEVER invisible in the `Uploading` tab.
+    pub fn on_native_upload_observed(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        webview_id: &str,
+        url: &str,
+        method: &str,
+        content_length: u64,
+        content_range: &str,
+    ) -> Result<String, String> {
+        let now = HistoryDb::now_ms();
+        let wvid = webview_id.trim().to_string();
+        let clean_url = url.trim().to_string();
+        if wvid.is_empty() || clean_url.is_empty() {
+            return Err("Empty webview_id or url".to_string());
+        }
+
+        let Some((picked_id, picked_name, picked_size)) = self.resolve_picked_file_fallback(&wvid, now) else {
+            return Err("No active picked file for webview".to_string());
+        };
+
+        let (range_start, _range_end, range_total) = parse_content_range_header(content_range)
+            .unwrap_or((0, 0, 0));
+        let expected_total = picked_size.max(range_total).max(content_length);
+        let root_domain = extract_root_domain(&clean_url);
+        let sess_key = format!("ext::{}", picked_id);
+        let display_name = sanitize_display_name(&picked_name, &picked_name, &clean_url);
+        let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
+
+        {
+            let mut hb = self.active_js_heartbeats.lock();
+            let prev_count = hb.get(&wvid).map(|&(c, _)| c).unwrap_or(0);
+            hb.insert(wvid.clone(), (prev_count.max(1), now));
+        }
+
+        let tor_enabled = self.tor_cfg.read().enabled;
+        let route_badge = Self::compute_route_badge(&clean_url, tor_enabled);
+        let http_method = if method.trim().is_empty() {
+            "POST".to_string()
+        } else {
+            method.trim().to_ascii_uppercase()
+        };
+
+        let existing_record = self.find_parent_record(
+            &wvid,
+            &picked_id,
+            &sess_key,
+            &root_domain,
+            &display_name,
+            expected_total,
+            true,
+            false,
+            now,
+        );
+
+        let mut is_newly_created = false;
+        let (upload_id, session) = if let Some(mut existing) = existing_record {
+            existing.total_bytes = existing.total_bytes.max(expected_total);
+            existing.updated_at_ms = now;
+            if existing.target_url.is_empty() {
+                existing.target_url = clean_url.clone();
+            }
+            if existing.status == "QUEUED" {
+                existing.status = "ACTIVE".to_string();
+            }
+            let _ = self.db.upsert(&existing);
+
+            let merged_identity_key = file_identity_key.clone().or_else(|| {
+                build_file_identity_key(&existing.webview_id, &existing.file_name, existing.total_bytes)
+            });
+
+            let sess = {
+                let mut map = self.sessions.lock();
+                if let Some(active_sess) = map.get(&existing.id) {
+                    active_sess.is_chunked.store(true, Ordering::Release);
+                    active_sess
+                        .expected_total_bytes
+                        .fetch_max(existing.total_bytes, Ordering::AcqRel);
+                    active_sess.finalize_gen.fetch_add(1, Ordering::AcqRel);
+                    active_sess
+                        .last_chunk_timestamp_ms
+                        .store(now, Ordering::Release);
+                    Arc::clone(active_sess)
+                } else {
+                    let created = Arc::new(UploadSessionState::new(
+                        existing.id.clone(),
+                        existing.webview_id.clone(),
+                        existing.picked_file_id.clone(),
+                        existing.parent_session_id.clone(),
+                        existing.root_domain.clone(),
+                        merged_identity_key.clone(),
+                        true,
+                        false,
+                        existing.total_bytes,
+                        existing.uploaded_bytes,
+                        existing.chunk_count.max(1),
+                        existing.bytes_uploaded_while_parked,
+                        existing.bytes_uploaded_while_screen_off,
+                        existing.last_chunk_timestamp_ms.max(now),
+                        SESSION_IDLE_TIMEOUT_SECS,
+                    ));
+                    map.insert(existing.id.clone(), Arc::clone(&created));
+                    created
+                }
+            };
+            self.picked_file_to_upload_id
+                .lock()
+                .insert((sess.webview_id.clone(), picked_id.clone()), existing.id.clone());
+            (existing.id, sess)
+        } else {
+            is_newly_created = true;
+            let id = Uuid::new_v4().to_string();
+            let rec = UploadHistoryRecord {
+                id: id.clone(),
+                request_id: sess_key.clone(),
+                webview_id: wvid.clone(),
+                picked_file_id: picked_id.clone(),
+                parent_session_id: sess_key.clone(),
+                aggregation_key: sess_key.clone(),
+                root_domain: root_domain.clone(),
+                file_name: display_name,
+                target_url: clean_url.clone(),
+                http_method,
+                mime_type: "application/octet-stream".to_string(),
+                status: "ACTIVE".to_string(),
+                route_badge,
+                total_bytes: expected_total,
+                uploaded_bytes: 0,
+                speed_bps: 0,
+                avg_speed_bps: 0,
+                eta_seconds: 0,
+                chunk_index: 1,
+                total_chunks: 1,
+                chunk_count: 1,
+                sha256_hex: String::new(),
+                sha256_verified: false,
+                last_error: String::new(),
+                final_response: String::new(),
+                autofix_log: vec![format!(
+                    "Native upload request observed ({} total)",
+                    format_bytes_human(expected_total)
+                )],
+                bytes_uploaded_while_parked: 0,
+                bytes_uploaded_while_screen_off: 0,
+                last_chunk_timestamp_ms: now,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let _ = self.db.upsert(&rec);
+
+            let sess = Arc::new(UploadSessionState::new(
+                id.clone(),
+                wvid.clone(),
+                picked_id.clone(),
+                sess_key.clone(),
+                root_domain.clone(),
+                file_identity_key.clone(),
+                true,
+                false,
+                expected_total,
+                0,
+                1,
+                0,
+                0,
+                now,
+                SESSION_IDLE_TIMEOUT_SECS,
+            ));
+            self.sessions.lock().insert(id.clone(), Arc::clone(&sess));
+            self.picked_file_to_upload_id
+                .lock()
+                .insert((wvid.clone(), picked_id.clone()), id.clone());
+            if let Some(fid_key) = file_identity_key {
+                self.file_identity_to_upload_id
+                    .lock()
+                    .insert(fid_key, id.clone());
+            }
+            self.session_key_to_upload_id
+                .lock()
+                .insert((wvid.clone(), sess_key.clone()), id.clone());
+            if !root_domain.is_empty() {
+                self.domain_to_upload_id
+                    .lock()
+                    .insert((wvid.clone(), root_domain), (id.clone(), now));
+            }
+            (id, sess)
+        };
+
+        // If Content-Range reveals prior chunks already finished (`range_start`), advance
+        // monotonically without ever double-counting live JS progress deltas.
+        let prev_completed = session.completed_bytes.load(Ordering::Acquire);
+        let floor_uploaded = if range_start > prev_completed {
+            session.completed_bytes.fetch_max(range_start, Ordering::AcqRel);
+            range_start
+        } else {
+            prev_completed
+        };
+        let unified_total = session
+            .expected_total_bytes
+            .fetch_max(expected_total, Ordering::AcqRel)
+            .max(expected_total)
+            .max(floor_uploaded);
+        let delta = floor_uploaded.saturating_sub(prev_completed);
+        let is_parked = self.is_webview_parked(&session.webview_id);
+        let is_screen_off = self.is_screen_off();
+        let (parked_bytes, screen_off_bytes) =
+            session.record_progress_delta(floor_uploaded, is_parked, is_screen_off, now);
+
+        if is_newly_created || delta > 0 {
+            let upload_id_cstr = str_to_safe_cstr(&upload_id);
+            let webview_id_cstr = str_to_safe_cstr(&session.webview_id);
+            let request_id_cstr = str_to_safe_cstr(&sess_key);
+            (self.telemetry_add_in_flight_cb)(
+                upload_id_cstr.as_ptr(),
+                delta,
+                unified_total,
+                webview_id_cstr.as_ptr(),
+                request_id_cstr.as_ptr(),
+                floor_uploaded,
+                unified_total,
+                is_parked,
+                parked_bytes,
+                is_screen_off,
+                screen_off_bytes,
+                now.max(0) as u64,
+            );
+            self.telemetry_commit_chunk(&upload_id, delta, delta, unified_total);
+            let (speed_bps, avg_bps, eta_sec) =
+                session.sample_ewma_speed_and_eta(floor_uploaded, unified_total);
+            let _ = self.db.update_progress(
+                &upload_id,
+                floor_uploaded,
+                unified_total,
+                speed_bps,
+                avg_bps,
+                eta_sec,
+                parked_bytes,
+                screen_off_bytes,
+                now,
+            );
+        }
+
+        if is_newly_created {
+            self.emit_status_event(&upload_id, "ACTIVE", "Native upload observed");
+        }
+
+        let next_gen = session.finalize_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let idle_delay = Duration::from_secs(session.idle_timeout_secs.load(Ordering::Acquire).max(1));
+        self.schedule_session_finalization(rt, Arc::clone(&session), next_gen, idle_delay);
 
         Ok(upload_id)
     }

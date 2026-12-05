@@ -275,8 +275,30 @@ class WebViewHolder(private val appContext: Context) {
 
     fun hasParkedSessions(): Boolean = _parkedWebViews.value.isNotEmpty()
 
+    fun parkedCount(): Int = _parkedWebViews.value.size
+
     fun attachedParkedWebViewCount(): Int =
         _parkedWebViews.value.count { it.webView.isAttachedToWindow }
+
+    /**
+     * Ensures every parked background [KeepAliveWebView] remains `keepAliveActive = true`,
+     * decoupled to `applicationContext`, `View.VISIBLE`, `RENDERER_PRIORITY_IMPORTANT`, and
+     * actively resumed after `MainActivity` recreation so ongoing uploads never stall.
+     */
+    fun resumeAllParkedWebViews() {
+        mainHandler.post {
+            _parkedWebViews.value.forEach { parked ->
+                parked.webView.keepAliveActive = true
+                parked.webView.detachToApplicationContext(appContext)
+                applyImportantRendererPriority(parked.webView)
+                resumeWebViewSafe(parked.webView)
+                parked.webView.pulseKeepAlive()
+            }
+            if (_parkedWebViews.value.isNotEmpty()) {
+                syncAllLiveWebViews()
+            }
+        }
+    }
 
     fun dismissPoolNotice() {
         _poolNotice.value = null
@@ -1059,13 +1081,23 @@ class WebViewHolder(private val appContext: Context) {
                 }
 
                 @JavascriptInterface
+                fun logUploadDebug(message: String) {
+                    val clean = message.trim()
+                    if (clean.isNotEmpty()) {
+                        Log.i(UPLOAD_LOG_TAG, "js_upload_seen wvid=$webviewId $clean")
+                    }
+                }
+
+                @JavascriptInterface
                 fun onExternalUploadProgress(
                     jsWebViewId: String,
                     pickedFileId: String,
                     realFileName: String,
                     targetUrl: String,
                     deltaBytes: Long,
-                    totalBytes: Long,
+                    bodySize: Long,
+                    expectedTotalBytes: Long,
+                    isSingleShot: Boolean,
                     isDone: Boolean,
                     isFailed: Boolean
                 ) {
@@ -1081,15 +1113,11 @@ class WebViewHolder(private val appContext: Context) {
                     if (loggedObservedSessions.add(logKey)) {
                         Log.i(
                             UPLOAD_LOG_TAG,
-                            "upload_start mode=observed wvid=$resolvedWvid pickedFileId=$resolvedPid name=$realFileName total=$totalBytes url=${targetUrl.take(120)}"
+                            "js_upload_seen mode=external wvid=$resolvedWvid pickedFileId=$resolvedPid name=$realFileName body=$bodySize expected=$expectedTotalBytes singleShot=$isSingleShot url=${targetUrl.take(120)}"
                         )
                     }
                     if (isDone || isFailed) {
                         loggedObservedSessions.remove(logKey)
-                        Log.i(
-                            UPLOAD_LOG_TAG,
-                            "upload_ext_end wvid=$resolvedWvid pickedFileId=$resolvedPid done=$isDone failed=$isFailed delta=$deltaBytes total=$totalBytes"
-                        )
                     }
                     ioScope.launch {
                         NativeBridge.reportExternalUploadProgress(
@@ -1098,7 +1126,9 @@ class WebViewHolder(private val appContext: Context) {
                             fileName = realFileName,
                             targetUrl = targetUrl,
                             deltaBytes = deltaBytes,
-                            totalBytes = totalBytes,
+                            bodySize = bodySize,
+                            expectedTotalBytes = expectedTotalBytes,
+                            isSingleShot = isSingleShot,
                             isDone = isDone,
                             isFailed = isFailed
                         )
@@ -1125,7 +1155,9 @@ class WebViewHolder(private val appContext: Context) {
                         realFileName = realFileName,
                         targetUrl = targetUrl,
                         deltaBytes = deltaBytes,
-                        totalBytes = totalBytes,
+                        bodySize = deltaBytes,
+                        expectedTotalBytes = totalBytes,
+                        isSingleShot = false,
                         isDone = isDone,
                         isFailed = false
                     )
@@ -1583,17 +1615,29 @@ class WebViewHolder(private val appContext: Context) {
                 val url = request.url?.toString() ?: return null
                 val method = request.method.orEmpty()
 
-                // Native WebWorker parking safety net: without blocking or modifying the request,
-                // detect cloud storage chunk POST/PUT requests (e.g. Mega *.userstorage.mega.co.nz,
-                // Proton Drive, SpaceByte, S3/R2) after a recent file pick and trigger a lightweight
-                // async heartbeat so KeepAliveWebView parking is guaranteed on website switch.
-                if (isLikelyCloudStorageUploadRequest(method, url) &&
-                    NativeBridge.hasFreshPickedFile(managed.webviewId)
+                // Universal native upload observation net (zero blocking, zero request modification):
+                // Any non-ignored POST/PUT fired by this WebView or its isolated WebWorkers after
+                // a file pick immediately registers/updates the single unified Rust upload card
+                // keyed by (webviewId, pickedFileId) and guarantees WebView parking on switch.
+                if ((method.equals("POST", ignoreCase = true) || method.equals("PUT", ignoreCase = true)) &&
+                    NativeBridge.hasPickedFile(managed.webviewId) &&
+                    !isIgnoredNonUploadRequest(url, request.requestHeaders)
                 ) {
+                    val contentLength = getHeaderIgnoreCase(request.requestHeaders, "Content-Length")
+                        .toLongOrNull()
+                        ?.coerceAtLeast(0L)
+                        ?: 0L
+                    val contentRange = getHeaderIgnoreCase(request.requestHeaders, "Content-Range")
                     managed.lastActivityMs = System.currentTimeMillis()
                     NativeBridge.markJsSessionStarting(managed.webviewId)
                     ioScope.launch {
-                        NativeBridge.onNativeUploadHeartbeat(managed.webviewId)
+                        NativeBridge.onNativeUploadRequestObserved(
+                            webviewId = managed.webviewId,
+                            url = url,
+                            method = method,
+                            contentLength = contentLength,
+                            contentRange = contentRange
+                        )
                         ensureActiveForBackgroundUpload()
                         UploadForegroundService.ensureRunning(appContext)
                     }
@@ -1687,31 +1731,90 @@ class WebViewHolder(private val appContext: Context) {
         )
     }
 
-    private fun isLikelyCloudStorageUploadRequest(method: String, url: String): Boolean {
-        if (!method.equals("POST", ignoreCase = true) && !method.equals("PUT", ignoreCase = true)) {
-            return false
+    private fun getHeaderIgnoreCase(headers: Map<String, String>?, targetKey: String): String {
+        if (headers.isNullOrEmpty()) return ""
+        headers[targetKey]?.let { return it }
+        for ((k, v) in headers) {
+            if (k.equals(targetKey, ignoreCase = true)) {
+                return v
+            }
         }
-        val lower = url.lowercase()
-        // Exclude Mega RPC endpoints and auxiliary thumbnail/preview/metadata endpoints
-        if (lower.contains("/cs?") || lower.endsWith("/cs") ||
-            lower.contains("/sc?") || lower.endsWith("/sc") ||
-            lower.contains("/wsc") ||
-            lower.contains("thumb") || lower.contains("preview") ||
-            lower.contains("poster") || lower.contains("cover") ||
-            lower.contains("avatar")
-        ) {
-            return false
+        return ""
+    }
+
+    private fun isIgnoredNonUploadRequest(url: String, headers: Map<String, String>?): Boolean {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            return true
         }
         val host = NativeBridge.normalizeHost(url)
-        if (host.isEmpty()) return false
-        return host.endsWith("userstorage.mega.co.nz") ||
-            host.endsWith("storage.proton.me") ||
-            host.endsWith("r2.cloudflarestorage.com") ||
-            host.endsWith("amazonaws.com") ||
-            host.endsWith("storage.googleapis.com") ||
-            host.endsWith("backblazeb2.com") ||
-            host.endsWith("blob.core.windows.net") ||
-            (host == "spacebyte.in" || host.endsWith(".spacebyte.in"))
+        if (host.isEmpty()) return true
+        val lower = url.lowercase()
+
+        // 1. Analytics, telemetry, captcha, and payment endpoints
+        if (host.contains("cloudflareinsights") ||
+            host.contains("recaptcha") ||
+            host.contains("hcaptcha") ||
+            host.contains("razorpay") ||
+            host.contains("stripe.com") ||
+            host.contains("google-analytics") ||
+            host.contains("googletagmanager") ||
+            host.contains("doubleclick") ||
+            host.contains("googlesyndication") ||
+            host.contains("sentry.io") ||
+            host.contains("datadoghq") ||
+            host.contains("amplitude.com") ||
+            host.contains("mixpanel.com") ||
+            host.contains("segment.io") ||
+            host.contains("hotjar.com") ||
+            host.contains("clarity.ms") ||
+            host.contains("plausible.io")
+        ) {
+            return true
+        }
+
+        // 2. Mega RPC endpoints, thumbnails/previews, auth/metadata/control-plane endpoints
+        val pathOnly = lower.substringAfter("://").substringAfter('/', "").substringBefore('?').substringBefore('#')
+        val normalizedPath = "/$pathOnly"
+        if (normalizedPath == "/cs" || normalizedPath.startsWith("/cs/") ||
+            normalizedPath == "/sc" || normalizedPath.startsWith("/sc/") ||
+            normalizedPath == "/wsc" || normalizedPath.startsWith("/wsc/") ||
+            lower.contains("/thumb") || lower.contains("thumbnail") ||
+            lower.contains("/preview") || lower.contains("/poster") ||
+            lower.contains("/cover") || lower.contains("/avatar") ||
+            normalizedPath.contains("/auth") || normalizedPath.contains("/oauth") ||
+            normalizedPath.contains("/login") || normalizedPath.contains("/srp") ||
+            normalizedPath.contains("/graphql") || normalizedPath.contains("/metrics") ||
+            normalizedPath.contains("/analytics") || normalizedPath.contains("/telemetry") ||
+            normalizedPath.contains("/events") || normalizedPath.contains("/presign") ||
+            normalizedPath.contains("/pre-sign") || normalizedPath.contains("/upload/init") ||
+            normalizedPath.contains("/upload/start") || normalizedPath.contains("/upload/create") ||
+            normalizedPath.contains("/upload/complete") || normalizedPath.contains("/upload/commit") ||
+            normalizedPath.contains("/upload/finish") || normalizedPath.contains("/upload/finalize") ||
+            normalizedPath.contains("/multipart/init") || normalizedPath.contains("/multipart/complete") ||
+            normalizedPath.contains("/metadata") || normalizedPath.contains("/manifest") ||
+            normalizedPath.contains("/beacon")
+        ) {
+            return true
+        }
+
+        // 3. Explicit JSON/form-urlencoded/HTML API calls (except Mega userstorage binary endpoints)
+        val isMegaStorage = host.endsWith("userstorage.mega.co.nz")
+        if (!isMegaStorage) {
+            val ct = getHeaderIgnoreCase(headers, "Content-Type").lowercase()
+            val cl = getHeaderIgnoreCase(headers, "Content-Length").toLongOrNull() ?: 0L
+            val isJsonOrForm = ct.contains("application/json") ||
+                ct.contains("+json") ||
+                ct.contains("application/x-www-form-urlencoded") ||
+                ct.contains("application/graphql") ||
+                ct.contains("text/html")
+            if (isJsonOrForm) {
+                return true
+            }
+            if (ct.startsWith("text/") && cl in 0L until 65_536L) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun buildDocumentStartBootstrapScript(webviewId: String): String {
