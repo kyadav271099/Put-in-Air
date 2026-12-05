@@ -23,6 +23,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.ServiceWorkerController
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -1329,6 +1330,23 @@ class WebViewHolder(private val appContext: Context) {
                 val safeUrl = url ?: return
                 checkCaptchaClearanceCookies(safeUrl)
                 injectCosmeticsIfSiteEnabled(view, safeUrl)
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    syncNavigationState(
+                        managed = managed,
+                        url = request.url?.toString() ?: view?.url,
+                        isLoading = false,
+                        progress = 100,
+                        title = view?.title
+                    )
+                }
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {

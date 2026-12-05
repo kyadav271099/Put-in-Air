@@ -35,6 +35,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -79,10 +81,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,6 +102,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.putair.putair.ui.UnrestrictedBackgroundBanner
 import com.putair.putair.ui.theme.LocalPutAirColors
 import com.putair.putair.upload.UploadForegroundService
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,7 +118,8 @@ fun UploadScreen(
     val torEnabled by NativeBridge.torEnabled.collectAsStateWithLifecycle()
     val activeCaptcha by NativeBridge.activeCaptcha.collectAsStateWithLifecycle()
 
-    var selectedTab by remember { mutableStateOf(UploadSection.UPLOADING) }
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val coroutineScope = rememberCoroutineScope()
     var showQuickUploadSheet by remember { mutableStateOf(false) }
     var showOrbotDialog by remember { mutableStateOf(false) }
 
@@ -129,29 +133,31 @@ fun UploadScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasNotifPermission = granted }
 
-    val filteredUploads by remember(allUploads, selectedTab) {
-        derivedStateOf {
-            val userUploads = allUploads.filterNot { NativeBridge.isSyntheticProofRecord(it) }
-            when (selectedTab) {
-                UploadSection.UPLOADING -> userUploads
-                    .filter {
-                        it.status == "ACTIVE" ||
-                            it.status == "QUEUED" ||
-                            it.status == "PAUSED" ||
-                            it.status == "CAPTCHA_REQUIRED"
-                    }
-                    .sortedWith(
-                        compareByDescending<UploadRecord> { it.status == "ACTIVE" }
-                            .thenByDescending { it.updatedAtMs }
-                    )
-                UploadSection.COMPLETED -> userUploads
-                    .filter { it.status == "COMPLETED" }
-                    .sortedByDescending { it.updatedAtMs }
-                UploadSection.FAILED -> userUploads
-                    .filter { it.status == "FAILED" || it.status == "CANCELLED" }
-                    .sortedByDescending { it.updatedAtMs }
+    val userUploads = remember(allUploads) {
+        allUploads.filterNot { NativeBridge.isSyntheticProofRecord(it) }
+    }
+    val uploadingItems = remember(userUploads) {
+        userUploads
+            .filter {
+                it.status == "ACTIVE" ||
+                    it.status == "QUEUED" ||
+                    it.status == "PAUSED" ||
+                    it.status == "CAPTCHA_REQUIRED"
             }
-        }
+            .sortedWith(
+                compareByDescending<UploadRecord> { it.status == "ACTIVE" }
+                    .thenByDescending { it.updatedAtMs }
+            )
+    }
+    val completedItems = remember(userUploads) {
+        userUploads
+            .filter { it.status == "COMPLETED" }
+            .sortedByDescending { it.updatedAtMs }
+    }
+    val failedItems = remember(userUploads) {
+        userUploads
+            .filter { it.status == "FAILED" || it.status == "CANCELLED" }
+            .sortedByDescending { it.updatedAtMs }
     }
 
     Scaffold(
@@ -325,7 +331,7 @@ fun UploadScreen(
                 }
             }
 
-            // Exactly 3 evenly spaced tabs: Uploading | Completed | Failed
+            // Exactly 3 evenly spaced tabs bidirectionally synced with HorizontalPager
             val tabs = remember {
                 listOf(
                     UploadSection.UPLOADING to R.string.tab_uploading,
@@ -334,14 +340,18 @@ fun UploadScreen(
                 )
             }
             TabRow(
-                selectedTabIndex = tabs.indexOfFirst { it.first == selectedTab }.coerceAtLeast(0),
+                selectedTabIndex = pagerState.currentPage,
                 containerColor = MaterialTheme.colorScheme.surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                tabs.forEach { (section, labelRes) ->
+                tabs.forEachIndexed { index, (section, labelRes) ->
                     Tab(
-                        selected = selectedTab == section,
-                        onClick = { selectedTab = section },
+                        selected = pagerState.currentPage == index,
+                        onClick = {
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(index)
+                            }
+                        },
                         text = {
                             Text(
                                 text = stringResource(labelRes),
@@ -354,63 +364,80 @@ fun UploadScreen(
                 }
             }
 
-            if (selectedTab == UploadSection.COMPLETED && filteredUploads.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = { NativeBridge.clearCompletedHistory() },
-                        modifier = Modifier.testTag("clear_completed_history_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteSweep,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_clear_history))
-                    }
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("uploads_horizontal_pager")
+            ) { page ->
+                val section = tabs[page].first
+                val pageItems = when (page) {
+                    0 -> uploadingItems
+                    1 -> completedItems
+                    else -> failedItems
                 }
-            }
 
-            if (filteredUploads.isEmpty()) {
-                EmptyUploadsView(
-                    section = selectedTab,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp)
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("uploads_lazy_column"),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(
-                        items = filteredUploads,
-                        key = { it.id },
-                        contentType = { it.status }
-                    ) { record ->
-                        UploadCard(
-                            record = record,
-                            onPause = { NativeBridge.pauseUpload(record.id) },
-                            onResume = { NativeBridge.resumeUpload(record.id) },
-                            onCancel = { NativeBridge.cancelUpload(record.id) },
-                            onRetry = {
-                                if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
-                                    onOpenUrlInBrowser(record.targetUrl)
-                                } else {
-                                    NativeBridge.resumeUpload(record.id)
-                                }
-                            },
-                            onDelete = { NativeBridge.deleteHistory(record.id) }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (section == UploadSection.COMPLETED && pageItems.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { NativeBridge.clearCompletedHistory() },
+                                modifier = Modifier.testTag("clear_completed_history_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_clear_history))
+                            }
+                        }
+                    }
+
+                    if (pageItems.isEmpty()) {
+                        EmptyUploadsView(
+                            section = section,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp)
                         )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("uploads_lazy_column_${section.nativeKey.lowercase()}"),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(
+                                items = pageItems,
+                                key = { it.id },
+                                contentType = { it.status }
+                            ) { record ->
+                                UploadCard(
+                                    record = record,
+                                    onPause = { NativeBridge.pauseUpload(record.id) },
+                                    onResume = { NativeBridge.resumeUpload(record.id) },
+                                    onCancel = { NativeBridge.cancelUpload(record.id) },
+                                    onRetry = {
+                                        if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
+                                            onOpenUrlInBrowser(record.targetUrl)
+                                        } else {
+                                            NativeBridge.resumeUpload(record.id)
+                                        }
+                                    },
+                                    onDelete = { NativeBridge.deleteHistory(record.id) }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -422,7 +449,9 @@ fun UploadScreen(
             onDismiss = { showQuickUploadSheet = false },
             onStarted = {
                 showQuickUploadSheet = false
-                selectedTab = UploadSection.UPLOADING
+                coroutineScope.launch {
+                    pagerState.animateScrollToPage(0)
+                }
             }
         )
     }

@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -45,9 +47,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,9 +62,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.putair.putair.NativeBridge
 import com.putair.putair.R
+import com.putair.putair.UploadRecord
 import com.putair.putair.UploadSection
 import com.putair.putair.ui.theme.LocalPutAirColors
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,7 +79,7 @@ fun UploadScreen(
     val context = LocalContext.current
     val semanticColors = LocalPutAirColors.current
 
-    val filteredUploads by viewModel.filteredUploads.collectAsStateWithLifecycle()
+    val allUploads by viewModel.uploads.collectAsStateWithLifecycle()
     val selectedSection by viewModel.selectedSection.collectAsStateWithLifecycle()
     val torEnabled by viewModel.torEnabled.collectAsStateWithLifecycle()
     val orbotInstalled by viewModel.orbotInstalled.collectAsStateWithLifecycle()
@@ -103,6 +110,45 @@ fun UploadScreen(
             UploadSection.COMPLETED to R.string.tab_completed,
             UploadSection.FAILED to R.string.tab_failed
         )
+    }
+    val initialPage = remember(selectedSection) {
+        sections.indexOfFirst { it.first == selectedSection }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { 3 })
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(pagerState.currentPage) {
+        val section = sections[pagerState.currentPage].first
+        if (selectedSection != section) {
+            viewModel.selectSection(section)
+        }
+    }
+
+    val userUploads = remember(allUploads) {
+        allUploads.filterNot { NativeBridge.isSyntheticProofRecord(it) }
+    }
+    val uploadingItems = remember(userUploads) {
+        userUploads
+            .filter {
+                it.status == "ACTIVE" ||
+                    it.status == "QUEUED" ||
+                    it.status == "PAUSED" ||
+                    it.status == "CAPTCHA_REQUIRED"
+            }
+            .sortedWith(
+                compareByDescending<UploadRecord> { it.status == "ACTIVE" }
+                    .thenByDescending { it.updatedAtMs }
+            )
+    }
+    val completedItems = remember(userUploads) {
+        userUploads
+            .filter { it.status == "COMPLETED" }
+            .sortedByDescending { it.updatedAtMs }
+    }
+    val failedItems = remember(userUploads) {
+        userUploads
+            .filter { it.status == "FAILED" || it.status == "CANCELLED" }
+            .sortedByDescending { it.updatedAtMs }
     }
 
     Scaffold(
@@ -256,96 +302,117 @@ fun UploadScreen(
                 }
             }
 
-            val selectedIndex = sections.indexOfFirst { it.first == selectedSection }.coerceAtLeast(0)
             TabRow(
-                selectedTabIndex = selectedIndex,
+                selectedTabIndex = pagerState.currentPage,
                 containerColor = MaterialTheme.colorScheme.background,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                sections.forEach { (section, labelRes) ->
+                sections.forEachIndexed { index, (section, labelRes) ->
                     Tab(
-                        selected = section == selectedSection,
-                        onClick = { viewModel.selectSection(section) },
+                        selected = pagerState.currentPage == index,
+                        onClick = {
+                            viewModel.selectSection(section)
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(index)
+                            }
+                        },
                         text = { Text(stringResource(labelRes)) },
                         modifier = Modifier.testTag("upload_tab_${section.nativeKey.lowercase()}")
                     )
                 }
             }
 
-            if (selectedSection == UploadSection.COMPLETED && filteredUploads.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = { viewModel.clearCompletedHistory() },
-                        modifier = Modifier.testTag("clear_completed_history_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteSweep,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_clear_history))
-                    }
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("uploads_horizontal_pager")
+            ) { page ->
+                val section = sections[page].first
+                val pageItems = when (page) {
+                    0 -> uploadingItems
+                    1 -> completedItems
+                    else -> failedItems
                 }
-            }
 
-            if (filteredUploads.isEmpty()) {
-                val emptyTitleRes = when (selectedSection) {
-                    UploadSection.UPLOADING -> R.string.uploads_empty_title
-                    UploadSection.COMPLETED -> R.string.uploads_empty_completed_title
-                    UploadSection.FAILED -> R.string.uploads_empty_failed_title
-                }
-                val emptyBodyRes = when (selectedSection) {
-                    UploadSection.UPLOADING -> R.string.uploads_empty_body
-                    UploadSection.COMPLETED -> R.string.uploads_empty_completed_body
-                    UploadSection.FAILED -> R.string.uploads_empty_failed_body
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = stringResource(emptyTitleRes),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = stringResource(emptyBodyRes),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(filteredUploads, key = { it.id }) { record ->
-                        UploadTaskCard(
-                            record = record,
-                            onPause = { viewModel.pauseUpload(record.id) },
-                            onResume = { viewModel.resumeUpload(record.id) },
-                            onCancel = { viewModel.cancelUpload(record.id) },
-                            onRetry = {
-                                if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
-                                    onOpenUrlInBrowser(record.targetUrl)
-                                } else {
-                                    viewModel.resumeUpload(record.id)
-                                }
-                            },
-                            onDelete = { viewModel.deleteHistory(record.id) }
-                        )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (section == UploadSection.COMPLETED && pageItems.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { viewModel.clearCompletedHistory() },
+                                modifier = Modifier.testTag("clear_completed_history_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_clear_history))
+                            }
+                        }
+                    }
+
+                    if (pageItems.isEmpty()) {
+                        val emptyTitleRes = when (section) {
+                            UploadSection.UPLOADING -> R.string.uploads_empty_title
+                            UploadSection.COMPLETED -> R.string.uploads_empty_completed_title
+                            UploadSection.FAILED -> R.string.uploads_empty_failed_title
+                        }
+                        val emptyBodyRes = when (section) {
+                            UploadSection.UPLOADING -> R.string.uploads_empty_body
+                            UploadSection.COMPLETED -> R.string.uploads_empty_completed_body
+                            UploadSection.FAILED -> R.string.uploads_empty_failed_body
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = stringResource(emptyTitleRes),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(emptyBodyRes),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(pageItems, key = { it.id }) { record ->
+                                UploadTaskCard(
+                                    record = record,
+                                    onPause = { viewModel.pauseUpload(record.id) },
+                                    onResume = { viewModel.resumeUpload(record.id) },
+                                    onCancel = { viewModel.cancelUpload(record.id) },
+                                    onRetry = {
+                                        if (record.targetUrl.startsWith("http://") || record.targetUrl.startsWith("https://")) {
+                                            onOpenUrlInBrowser(record.targetUrl)
+                                        } else {
+                                            viewModel.resumeUpload(record.id)
+                                        }
+                                    },
+                                    onDelete = { viewModel.deleteHistory(record.id) }
+                                )
+                            }
+                        }
                     }
                 }
             }
