@@ -18,13 +18,25 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
-import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.putair.putair.NativeBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -32,6 +44,53 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Compose-compiler-stable immutable wrappers for collections so every Composable
+ * accepting lists, sets, or maps is 100% skippable with zero `java.util.List` instability.
+ */
+@Immutable
+data class StableList<T>(val items: List<T> = emptyList()) {
+    val size: Int get() = items.size
+    val isEmpty: Boolean get() = items.isEmpty()
+    val isNotEmpty: Boolean get() = items.isNotEmpty()
+    fun firstOrNull(): T? = items.firstOrNull()
+}
+
+@Immutable
+data class StableSet<T>(val items: Set<T> = emptySet()) {
+    val size: Int get() = items.size
+    val isEmpty: Boolean get() = items.isEmpty()
+    val isNotEmpty: Boolean get() = items.isNotEmpty()
+    operator fun contains(element: T): Boolean = element in items
+}
+
+@Immutable
+data class StableMap<K, V>(val entries: Map<K, V> = emptyMap()) {
+    operator fun get(key: K): V? = entries[key]
+}
+
+fun <T> List<T>.toStableList(): StableList<T> =
+    if (isEmpty()) StableList(emptyList()) else StableList(this)
+
+fun <T> Set<T>.toStableSet(): StableSet<T> =
+    if (isEmpty()) StableSet(emptySet()) else StableSet(this)
+
+fun <K, V> Map<K, V>.toStableMap(): StableMap<K, V> =
+    if (isEmpty()) StableMap(emptyMap()) else StableMap(this)
+
+enum class FmFileKind {
+    FOLDER,
+    IMAGE,
+    VIDEO,
+    AUDIO,
+    PDF,
+    ARCHIVE,
+    CODE,
+    DOCUMENT,
+    OTHER
+}
 
 @Immutable
 data class FmProviderFieldUi(
@@ -50,7 +109,7 @@ data class FmProviderUi(
     val name: String,
     val description: String,
     val authType: String,
-    val fields: List<FmProviderFieldUi>
+    val fields: StableList<FmProviderFieldUi> = StableList()
 )
 
 @Immutable
@@ -70,7 +129,11 @@ data class FmFileEntryUi(
     val mime: String,
     val readable: Boolean,
     val writable: Boolean,
-    val id: String
+    val id: String,
+    val fileKind: FmFileKind = FmFileKind.OTHER,
+    val formattedSize: String = "",
+    val formattedDate: String = "—",
+    val subtitle: String = ""
 )
 
 @Immutable
@@ -100,8 +163,9 @@ data class FmWindowUi(
     val providerType: String,
     val accountName: String,
     val currentPath: String,
+    val folderLabel: String,
     val backStackSize: Int,
-    val entries: List<FmFileEntryUi>,
+    val entries: StableList<FmFileEntryUi>,
     val quota: FmQuotaUi,
     val searchQuery: String,
     val isLoading: Boolean,
@@ -142,8 +206,14 @@ data class FmCatalogProviderUi(
     val authKind: String,
     val authType: String,
     val accountCount: Int,
-    val rcloneReady: Boolean
-)
+    val rcloneReady: Boolean,
+    val isLocal: Boolean = false,
+    val monogram: String = "CL",
+    val subtitle: String = "",
+    val accountPillText: String = "+ Connect"
+) {
+    val key: String get() = id
+}
 
 @Immutable
 data class FmSubProviderOptionUi(
@@ -169,7 +239,7 @@ data class FmSchemaFieldUi(
     val isAdvanced: Boolean,
     val fieldType: String,
     val providerFilter: String,
-    val examples: List<FmSchemaFieldExampleUi>
+    val examples: StableList<FmSchemaFieldExampleUi> = StableList()
 )
 
 @Immutable
@@ -185,8 +255,8 @@ data class FmProviderSchemaUi(
     val authType: String,
     val rcloneReady: Boolean,
     val fromLiveSchema: Boolean,
-    val subProviders: List<FmSubProviderOptionUi>,
-    val fields: List<FmSchemaFieldUi>
+    val subProviders: StableList<FmSubProviderOptionUi> = StableList(),
+    val fields: StableList<FmSchemaFieldUi> = StableList()
 )
 
 @Immutable
@@ -197,7 +267,7 @@ data class FmConfigStepOptionUi(
     val isRequired: Boolean,
     val isPassword: Boolean,
     val exclusive: Boolean,
-    val examples: List<FmSchemaFieldExampleUi>
+    val examples: StableList<FmSchemaFieldExampleUi> = StableList()
 )
 
 @Immutable
@@ -222,18 +292,18 @@ data class FmStateSnapshot(
     val activeRcloneType: String = "local",
     val activeSubProvider: String = "",
     val prefs: FmPrefsUi = FmPrefsUi(),
-    val providers: List<FmProviderUi> = emptyList(),
-    val allAccounts: List<FmAccountUi> = emptyList(),
-    val accountsForActiveProvider: List<FmAccountUi> = emptyList(),
+    val providers: StableList<FmProviderUi> = StableList(),
+    val allAccounts: StableList<FmAccountUi> = StableList(),
+    val accountsForActiveProvider: StableList<FmAccountUi> = StableList(),
     val activeWindowId: String = "",
-    val windows: List<FmWindowUi> = emptyList(),
-    val entries: List<FmFileEntryUi> = emptyList(),
+    val windows: StableList<FmWindowUi> = StableList(),
+    val entries: StableList<FmFileEntryUi> = StableList(),
     val quota: FmQuotaUi = FmQuotaUi(),
-    val activeTransfers: List<FmTransferUi> = emptyList(),
+    val activeTransfers: StableList<FmTransferUi> = StableList(),
     val activeTransferCount: Int = 0
 ) {
     val activeWindow: FmWindowUi?
-        get() = windows.firstOrNull { it.windowId == activeWindowId } ?: windows.firstOrNull()
+        get() = windows.items.firstOrNull { it.windowId == activeWindowId } ?: windows.firstOrNull()
 }
 
 @Immutable
@@ -241,7 +311,7 @@ data class FmClipboardSelection(
     val mode: String, // "copy" | "move"
     val srcRemote: String,
     val srcProviderType: String,
-    val items: List<FmFileEntryUi>
+    val items: StableList<FmFileEntryUi>
 )
 
 @Immutable
@@ -251,9 +321,691 @@ data class FmStagedFile(
     val size: Long
 )
 
+@Immutable
+data class FmTransientMessage(
+    val id: Long,
+    val text: String
+)
+
+/**
+ * In-window overlays rendered directly inside [FileManagerScreen]'s root Box.
+ * Zero `ModalBottomSheet` windows or HWUI `CanvasContext` teardown bursts.
+ */
+@Immutable
+sealed interface FmOverlayState {
+    @Immutable
+    data object None : FmOverlayState
+
+    @Immutable
+    data object AccountSwitcher : FmOverlayState
+
+    @Immutable
+    data object ProviderCatalog : FmOverlayState
+
+    @Immutable
+    data object SortAndLayout : FmOverlayState
+
+    @Immutable
+    data object FabActions : FmOverlayState
+
+    @Immutable
+    data class ItemActions(val entry: FmFileEntryUi) : FmOverlayState
+
+    @Immutable
+    data class AddAccount(
+        val tab: AddAccountTab,
+        val providerId: String,
+        val subProvider: String = ""
+    ) : FmOverlayState
+
+    @Immutable
+    data class CopyMove(
+        val mode: String,
+        val items: StableList<FmFileEntryUi>
+    ) : FmOverlayState
+
+    @Immutable
+    data class Properties(val entry: FmFileEntryUi) : FmOverlayState
+}
+
+@Immutable
+sealed interface FmConfirmDialogState {
+    @Immutable
+    data object None : FmConfirmDialogState
+
+    @Immutable
+    data object CreateFolder : FmConfirmDialogState
+
+    @Immutable
+    data class Rename(val entry: FmFileEntryUi) : FmConfirmDialogState
+
+    @Immutable
+    data class Delete(val items: StableList<FmFileEntryUi>) : FmConfirmDialogState
+
+    @Immutable
+    data object EmptyTrash : FmConfirmDialogState
+}
+
+/**
+ * Single consolidated `@Immutable` UI state for [FileManagerScreen].
+ * Replaces 20+ scattered `MutableState`s so every sub-composable is 100% skippable.
+ */
+@Immutable
+data class FmScreenUiState(
+    val snapshot: FmStateSnapshot = FmStateSnapshot(),
+    val hasLocalAllFilesAccess: Boolean = true,
+    val selectedPaths: StableSet<String> = StableSet(),
+    val clipboard: FmClipboardSelection? = null,
+    val searchExpanded: Boolean = false,
+    val searchInput: String = "",
+    val overlay: FmOverlayState = FmOverlayState.None,
+    val confirmDialog: FmConfirmDialogState = FmConfirmDialogState.None,
+    val isRefreshing: Boolean = false,
+    val message: FmTransientMessage? = null
+) {
+    val activeWindow: FmWindowUi? get() = snapshot.activeWindow
+    val activeWindowId: String get() = activeWindow?.windowId ?: snapshot.activeWindowId
+    val activeProviderType: String
+        get() = activeWindow?.providerType
+            ?: snapshot.activeProviderId.ifBlank { snapshot.prefs.lastProviderType }
+    val activeAccountName: String
+        get() = activeWindow?.accountName ?: snapshot.prefs.lastAccountName
+    val entries: StableList<FmFileEntryUi>
+        get() = activeWindow?.entries ?: snapshot.entries
+    val quota: FmQuotaUi
+        get() = activeWindow?.quota ?: snapshot.quota
+    val isMultiSelect: Boolean get() = selectedPaths.isNotEmpty
+    val activeProviderName: String
+        get() = snapshot.activeProviderDisplayName
+            .takeIf { it.isNotBlank() && snapshot.activeProviderId.equals(activeProviderType, ignoreCase = true) }
+            ?: snapshot.providers.items.firstOrNull { it.id.equals(activeProviderType, ignoreCase = true) }?.name
+            ?: activeProviderType.replaceFirstChar { it.uppercase() }
+    val canGoBackInWindow: Boolean
+        get() {
+            val win = activeWindow ?: return false
+            return win.backStackSize > 0 ||
+                (activeProviderType == "local" &&
+                    win.currentPath.trimEnd('/') != "/storage/emulated/0" &&
+                    win.currentPath != "/") ||
+                (activeProviderType != "local" && win.currentPath.isNotBlank())
+        }
+    val shouldPollTransfers: Boolean
+        get() = snapshot.activeTransfers.isNotEmpty &&
+            overlay !is FmOverlayState.ProviderCatalog &&
+            overlay !is FmOverlayState.AddAccount
+}
+
+/**
+ * Thin `@Stable` UI state coordinator backed by `MutableStateFlow<FmScreenUiState>`.
+ * Dispatches ALL `NativeBridge.fm*` RPCs on `Dispatchers.IO` and ALL JSON parsing on
+ * `Dispatchers.Default`. Performs ZERO sorting, filtering, or networking in Kotlin.
+ */
+@Stable
+class FileManagerController(
+    private val scope: CoroutineScope
+) {
+    private val msgIdCounter = AtomicLong(1L)
+    private var searchDebounceJob: Job? = null
+    private var lastSyncedWindowId: String = ""
+
+    private val _uiState = MutableStateFlow(
+        FmScreenUiState(hasLocalAllFilesAccess = FileManagerStorageGlue.hasAllFilesAccess())
+    )
+    val uiState: StateFlow<FmScreenUiState> = _uiState.asStateFlow()
+
+    fun showMessage(text: String) {
+        if (text.isBlank()) return
+        _uiState.update {
+            it.copy(message = FmTransientMessage(msgIdCounter.incrementAndGet(), text))
+        }
+    }
+
+    fun consumeMessage(id: Long) {
+        _uiState.update { current ->
+            if (current.message?.id == id) current.copy(message = null) else current
+        }
+    }
+
+    fun syncAllFilesAccessOnResume() {
+        val nowGranted = FileManagerStorageGlue.hasAllFilesAccess()
+        val prev = _uiState.value
+        if (nowGranted == prev.hasLocalAllFilesAccess) return
+        _uiState.update { it.copy(hasLocalAllFilesAccess = nowGranted) }
+        if (prev.activeProviderType == "local" && prev.activeWindowId.isNotBlank()) {
+            refresh(showSpinner = false)
+        }
+    }
+
+    fun hydrateFromNative() {
+        dispatchSnapshot { NativeBridge.fmGetStateJson() }
+    }
+
+    fun selectProvider(providerId: String) {
+        val winId = _uiState.value.activeWindowId
+        closeOverlay()
+        if (winId.isBlank()) return
+        dispatchSnapshot { NativeBridge.fmSelectProvider(winId, providerId) }
+    }
+
+    fun selectAccount(accountName: String) {
+        val winId = _uiState.value.activeWindowId
+        closeOverlay()
+        if (winId.isBlank()) return
+        dispatchSnapshot { NativeBridge.fmSelectAccount(winId, accountName) }
+    }
+
+    fun onAccountConnected(providerType: String, accountName: String) {
+        val winId = _uiState.value.activeWindowId
+        closeOverlay()
+        showMessage("Connected $accountName")
+        if (winId.isNotBlank()) {
+            dispatchSnapshot {
+                NativeBridge.fmSelectProvider(winId, providerType)
+                NativeBridge.fmSelectAccount(winId, accountName)
+            }
+        } else {
+            hydrateFromNative()
+        }
+    }
+
+    fun onRcloneConfImported(count: Int) {
+        closeOverlay()
+        showMessage("Imported $count remote(s) from rclone.conf")
+        hydrateFromNative()
+    }
+
+    fun createWindow() {
+        dispatchSnapshot { NativeBridge.fmCreateWindow() }
+    }
+
+    fun switchWindow(windowId: String) {
+        if (windowId == _uiState.value.activeWindowId) return
+        dispatchSnapshot { NativeBridge.fmSwitchWindow(windowId) }
+    }
+
+    fun closeWindow(windowId: String) {
+        dispatchSnapshot { NativeBridge.fmCloseWindow(windowId) }
+    }
+
+    fun navigate(path: String) {
+        val winId = _uiState.value.activeWindowId
+        if (winId.isBlank()) return
+        dispatchSnapshot { NativeBridge.fmNavigate(winId, path) }
+    }
+
+    fun navigateBack() {
+        val winId = _uiState.value.activeWindowId
+        if (winId.isBlank()) return
+        dispatchSnapshot { NativeBridge.fmNavigateBack(winId) }
+    }
+
+    fun refresh(showSpinner: Boolean = true) {
+        val winId = _uiState.value.activeWindowId
+        if (winId.isBlank()) return
+        if (showSpinner) {
+            _uiState.update { it.copy(isRefreshing = true) }
+        }
+        dispatchSnapshot(clearRefreshing = true) { NativeBridge.fmRefresh(winId) }
+    }
+
+    fun updateViewPrefs(
+        layout: String = _uiState.value.snapshot.prefs.viewLayout,
+        sortField: String = _uiState.value.snapshot.prefs.sortField,
+        sortAsc: Boolean = _uiState.value.snapshot.prefs.sortAsc,
+        foldersFirst: Boolean = _uiState.value.snapshot.prefs.foldersFirst,
+        showHidden: Boolean = _uiState.value.snapshot.prefs.showHidden
+    ) {
+        dispatchSnapshot {
+            NativeBridge.fmUpdateViewPrefs(layout, sortField, sortAsc, foldersFirst, showHidden)
+        }
+    }
+
+    fun toggleSearchBar() {
+        val cur = _uiState.value
+        val nextExpanded = !cur.searchExpanded
+        _uiState.update {
+            it.copy(
+                searchExpanded = nextExpanded,
+                searchInput = if (nextExpanded) it.searchInput else ""
+            )
+        }
+        if (!nextExpanded && cur.searchInput.isNotEmpty() && cur.activeWindowId.isNotBlank()) {
+            searchDebounceJob?.cancel()
+            val winId = cur.activeWindowId
+            dispatchSnapshot { NativeBridge.fmSetSearchQuery(winId, "") }
+        }
+    }
+
+    fun closeSearchBar() {
+        val cur = _uiState.value
+        if (!cur.searchExpanded && cur.searchInput.isEmpty()) return
+        searchDebounceJob?.cancel()
+        _uiState.update { it.copy(searchExpanded = false, searchInput = "") }
+        if (cur.activeWindowId.isNotBlank()) {
+            val winId = cur.activeWindowId
+            dispatchSnapshot { NativeBridge.fmSetSearchQuery(winId, "") }
+        }
+    }
+
+    fun onSearchInputChanged(query: String) {
+        val winId = _uiState.value.activeWindowId
+        _uiState.update { it.copy(searchInput = query) }
+        if (winId.isBlank()) return
+        searchDebounceJob?.cancel()
+        searchDebounceJob = scope.launch {
+            delay(180L)
+            val snap = fetchAndParseSnapshot { NativeBridge.fmSetSearchQuery(winId, query) }
+            applySnapshot(snap)
+        }
+    }
+
+    fun onEntryClick(entry: FmFileEntryUi) {
+        val cur = _uiState.value
+        when {
+            cur.isMultiSelect -> toggleSelection(entry.path)
+            entry.isDir -> navigate(entry.path)
+            else -> openOverlay(FmOverlayState.Properties(entry))
+        }
+    }
+
+    fun onEntryLongClick(entry: FmFileEntryUi) {
+        toggleSelection(entry.path)
+    }
+
+    fun toggleSelection(path: String) {
+        _uiState.update { cur ->
+            val next = if (path in cur.selectedPaths) {
+                cur.selectedPaths.items - path
+            } else {
+                cur.selectedPaths.items + path
+            }
+            cur.copy(selectedPaths = next.toStableSet())
+        }
+    }
+
+    fun toggleSelectAll() {
+        _uiState.update { cur ->
+            val allEntries = cur.entries.items
+            val allSelected = allEntries.isNotEmpty() && cur.selectedPaths.size == allEntries.size
+            val next = if (allSelected) emptySet() else allEntries.mapTo(HashSet(allEntries.size)) { it.path }
+            cur.copy(selectedPaths = next.toStableSet())
+        }
+    }
+
+    fun clearSelection() {
+        _uiState.update { cur ->
+            if (cur.selectedPaths.isEmpty) cur else cur.copy(selectedPaths = StableSet())
+        }
+    }
+
+    fun selectedEntries(): StableList<FmFileEntryUi> {
+        val cur = _uiState.value
+        if (cur.selectedPaths.isEmpty) return StableList()
+        return cur.entries.items.filter { it.path in cur.selectedPaths }.toStableList()
+    }
+
+    fun openOverlay(overlay: FmOverlayState) {
+        _uiState.update { it.copy(overlay = overlay) }
+    }
+
+    fun closeOverlay() {
+        _uiState.update { cur ->
+            if (cur.overlay is FmOverlayState.None) cur else cur.copy(overlay = FmOverlayState.None)
+        }
+    }
+
+    fun openConfirmDialog(dialog: FmConfirmDialogState) {
+        _uiState.update { it.copy(confirmDialog = dialog) }
+    }
+
+    fun closeConfirmDialog() {
+        _uiState.update { cur ->
+            if (cur.confirmDialog is FmConfirmDialogState.None) {
+                cur
+            } else {
+                cur.copy(confirmDialog = FmConfirmDialogState.None)
+            }
+        }
+    }
+
+    fun stageClipboard(mode: String, items: StableList<FmFileEntryUi>) {
+        val cur = _uiState.value
+        val srcRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        _uiState.update {
+            it.copy(
+                clipboard = FmClipboardSelection(
+                    mode = mode,
+                    srcRemote = srcRemote,
+                    srcProviderType = cur.activeProviderType,
+                    items = items
+                ),
+                overlay = FmOverlayState.None,
+                selectedPaths = StableSet()
+            )
+        }
+        showMessage(
+            "Navigate to any folder or window and tap ${if (mode == "move") "Move Here" else "Paste Here"}"
+        )
+    }
+
+    fun clearClipboard() {
+        _uiState.update { it.copy(clipboard = null) }
+    }
+
+    fun pasteClipboardHere() {
+        val cur = _uiState.value
+        val clip = cur.clipboard ?: return
+        val dstRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        val dstDir = cur.activeWindow?.currentPath.orEmpty()
+        closeOverlay()
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmStartTransfer(
+                    mode = clip.mode,
+                    srcRemote = clip.srcRemote,
+                    srcPathsJson = buildEntriesTransferJson(clip.items.items),
+                    dstRemote = dstRemote,
+                    dstDirPath = dstDir
+                )
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                _uiState.update { it.copy(clipboard = null) }
+                showMessage("Started ${clip.mode} of ${clip.items.size} item(s)")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Transfer failed" })
+            }
+        }
+    }
+
+    fun startCopyOrMove(
+        mode: String,
+        items: StableList<FmFileEntryUi>,
+        dstRemote: String,
+        dstDirPath: String
+    ) {
+        val cur = _uiState.value
+        val srcRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        _uiState.update { it.copy(overlay = FmOverlayState.None, selectedPaths = StableSet()) }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmStartTransfer(
+                    mode = mode,
+                    srcRemote = srcRemote,
+                    srcPathsJson = buildEntriesTransferJson(items.items),
+                    dstRemote = dstRemote,
+                    dstDirPath = dstDirPath
+                )
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Started $mode of ${items.size} item(s) to $dstRemote")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Transfer failed to start" })
+            }
+        }
+    }
+
+    fun startQuickDownload(context: Context, items: List<FmFileEntryUi>) {
+        if (items.isEmpty()) return
+        val cur = _uiState.value
+        val srcRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        _uiState.update { it.copy(overlay = FmOverlayState.None, selectedPaths = StableSet()) }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                val dstDir = FileManagerStorageGlue.defaultDownloadDirPath(context)
+                NativeBridge.fmStartTransfer(
+                    mode = "download",
+                    srcRemote = srcRemote,
+                    srcPathsJson = buildEntriesTransferJson(items),
+                    dstRemote = "local",
+                    dstDirPath = dstDir
+                )
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Downloading ${items.size} item(s) to PutInAir Downloads")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Download failed" })
+            }
+        }
+    }
+
+    fun startDownloadToTree(context: Context, treeUri: Uri, items: List<FmFileEntryUi>) {
+        if (items.isEmpty()) return
+        val cur = _uiState.value
+        val srcRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                val dstDir = FileManagerStorageGlue.resolveDocumentTreePath(context, treeUri)
+                NativeBridge.fmStartTransfer(
+                    mode = "download",
+                    srcRemote = srcRemote,
+                    srcPathsJson = buildEntriesTransferJson(items),
+                    dstRemote = "local",
+                    dstDirPath = dstDir
+                )
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Downloading ${items.size} item(s)…")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Download failed" })
+            }
+        }
+    }
+
+    fun uploadSafUris(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val cur = _uiState.value
+        val dstRemote = if (cur.activeProviderType == "local") "device" else cur.activeAccountName
+        val dstPath = cur.activeWindow?.currentPath.orEmpty()
+        showMessage("Staging ${uris.size} file(s) for upload…")
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                val staged = FileManagerStorageGlue.stageSafUrisForUpload(context, uris)
+                if (staged.isEmpty()) {
+                    "{\"ok\":false,\"error\":\"Could not read selected files\"}"
+                } else {
+                    NativeBridge.fmStartTransfer(
+                        mode = "upload",
+                        srcRemote = "local",
+                        srcPathsJson = buildStagedFilesTransferJson(staged),
+                        dstRemote = dstRemote,
+                        dstDirPath = dstPath
+                    )
+                }
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Upload started in background")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Upload failed to start" })
+            }
+        }
+    }
+
+    fun cancelTransfer(transferId: String) {
+        scope.launch {
+            withContext(Dispatchers.IO) { NativeBridge.fmCancelTransfer(transferId) }
+            hydrateFromNative()
+        }
+    }
+
+    fun createFolder(name: String) {
+        val winId = _uiState.value.activeWindowId
+        closeConfirmDialog()
+        if (winId.isBlank()) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmCreateFolder(winId, name) }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Created folder \"$name\"")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Failed to create folder" })
+            }
+        }
+    }
+
+    fun renameEntry(entry: FmFileEntryUi, newName: String) {
+        val winId = _uiState.value.activeWindowId
+        _uiState.update { it.copy(confirmDialog = FmConfirmDialogState.None, selectedPaths = StableSet()) }
+        if (winId.isBlank()) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmRenameEntry(winId, entry.path, newName, entry.isDir)
+            }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Renamed to \"$newName\"")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Rename failed" })
+            }
+        }
+    }
+
+    fun deleteEntries(items: StableList<FmFileEntryUi>) {
+        val winId = _uiState.value.activeWindowId
+        _uiState.update { it.copy(confirmDialog = FmConfirmDialogState.None, selectedPaths = StableSet()) }
+        if (winId.isBlank() || items.isEmpty) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmDeleteEntries(winId, buildEntriesTransferJson(items.items))
+            }
+            val parsed = withContext(Dispatchers.Default) {
+                runCatching {
+                    val obj = JSONObject(raw)
+                    Triple(
+                        obj.optBoolean("ok", false),
+                        obj.optInt("deleted", items.size),
+                        obj.optString("error", "")
+                    )
+                }.getOrDefault(Triple(false, 0, "Delete failed"))
+            }
+            if (parsed.first) {
+                showMessage("Deleted ${parsed.second} item(s)")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.third.ifBlank { "Delete failed" })
+            }
+        }
+    }
+
+    fun emptyTrash() {
+        val cur = _uiState.value
+        val winId = cur.activeWindowId
+        val account = cur.activeAccountName
+        closeConfirmDialog()
+        if (winId.isBlank()) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmEmptyTrash(winId) }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Trash emptied for $account")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Empty trash not supported" })
+            }
+        }
+    }
+
+    fun deleteRemoteAccount(accountName: String) {
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmDeleteRemote(accountName) }
+            val parsed = parseOkError(raw)
+            if (parsed.first) {
+                showMessage("Disconnected $accountName")
+                hydrateFromNative()
+            } else {
+                showMessage(parsed.second.ifBlank { "Failed to remove account" })
+            }
+        }
+    }
+
+    fun requestPublicLink(entry: FmFileEntryUi, onLinkReady: (String) -> Unit) {
+        val winId = _uiState.value.activeWindowId
+        closeOverlay()
+        if (winId.isBlank()) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetPublicLink(winId, entry.path) }
+            val parsed = withContext(Dispatchers.Default) {
+                runCatching {
+                    val obj = JSONObject(raw)
+                    Triple(
+                        obj.optBoolean("ok", false),
+                        obj.optString("url", ""),
+                        obj.optString("error", "")
+                    )
+                }.getOrDefault(Triple(false, "", "Public link not supported"))
+            }
+            if (parsed.first && parsed.second.isNotBlank()) {
+                onLinkReady(parsed.second)
+                showMessage("Public link copied to clipboard")
+            } else {
+                showMessage(parsed.third.ifBlank { "Public link not supported by this provider" })
+            }
+        }
+    }
+
+    private fun dispatchSnapshot(clearRefreshing: Boolean = false, block: () -> String) {
+        scope.launch {
+            val snap = fetchAndParseSnapshot(block)
+            applySnapshot(snap, clearRefreshing = clearRefreshing)
+        }
+    }
+
+    private fun applySnapshot(snap: FmStateSnapshot, clearRefreshing: Boolean = false) {
+        _uiState.update { cur ->
+            val newWin = snap.activeWindow
+            val newWinId = newWin?.windowId ?: snap.activeWindowId
+            val windowChanged = newWinId != lastSyncedWindowId && newWinId.isNotBlank()
+            if (windowChanged) {
+                lastSyncedWindowId = newWinId
+            }
+            val winQuery = newWin?.searchQuery.orEmpty()
+            cur.copy(
+                snapshot = snap,
+                selectedPaths = if (windowChanged) StableSet() else cur.selectedPaths,
+                searchInput = if (windowChanged) winQuery else cur.searchInput,
+                searchExpanded = if (windowChanged && winQuery.isEmpty()) false else cur.searchExpanded,
+                isRefreshing = if (clearRefreshing) false else cur.isRefreshing
+            )
+        }
+    }
+
+    private suspend fun fetchAndParseSnapshot(block: () -> String): FmStateSnapshot =
+        withContext(Dispatchers.IO) {
+            val raw = block()
+            withContext(Dispatchers.Default) {
+                parseFmStateSnapshot(raw)
+            }
+        }
+
+    private suspend fun parseOkError(raw: String): Pair<Boolean, String> =
+        withContext(Dispatchers.Default) {
+            runCatching {
+                val obj = JSONObject(raw)
+                obj.optBoolean("ok", false) to obj.optString("error", "")
+            }.getOrDefault(false to "")
+        }
+}
+
+private val DATE_FORMAT_THREAD_LOCAL = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault())
+}
+
 /**
  * Pure deserialization of the Rust `putair_fm_get_state_json()` snapshot.
- * Performs ZERO sorting, ZERO filtering, and ZERO business logic in Kotlin.
+ * Runs off the main thread and pre-computes display strings/kinds so 120fps scrolling
+ * performs zero date formatting or string allocations per frame.
  */
 fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
     if (rawJson.isBlank()) return FmStateSnapshot()
@@ -301,7 +1053,9 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
             providerCount = providerCount,
             activeProviderId = activeProviderId.ifBlank { prefs.lastProviderType },
             activeProviderDisplayName = activeProviderDisplayName,
-            activeRcloneType = activeRcloneType.ifBlank { activeProviderId.substringBefore(':').ifBlank { prefs.lastProviderType } },
+            activeRcloneType = activeRcloneType.ifBlank {
+                activeProviderId.substringBefore(':').ifBlank { prefs.lastProviderType }
+            },
             activeSubProvider = activeSubProvider,
             prefs = prefs,
             providers = providers,
@@ -319,10 +1073,10 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
 
 /**
  * Pure deserialization of Rust `putair_fm_get_providers_catalog_json(searchQuery, category)`.
- * Preserves Rust's exact pre-sorted order with zero Kotlin filtering or sorting.
+ * Preserves Rust's exact pre-sorted order and pre-computes 2-letter monograms + pill labels.
  */
-fun parseFmCatalogProviders(rawJson: String): List<FmCatalogProviderUi> {
-    if (rawJson.isBlank()) return emptyList()
+fun parseFmCatalogProviders(rawJson: String): StableList<FmCatalogProviderUi> {
+    if (rawJson.isBlank()) return StableList()
     return runCatching {
         val arr = JSONArray(rawJson)
         val out = ArrayList<FmCatalogProviderUi>(arr.length())
@@ -352,24 +1106,49 @@ fun parseFmCatalogProviders(rawJson: String): List<FmCatalogProviderUi> {
                     else -> ""
                 }
             }
+            val displayName = obj.optString("displayName", obj.optString("name", id))
+            val description = obj.optString("description", "")
+            val accountCount = obj.optInt("accountCount", 0).coerceAtLeast(0)
+            val isLocal = id.equals("local", ignoreCase = true)
+            val accountPill = when {
+                isLocal -> "Device"
+                accountCount == 1 -> "1 account"
+                accountCount > 1 -> "$accountCount accounts"
+                else -> "+ Connect"
+            }
             out.add(
                 FmCatalogProviderUi(
                     id = id,
                     rcloneType = rcloneType,
                     subProvider = obj.optString("subProvider", ""),
-                    displayName = obj.optString("displayName", obj.optString("name", id)),
-                    description = obj.optString("description", ""),
+                    displayName = displayName,
+                    description = description,
                     category = category,
                     categoryLabel = categoryLabel,
                     authKind = authKind,
                     authType = authType,
-                    accountCount = obj.optInt("accountCount", 0).coerceAtLeast(0),
-                    rcloneReady = obj.optBoolean("rcloneReady", true)
+                    accountCount = accountCount,
+                    rcloneReady = obj.optBoolean("rcloneReady", true),
+                    isLocal = isLocal,
+                    monogram = computeProviderMonogram(displayName, rcloneType),
+                    subtitle = description.ifBlank { categoryLabel.ifBlank { rcloneType } },
+                    accountPillText = accountPill
                 )
             )
         }
-        out
-    }.getOrDefault(emptyList())
+        out.toStableList()
+    }.getOrDefault(StableList())
+}
+
+private fun computeProviderMonogram(displayName: String, fallback: String): String {
+    val words = displayName.trim().split(' ', '-', '/', '_', '(').filter { it.isNotEmpty() }
+    val raw = when {
+        words.size >= 2 -> "${words[0][0]}${words[1][0]}"
+        words.size == 1 && words[0].length >= 2 -> words[0].substring(0, 2)
+        words.size == 1 -> words[0]
+        else -> fallback.take(2)
+    }
+    return raw.uppercase(Locale.US).ifBlank { "CL" }
 }
 
 /**
@@ -435,7 +1214,7 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
                         isAdvanced = f.optBoolean("isAdvanced", f.optBoolean("advanced", false)),
                         fieldType = f.optString("fieldType", "string"),
                         providerFilter = f.optString("providerFilter", ""),
-                        examples = examples
+                        examples = examples.toStableList()
                     )
                 )
             }
@@ -453,8 +1232,8 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
             authType = obj.optString("authType", "credentials"),
             rcloneReady = obj.optBoolean("rcloneReady", true),
             fromLiveSchema = obj.optBoolean("fromLiveSchema", false),
-            subProviders = subProviders,
-            fields = fields
+            subProviders = subProviders.toStableList(),
+            fields = fields.toStableList()
         )
     }.getOrNull()
 }
@@ -490,7 +1269,7 @@ fun parseFmConfigStepResult(rawJson: String): FmConfigStepResultUi {
                 isRequired = optObj.optBoolean("isRequired", false),
                 isPassword = optObj.optBoolean("isPassword", false),
                 exclusive = optObj.optBoolean("exclusive", false),
-                examples = examples
+                examples = examples.toStableList()
             )
         } else {
             null
@@ -511,8 +1290,8 @@ fun parseFmConfigStepResult(rawJson: String): FmConfigStepResultUi {
     }
 }
 
-private fun parseProvidersArray(arr: JSONArray?): List<FmProviderUi> {
-    if (arr == null) return emptyList()
+private fun parseProvidersArray(arr: JSONArray?): StableList<FmProviderUi> {
+    if (arr == null || arr.length() == 0) return StableList()
     val out = ArrayList<FmProviderUi>(arr.length())
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
@@ -540,15 +1319,15 @@ private fun parseProvidersArray(arr: JSONArray?): List<FmProviderUi> {
                 name = obj.optString("name", obj.optString("id", "")),
                 description = obj.optString("description", ""),
                 authType = obj.optString("authType", "credentials"),
-                fields = fields
+                fields = fields.toStableList()
             )
         )
     }
-    return out
+    return out.toStableList()
 }
 
-private fun parseAccountsArray(arr: JSONArray?): List<FmAccountUi> {
-    if (arr == null) return emptyList()
+private fun parseAccountsArray(arr: JSONArray?): StableList<FmAccountUi> {
+    if (arr == null || arr.length() == 0) return StableList()
     val out = ArrayList<FmAccountUi>(arr.length())
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
@@ -560,30 +1339,73 @@ private fun parseAccountsArray(arr: JSONArray?): List<FmAccountUi> {
             )
         )
     }
-    return out
+    return out.toStableList()
 }
 
-private fun parseEntriesArray(arr: JSONArray?): List<FmFileEntryUi> {
-    if (arr == null) return emptyList()
+private fun parseEntriesArray(arr: JSONArray?): StableList<FmFileEntryUi> {
+    if (arr == null || arr.length() == 0) return StableList()
     val out = ArrayList<FmFileEntryUi>(arr.length())
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
+        val name = obj.optString("name", "")
+        val isDir = obj.optBoolean("isDir", false)
+        val size = obj.optLong("size", 0L)
+        val modTimeMs = obj.optLong("modTimeMs", 0L)
+        val mime = obj.optString("mime", "")
+        val formattedSize = if (isDir) "Folder" else formatFmBytes(size)
+        val formattedDate = formatFmDate(modTimeMs)
+        val subtitle = if (modTimeMs > 0L) "$formattedSize • $formattedDate" else formattedSize
         out.add(
             FmFileEntryUi(
-                name = obj.optString("name", ""),
+                name = name,
                 path = obj.optString("path", ""),
-                size = obj.optLong("size", 0L),
-                modTimeMs = obj.optLong("modTimeMs", 0L),
-                isDir = obj.optBoolean("isDir", false),
-                mime = obj.optString("mime", ""),
+                size = size,
+                modTimeMs = modTimeMs,
+                isDir = isDir,
+                mime = mime,
                 readable = obj.optBoolean("readable", true),
                 writable = obj.optBoolean("writable", true),
-                id = obj.optString("id", "")
+                id = obj.optString("id", ""),
+                fileKind = classifyFileKind(name, mime, isDir),
+                formattedSize = formattedSize,
+                formattedDate = formattedDate,
+                subtitle = subtitle
             )
         )
     }
-    return out
+    return out.toStableList()
 }
+
+private fun classifyFileKind(name: String, mimeRaw: String, isDir: Boolean): FmFileKind {
+    if (isDir) return FmFileKind.FOLDER
+    val mime = mimeRaw.lowercase(Locale.US)
+    val dotIdx = name.lastIndexOf('.')
+    val ext = if (dotIdx >= 0 && dotIdx < name.lastIndex) {
+        name.substring(dotIdx + 1).lowercase(Locale.US)
+    } else {
+        ""
+    }
+    return when {
+        mime.startsWith("image/") || ext in IMAGE_EXTS -> FmFileKind.IMAGE
+        mime.startsWith("video/") || ext in VIDEO_EXTS -> FmFileKind.VIDEO
+        mime.startsWith("audio/") || ext in AUDIO_EXTS -> FmFileKind.AUDIO
+        mime == "application/pdf" || ext == "pdf" -> FmFileKind.PDF
+        ext in ARCHIVE_EXTS -> FmFileKind.ARCHIVE
+        ext in CODE_EXTS -> FmFileKind.CODE
+        mime.startsWith("text/") || ext in DOC_EXTS -> FmFileKind.DOCUMENT
+        else -> FmFileKind.OTHER
+    }
+}
+
+private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "svg", "avif")
+private val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "ts")
+private val AUDIO_EXTS = setOf("mp3", "flac", "wav", "ogg", "m4a", "opus", "aac")
+private val ARCHIVE_EXTS = setOf("zip", "tar", "gz", "7z", "rar", "xz", "zst", "apk")
+private val CODE_EXTS = setOf(
+    "kt", "rs", "cpp", "hpp", "c", "h", "json", "xml", "yaml", "yml", "toml",
+    "sh", "py", "js", "ts", "html", "css", "md"
+)
+private val DOC_EXTS = setOf("txt", "doc", "docx", "csv", "log", "conf")
 
 private fun parseQuotaObject(obj: JSONObject?): FmQuotaUi {
     if (obj == null) return FmQuotaUi()
@@ -596,18 +1418,21 @@ private fun parseQuotaObject(obj: JSONObject?): FmQuotaUi {
     )
 }
 
-private fun parseWindowsArray(arr: JSONArray?): List<FmWindowUi> {
-    if (arr == null) return emptyList()
+private fun parseWindowsArray(arr: JSONArray?): StableList<FmWindowUi> {
+    if (arr == null || arr.length() == 0) return StableList()
     val out = ArrayList<FmWindowUi>(arr.length())
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val backStack = obj.optJSONArray("backStack")
+        val currentPath = obj.optString("currentPath", "")
+        val folderLabel = currentPath.trimEnd('/').substringAfterLast('/').ifBlank { "Root" }
         out.add(
             FmWindowUi(
                 windowId = obj.optString("windowId", ""),
                 providerType = obj.optString("providerType", "local"),
                 accountName = obj.optString("accountName", "device"),
-                currentPath = obj.optString("currentPath", ""),
+                currentPath = currentPath,
+                folderLabel = folderLabel,
                 backStackSize = backStack?.length() ?: 0,
                 entries = parseEntriesArray(obj.optJSONArray("entries")),
                 quota = parseQuotaObject(obj.optJSONObject("quota")),
@@ -618,11 +1443,11 @@ private fun parseWindowsArray(arr: JSONArray?): List<FmWindowUi> {
             )
         )
     }
-    return out
+    return out.toStableList()
 }
 
-private fun parseTransfersArray(arr: JSONArray?): List<FmTransferUi> {
-    if (arr == null) return emptyList()
+private fun parseTransfersArray(arr: JSONArray?): StableList<FmTransferUi> {
+    if (arr == null || arr.length() == 0) return StableList()
     val out = ArrayList<FmTransferUi>(arr.length())
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
@@ -648,7 +1473,7 @@ private fun parseTransfersArray(arr: JSONArray?): List<FmTransferUi> {
             )
         )
     }
-    return out
+    return out.toStableList()
 }
 
 fun buildEntriesTransferJson(items: List<FmFileEntryUi>): String {
@@ -717,7 +1542,7 @@ fun formatFmEta(etaSeconds: Long): String {
 fun formatFmDate(modTimeMs: Long): String {
     if (modTimeMs <= 0L) return "—"
     return runCatching {
-        SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()).format(Date(modTimeMs))
+        DATE_FORMAT_THREAD_LOCAL.get()?.format(Date(modTimeMs)) ?: "—"
     }.getOrDefault("—")
 }
 
@@ -733,28 +1558,19 @@ fun providerDisplayIcon(providerType: String): ImageVector {
     }
 }
 
-fun fileEntryDisplayIcon(entry: FmFileEntryUi): ImageVector {
-    if (entry.isDir) return Icons.Rounded.Folder
-    val mime = entry.mime.lowercase(Locale.US)
-    val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.US)
-    return when {
-        mime.startsWith("image/") || ext in setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "svg") ->
-            Icons.Rounded.Image
-        mime.startsWith("video/") || ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v") ->
-            Icons.Rounded.VideoFile
-        mime.startsWith("audio/") || ext in setOf("mp3", "flac", "wav", "ogg", "m4a", "opus") ->
-            Icons.Rounded.AudioFile
-        mime == "application/pdf" || ext == "pdf" ->
-            Icons.Rounded.PictureAsPdf
-        ext in setOf("zip", "tar", "gz", "7z", "rar", "xz", "zst", "apk") ->
-            Icons.Rounded.Archive
-        ext in setOf("kt", "rs", "cpp", "hpp", "c", "h", "json", "xml", "yaml", "yml", "toml", "sh", "py", "js", "ts", "html", "css", "md") ->
-            Icons.Rounded.Code
-        mime.startsWith("text/") || ext in setOf("txt", "doc", "docx", "csv", "log", "conf") ->
-            Icons.Rounded.Description
-        else -> Icons.Rounded.InsertDriveFile
-    }
+fun fileKindDisplayIcon(kind: FmFileKind): ImageVector = when (kind) {
+    FmFileKind.FOLDER -> Icons.Rounded.Folder
+    FmFileKind.IMAGE -> Icons.Rounded.Image
+    FmFileKind.VIDEO -> Icons.Rounded.VideoFile
+    FmFileKind.AUDIO -> Icons.Rounded.AudioFile
+    FmFileKind.PDF -> Icons.Rounded.PictureAsPdf
+    FmFileKind.ARCHIVE -> Icons.Rounded.Archive
+    FmFileKind.CODE -> Icons.Rounded.Code
+    FmFileKind.DOCUMENT -> Icons.Rounded.Description
+    FmFileKind.OTHER -> Icons.Rounded.InsertDriveFile
 }
+
+fun fileEntryDisplayIcon(entry: FmFileEntryUi): ImageVector = fileKindDisplayIcon(entry.fileKind)
 
 /**
  * Minimal Android OS Storage / SAF framework glue.
@@ -800,10 +1616,6 @@ object FileManagerStorageGlue {
         return File(context.filesDir, "downloads").apply { mkdirs() }.absolutePath
     }
 
-    /**
-     * Resolves a SAF OpenDocumentTree URI on primary external storage into a POSIX path
-     * for Rust/rclone downloads when possible; falls back to [defaultDownloadDirPath].
-     */
     fun resolveDocumentTreePath(context: Context, treeUri: Uri): String {
         val resolved = runCatching {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -824,10 +1636,6 @@ object FileManagerStorageGlue {
         return resolved ?: defaultDownloadDirPath(context)
     }
 
-    /**
-     * Copies SAF-selected URIs to an isolated app-cache staging directory on Dispatchers.IO
-     * so Rust/rclone can stream them reliably to any cloud remote.
-     */
     fun stageSafUrisForUpload(context: Context, uris: List<Uri>): List<FmStagedFile> {
         if (uris.isEmpty()) return emptyList()
         val stagingRoot = File(context.cacheDir, "fm_upload_staging").apply { mkdirs() }

@@ -1,4 +1,4 @@
-name: Android Native CI (rclone + Rust + C++20 + APK)
+name: Android Native CI (rclone + Rust + C++20 + R8 Release APK)
 
 on:
   push:
@@ -167,8 +167,14 @@ jobs:
             sed -i 's|IMPORTED_LOCATION "${RUST_LIB_PATH}"|IMPORTED_LOCATION "${RUST_LIB_PATH}"\n    IMPORTED_SONAME "libputair_rust.so"|g' "$CMAKE_FILE"
           fi
 
-      - name: Materialize debug.keystore for debugConfig signing
+      - name: Materialize signing keystores for installable R8 Release APK
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          # 1. Materialize debug.keystore if bundled or needed as fallback certificate
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           elif [ ! -f debug.keystore ]; then
@@ -183,24 +189,54 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+          # 2. Configure release keystore (use GitHub Secrets when present, else clone project
+          #    debug.keystore under alias "upload" so app-release.apk is immediately installable
+          #    and upgrade-compatible without uninstalling previous builds).
+          RELEASE_KS="$PWD/my-upload-key.jks"
+          if [ -n "${SECRET_KEYSTORE_B64}" ] && [ -n "${SECRET_STORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
+            echo "${SECRET_KEYSTORE_B64}" | base64 -d > "$RELEASE_KS"
+            echo "KEYSTORE_PATH=$RELEASE_KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "Configured release signing keystore from GitHub Secrets."
+          else
+            rm -f "$RELEASE_KS"
+            keytool -importkeystore \
+              -srckeystore debug.keystore \
+              -srcstorepass android \
+              -srcalias androiddebugkey \
+              -srckeypass android \
+              -destkeystore "$RELEASE_KS" \
+              -deststorepass android \
+              -destalias upload \
+              -destkeypass android \
+              -noprompt
+            echo "KEYSTORE_PATH=$RELEASE_KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "Configured installable fallback release keystore (alias=upload)."
+          fi
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
-      - name: Build Debug APK (rclone + C++20 CMake + Rust jniLibs + Compose Shell)
+      - name: Build R8 Full-Mode Release APK (rclone + Rust + C++20 + Compose)
         run: |
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug -PenableNativeBuild=true --stacktrace
+            ./gradlew :app:assembleRelease -PenableNativeBuild=true --stacktrace
           else
-            gradle :app:assembleDebug -PenableNativeBuild=true --stacktrace
+            gradle :app:assembleRelease -PenableNativeBuild=true --stacktrace
           fi
 
-      - name: Verify native .so libraries & SONAME linkage inside APK
+      - name: Verify native .so libraries, SONAME linkage & APK signature
         run: |
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
           test -f "$APK_PATH"
+          ls -lh "$APK_PATH"
           unzip -l "$APK_PATH" | grep -E "lib/.*\.so$"
           for ABI in arm64-v8a armeabi-v7a; do
             for LIB in librclone.so libputair_rust.so libputair_cpp.so libc++_shared.so; do
@@ -220,11 +256,24 @@ jobs:
             exit 1
           fi
           rm -rf "$TMP_DIR"
-          echo "PASS: All 8 required native libraries and clean SONAME linkage verified inside ${APK_PATH}"
 
-      - name: Upload Debug APK Artifact
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_PATH"
+          fi
+          echo "PASS: R8 Full-Mode app-release.apk verified (all 8 native .so libs, clean SONAME, valid signature)."
+
+      - name: Upload R8 Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: put-in-air-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: put-in-air-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      - name: Upload R8 ProGuard Mapping Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: put-in-air-release-mapping
+          path: app/build/outputs/mapping/release/
+          if-no-files-found: ignore

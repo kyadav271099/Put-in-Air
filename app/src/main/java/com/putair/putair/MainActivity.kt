@@ -12,7 +12,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,15 +72,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         enableEdgeToEdge()
 
-        requestNotificationPermissionOnceIfNeeded()
         handleIncomingIntent(intent)
-
-        // Defer native Rust/C++20 + JS asset init until right after frame 1 renders (<16ms cold start)
-        val app = application as PutInAirApp
-        Choreographer.getInstance().postFrameCallback {
-            reportFullyDrawn()
-            app.warmUpNativeAsync()
-        }
 
         setContent {
             PutInAirTheme(darkTheme = true) {
@@ -89,6 +81,19 @@ class MainActivity : ComponentActivity() {
                     onPendingUrlConsumed = { pendingBrowserUrl.value = null },
                     onRequestOpenUrl = { url -> pendingBrowserUrl.value = url }
                 )
+            }
+        }
+
+        // Zero synchronous disk, SQLite, JNI, or permission IPC in onCreate:
+        // Kick off NativeBridge + fmInit on Dispatchers.IO strictly AFTER first frame draw.
+        val app = application as PutInAirApp
+        Choreographer.getInstance().postFrameCallback {
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) {
+                    reportFullyDrawn()
+                    app.warmUpNativeAsync()
+                    requestNotificationPermissionOnceIfNeeded()
+                }
             }
         }
     }
@@ -107,15 +112,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Zero main-thread IPC, zero CookieManager.flush() lock contention.
-        // Only touch background service if lock-free C++20 atomic reports an active upload.
         ensureBackgroundUploadServiceIfActive(pulseWebViews = false)
     }
 
     override fun onStop() {
         super.onStop()
-        // Decouple KeepAliveWebView MutableContextWrapper back to applicationContext off-frame
-        // WITHOUT detaching, pausing, flushing cookies, or stalling the visibility transition (<1ms).
         (application as? PutInAirApp)?.onActivityStopped(this)
         ensureBackgroundUploadServiceIfActive(pulseWebViews = true, pulseDelayMs = 300L)
     }
@@ -131,11 +132,11 @@ class MainActivity : ComponentActivity() {
     ) {
         val app = application as? PutInAirApp ?: return
         val hasParked = app.isWebViewRetained() && app.webViewHolder.hasParkedSessions()
-        if (!NativeBridge.hasAnyActiveUpload() && !hasParked) {
-            return
-        }
         val appCtx = applicationContext
         lifecycleScope.launch(Dispatchers.IO) {
+            if (!NativeBridge.hasAnyActiveUpload() && !hasParked) {
+                return@launch
+            }
             UploadForegroundService.ensureRunning(appCtx)
             if (pulseWebViews && app.isWebViewRetained()) {
                 app.webViewHolder.pulseActiveUploadWebViews(force = true, delayMs = pulseDelayMs)
@@ -206,13 +207,10 @@ private fun PutInAirRoot(
         }
     }
 
-    // Back from secondary tabs (Diagnostics or Browser Home) returns cleanly to Uploads
     BackHandler(enabled = currentRoute != PutAirNavRoutes.UPLOADS) {
         currentRoute = PutAirNavRoutes.UPLOADS
     }
 
-    // Back from root Uploads tab NEVER destroys MainActivity while uploads or parked WebViews
-    // are active: move task to background smoothly so parked KeepAliveWebViews stay attached.
     BackHandler(enabled = currentRoute == PutAirNavRoutes.UPLOADS && hasActiveOrParked) {
         val stillActive = NativeBridge.hasAnyActiveUpload() ||
             (app?.isWebViewRetained() == true && app.webViewHolder.parkedCount() > 0)
@@ -328,8 +326,6 @@ private fun PersistentTabCanvas(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Once mounted, BrowserScreen stays permanently attached behind opaque Uploads/Diagnostics
-        // layers using alpha = 0.01f (NEVER 0f) so Chromium never freezes active upload chunkers.
         if (hasMountedBrowser) {
             Box(
                 modifier = Modifier

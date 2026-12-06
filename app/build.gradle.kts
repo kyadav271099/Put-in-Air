@@ -63,7 +63,7 @@ android {
 
   sourceSets {
     getByName("main") {
-      jniLibs.srcDirs("src/main/jniLibs")
+      jniLibs.directories.add("src/main/jniLibs")
     }
   }
 
@@ -94,6 +94,7 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
+      isDebuggable = false
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -120,6 +121,12 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+}
+
+composeCompiler {
+  // StrongSkipping & OptimizeNonSkippingGroups are enabled by default in Kotlin 2.4+.
+  includeSourceInformation = false
+  includeTraceMarkers = false
 }
 
 secrets {

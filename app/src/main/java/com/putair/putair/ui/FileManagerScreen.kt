@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,15 +38,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowDropDown
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -56,15 +56,11 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
@@ -73,7 +69,6 @@ import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewModule
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -83,18 +78,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,6 +97,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -120,24 +114,22 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.putair.putair.NativeBridge
 import com.putair.putair.R
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
+
+private val TopPillShape = RoundedCornerShape(12.dp)
+private val WindowChipShape = RoundedCornerShape(10.dp)
+private val EntryIconBadgeShape = RoundedCornerShape(10.dp)
+private val GridTileShape = RoundedCornerShape(14.dp)
+private val SearchBarShape = RoundedCornerShape(20.dp)
 
 /**
- * Built-in rclone + POSIX File Manager screen.
- * Strictly minimal Kotlin UI glue over Rust `FileManagerEngine` (`NativeBridge.fm*`).
- * Zero sorting, filtering, or networking happens in Kotlin.
+ * 120fps Modular File Manager Screen over Rust `FileManagerEngine` (`NativeBridge.fm*`).
+ *
+ * - Zero `ModalBottomSheet` calls (all overlays render cleanly in-window inside the root `Box`).
+ * - Single `@Immutable FmScreenUiState` managed by `@Stable FileManagerController`.
+ * - Every list uses `@Immutable StableList<T>`, stable `key` + `contentType`, and flat rows
+ *   with zero nested `Surface`/`Card`/shadows or per-row `DropdownMenu` state.
  */
-private data class AddAccountLaunchRequest(
-    val tab: AddAccountTab,
-    val providerId: String,
-    val subProvider: String = ""
-)
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileManagerScreen(
     onOpenUrlInBrowser: ((String) -> Unit)? = null,
@@ -146,85 +138,36 @@ fun FileManagerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val controller = remember(scope) { FileManagerController(scope) }
+    val uiState by controller.uiState.collectAsStateWithLifecycle()
+    val fmStateVersion by NativeBridge.fmStateVersion.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val fmStateVersion by NativeBridge.fmStateVersion.collectAsStateWithLifecycle()
-    var state by remember { mutableStateOf(FmStateSnapshot()) }
-    var hasLocalAllFilesAccess by remember {
-        mutableStateOf(FileManagerStorageGlue.hasAllFilesAccess())
-    }
-
-    // UI overlays & dialog state
-    var showAccountSwitcher by remember { mutableStateOf(false) }
-    var showProviderSwitcher by remember { mutableStateOf(false) }
-    var addAccountRequest by remember { mutableStateOf<AddAccountLaunchRequest?>(null) }
-    var showCreateFolderDialog by remember { mutableStateOf(false) }
-    var showFabSheet by remember { mutableStateOf(false) }
-    var showEmptyTrashDialog by remember { mutableStateOf(false) }
-    var renameTarget by remember { mutableStateOf<FmFileEntryUi?>(null) }
-    var deleteTargets by remember { mutableStateOf<List<FmFileEntryUi>?>(null) }
-    var propertiesTarget by remember { mutableStateOf<FmFileEntryUi?>(null) }
-    var copyMoveRequest by remember { mutableStateOf<Pair<String, List<FmFileEntryUi>>?>(null) }
-    var clipboardSelection by remember { mutableStateOf<FmClipboardSelection?>(null) }
     var pendingDownloadTargets by remember { mutableStateOf<List<FmFileEntryUi>?>(null) }
 
-    // Inline search & menus
-    var searchExpanded by remember { mutableStateOf(false) }
-    var searchInput by remember { mutableStateOf("") }
-    var layoutMenuExpanded by remember { mutableStateOf(false) }
-    var sortMenuExpanded by remember { mutableStateOf(false) }
-    var overflowMenuExpanded by remember { mutableStateOf(false) }
-
-    // Contextual Multi-Select
-    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val isMultiSelect = selectedPaths.isNotEmpty()
-
-    val activeWindow = state.activeWindow
-    val activeWindowId = activeWindow?.windowId ?: state.activeWindowId
-    val activeProviderType = activeWindow?.providerType ?: state.activeProviderId.ifBlank { state.prefs.lastProviderType }
-    val activeAccountName = activeWindow?.accountName ?: state.prefs.lastAccountName
-    val entries = activeWindow?.entries ?: state.entries
-    val quota = activeWindow?.quota ?: state.quota
-
-    val activeProvider = remember(state.providers, activeProviderType) {
-        state.providers.firstOrNull { it.id.equals(activeProviderType, ignoreCase = true) }
-    }
-    val activeProviderName = state.activeProviderDisplayName
-        .takeIf { it.isNotBlank() && state.activeProviderId.equals(activeProviderType, ignoreCase = true) }
-        ?: activeProvider?.name
-        ?: activeProviderType.replaceFirstChar { it.uppercase() }
-
-    fun showMessage(msg: String) {
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(msg)
-        }
+    // SAF multi-file picker for Upload Files
+    val uploadFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) controller.uploadSafUris(context, uris)
     }
 
-    suspend fun fetchAndParseState(block: () -> String): FmStateSnapshot =
-        withContext(Dispatchers.IO) {
-            val raw = block()
-            withContext(Dispatchers.Default) {
-                parseFmStateSnapshot(raw)
-            }
-        }
-
-    fun dispatchStateUpdate(block: () -> String) {
-        scope.launch {
-            state = fetchAndParseState(block)
+    // SAF folder picker for Download to Folder…
+    val downloadFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        val items = pendingDownloadTargets
+        pendingDownloadTargets = null
+        if (treeUri != null && !items.isNullOrEmpty()) {
+            controller.startDownloadToTree(context, treeUri, items)
         }
     }
 
     // Re-check All Files Access when returning from Android Settings
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, controller) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val nowGranted = FileManagerStorageGlue.hasAllFilesAccess()
-                val changed = nowGranted != hasLocalAllFilesAccess
-                hasLocalAllFilesAccess = nowGranted
-                if (changed && activeProviderType == "local" && activeWindowId.isNotBlank()) {
-                    dispatchStateUpdate { NativeBridge.fmRefresh(activeWindowId) }
-                }
+                controller.syncAllFilesAccessOnResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -232,1200 +175,285 @@ fun FileManagerScreen(
     }
 
     // Hydrate snapshot from Rust whenever native emits fm_state_changed or on first compose
-    LaunchedEffect(fmStateVersion) {
-        state = fetchAndParseState { NativeBridge.fmGetStateJson() }
+    LaunchedEffect(fmStateVersion, controller) {
+        controller.hydrateFromNative()
     }
 
-    // Poll Rust every 500ms ONLY while active rclone transfers are running (zero idle polling)
-    val shouldPollActiveTransfers = state.activeTransfers.isNotEmpty() &&
-        !showProviderSwitcher &&
-        addAccountRequest == null
-    LaunchedEffect(shouldPollActiveTransfers) {
-        while (shouldPollActiveTransfers) {
+    // Poll Rust every 500ms STRICTLY while active transfers are running (zero idle polling)
+    val shouldPoll = uiState.shouldPollTransfers
+    LaunchedEffect(shouldPoll, controller) {
+        while (shouldPoll) {
             delay(500L)
-            state = fetchAndParseState { NativeBridge.fmGetStateJson() }
+            controller.hydrateFromNative()
         }
     }
 
-    // Keep search input synced when switching windows and clear selection
-    LaunchedEffect(activeWindowId) {
-        selectedPaths = emptySet()
-        val winQuery = activeWindow?.searchQuery.orEmpty()
-        if (searchInput != winQuery) {
-            searchInput = winQuery
-        }
-        if (winQuery.isEmpty() && searchExpanded) {
-            searchExpanded = false
-        }
+    // Display transient snackbar messages
+    LaunchedEffect(uiState.message) {
+        val msg = uiState.message ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(msg.text)
+        controller.consumeMessage(msg.id)
     }
 
-    // Debounced live search forwarded straight to Rust (off-main-thread parse)
-    LaunchedEffect(searchInput, searchExpanded, activeWindowId) {
-        if (activeWindowId.isBlank()) return@LaunchedEffect
-        val currentWinQuery = activeWindow?.searchQuery.orEmpty()
-        if (searchInput == currentWinQuery) return@LaunchedEffect
-        delay(220L)
-        state = fetchAndParseState { NativeBridge.fmSetSearchQuery(activeWindowId, searchInput) }
-    }
-
-    // SAF multi-file picker for Upload Files
-    val uploadFilesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val dstRemote = if (activeProviderType == "local") "device" else activeAccountName
-        val dstPath = activeWindow?.currentPath.orEmpty()
-        scope.launch {
-            showMessage("Staging ${uris.size} file(s) for upload…")
-            val resultJson = withContext(Dispatchers.IO) {
-                val staged = FileManagerStorageGlue.stageSafUrisForUpload(context, uris)
-                if (staged.isEmpty()) {
-                    "{\"ok\":false,\"error\":\"Could not read selected files\"}"
-                } else {
-                    val pathsJson = buildStagedFilesTransferJson(staged)
-                    NativeBridge.fmStartTransfer(
-                        mode = "upload",
-                        srcRemote = "local",
-                        srcPathsJson = pathsJson,
-                        dstRemote = dstRemote,
-                        dstDirPath = dstPath
-                    )
-                }
-            }
-            val obj = runCatching { JSONObject(resultJson) }.getOrNull()
-            if (obj?.optBoolean("ok", false) == true) {
-                showMessage("Upload started in background")
-                dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-            } else {
-                showMessage(obj?.optString("error").orEmpty().ifBlank { "Upload failed to start" })
-            }
-        }
-    }
-
-    // SAF folder picker for "Download to Folder…"
-    val downloadFolderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri: Uri? ->
-        val items = pendingDownloadTargets
-        pendingDownloadTargets = null
-        if (treeUri == null || items.isNullOrEmpty()) return@rememberLauncherForActivityResult
-        val srcRemote = if (activeProviderType == "local") "device" else activeAccountName
-        scope.launch {
-            val resultJson = withContext(Dispatchers.IO) {
-                val dstDir = FileManagerStorageGlue.resolveDocumentTreePath(context, treeUri)
-                NativeBridge.fmStartTransfer(
-                    mode = "download",
-                    srcRemote = srcRemote,
-                    srcPathsJson = buildEntriesTransferJson(items),
-                    dstRemote = "local",
-                    dstDirPath = dstDir
-                )
-            }
-            val obj = runCatching { JSONObject(resultJson) }.getOrNull()
-            if (obj?.optBoolean("ok", false) == true) {
-                showMessage("Downloading ${items.size} item(s)…")
-                dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-            } else {
-                showMessage(obj?.optString("error").orEmpty().ifBlank { "Download failed" })
-            }
-        }
-    }
-
-    fun startQuickDownload(items: List<FmFileEntryUi>) {
-        if (items.isEmpty()) return
-        val srcRemote = if (activeProviderType == "local") "device" else activeAccountName
-        scope.launch {
-            val resultJson = withContext(Dispatchers.IO) {
-                val dstDir = FileManagerStorageGlue.defaultDownloadDirPath(context)
-                NativeBridge.fmStartTransfer(
-                    mode = "download",
-                    srcRemote = srcRemote,
-                    srcPathsJson = buildEntriesTransferJson(items),
-                    dstRemote = "local",
-                    dstDirPath = dstDir
-                )
-            }
-            val obj = runCatching { JSONObject(resultJson) }.getOrNull()
-            if (obj?.optBoolean("ok", false) == true) {
-                showMessage("Downloading ${items.size} item(s) to PutInAir Downloads")
-                dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-            } else {
-                showMessage(obj?.optString("error").orEmpty().ifBlank { "Download failed" })
-            }
-        }
-    }
-
-    fun requestShareLink(entry: FmFileEntryUi) {
-        if (activeWindowId.isBlank()) return
-        scope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                NativeBridge.fmGetPublicLink(activeWindowId, entry.path)
-            }
-            val obj = runCatching { JSONObject(raw) }.getOrNull()
-            val url = obj?.optString("url").orEmpty()
-            if (obj?.optBoolean("ok", false) == true && url.isNotBlank()) {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("Public Link", url))
-                showMessage("Public link copied to clipboard")
-            } else {
-                showMessage(obj?.optString("error").orEmpty().ifBlank { "Public link not supported by this provider" })
-            }
-        }
-    }
-
-    fun updateViewPrefs(
-        layout: String = state.prefs.viewLayout,
-        sortField: String = state.prefs.sortField,
-        sortAsc: Boolean = state.prefs.sortAsc,
-        foldersFirst: Boolean = state.prefs.foldersFirst,
-        showHidden: Boolean = state.prefs.showHidden
-    ) {
-        dispatchStateUpdate {
-            NativeBridge.fmUpdateViewPrefs(layout, sortField, sortAsc, foldersFirst, showHidden)
-        }
-    }
-
-    // Back handling: Multi-select -> Search -> Navigate back/up inside active window
-    val canGoBackInWindow = activeWindow != null && (
-        activeWindow.backStackSize > 0 ||
-            (activeProviderType == "local" && activeWindow.currentPath.trimEnd('/') != "/storage/emulated/0" && activeWindow.currentPath != "/") ||
-            (activeProviderType != "local" && activeWindow.currentPath.isNotBlank())
-        )
-
-    BackHandler(enabled = isMultiSelect || searchExpanded || canGoBackInWindow) {
+    // Back handling: Multi-select -> Search -> Navigate back inside active window
+    val handleBack = uiState.isMultiSelect || uiState.searchExpanded || uiState.canGoBackInWindow
+    BackHandler(enabled = handleBack && uiState.overlay is FmOverlayState.None) {
         when {
-            isMultiSelect -> selectedPaths = emptySet()
-            searchExpanded -> {
-                searchExpanded = false
-                searchInput = ""
-                if (activeWindowId.isNotBlank()) {
-                    dispatchStateUpdate { NativeBridge.fmSetSearchQuery(activeWindowId, "") }
-                }
+            uiState.isMultiSelect -> controller.clearSelection()
+            uiState.searchExpanded -> controller.closeSearchBar()
+            uiState.canGoBackInWindow -> controller.navigateBack()
+        }
+    }
+
+    val openUploadPicker = remember(uploadFilesLauncher) {
+        { uploadFilesLauncher.launch(arrayOf("*/*")) }
+    }
+    val openDownloadFolderPicker = remember(downloadFolderLauncher) {
+        { items: List<FmFileEntryUi> ->
+            pendingDownloadTargets = items
+            downloadFolderLauncher.launch(null)
+        }
+    }
+    val openAllFilesSettings = remember(context) {
+        {
+            runCatching {
+                context.startActivity(FileManagerStorageGlue.buildAllFilesAccessIntent(context))
             }
-            canGoBackInWindow && activeWindowId.isNotBlank() -> {
-                dispatchStateUpdate { NativeBridge.fmNavigateBack(activeWindowId) }
-            }
+            Unit
         }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        floatingActionButton = {
-            if (!isMultiSelect && activeWindow != null && !activeWindow.needsAccountSetup) {
-                FloatingActionButton(
-                    onClick = { showFabSheet = true },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.testTag("fm_fab_add")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = stringResource(R.string.fm_fab_add_cd)
-                    )
-                }
-            }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .statusBarsPadding()
-        ) {
-            // =================================================================
-            // TOP BAR: Dual List-View (Left: Accounts | Right: Cloud Providers)
-            //          + Compact Multi-Window Tab Strip with '+' Icon
-            // =================================================================
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 0.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Row 1: Compact Provider & Account Bar
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            floatingActionButton = {
+                val win = uiState.activeWindow
+                if (!uiState.isMultiSelect && win != null && !win.needsAccountSetup) {
+                    FloatingActionButton(
+                        onClick = { controller.openOverlay(FmOverlayState.FabActions) },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.testTag("fm_fab_add")
                     ) {
-                        // Left Side: Account Switcher Chip
-                        val acctCountForProvider = state.accountsForActiveProvider.size
-                        CompactTopSelectorChip(
-                            icon = if (activeProviderType == "local") {
-                                providerDisplayIcon("local")
-                            } else {
-                                Icons.Rounded.FolderShared
-                            },
-                            label = if (activeWindow?.needsAccountSetup == true) {
-                                "Add Account"
-                            } else {
-                                activeAccountName.ifBlank { "Account" }
-                            },
-                            badgeText = if (acctCountForProvider > 1) "$acctCountForProvider" else null,
-                            contentDescription = stringResource(R.string.fm_switch_account_cd),
-                            highlighted = activeWindow?.needsAccountSetup == true,
-                            onClick = { showAccountSwitcher = true },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("fm_account_switcher_chip")
-                        )
-
-                        // Right Side: Cloud Provider Selector Chip
-                        CompactTopSelectorChip(
-                            icon = providerDisplayIcon(activeProviderType),
-                            label = activeProviderName,
-                            badgeText = if (state.providerCount > 1) "${state.providerCount}" else null,
-                            contentDescription = stringResource(R.string.fm_switch_provider_cd),
-                            highlighted = false,
-                            onClick = { showProviderSwitcher = true },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("fm_provider_switcher_chip")
-                        )
-                    }
-
-                    // Row 2: Compact Multi-Window Tab Strip with '+' Button
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp, end = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            items(state.windows, key = { it.windowId }) { win ->
-                                val isCurrent = win.windowId == activeWindowId
-                                val folderLabel = win.currentPath
-                                    .trimEnd('/')
-                                    .substringAfterLast('/')
-                                    .ifBlank { "Root" }
-                                CompactWindowChip(
-                                    window = win,
-                                    folderLabel = folderLabel,
-                                    selected = isCurrent,
-                                    showClose = state.windows.size > 1,
-                                    onSelect = {
-                                        if (!isCurrent) {
-                                            dispatchStateUpdate { NativeBridge.fmSwitchWindow(win.windowId) }
-                                        }
-                                    },
-                                    onClose = {
-                                        dispatchStateUpdate { NativeBridge.fmCloseWindow(win.windowId) }
-                                    }
-                                )
-                            }
-                        }
-
-                        // Prominent '+' button to open a new independent File Manager window
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    dispatchStateUpdate { NativeBridge.fmCreateWindow() }
-                                }
-                                .testTag("fm_new_window_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = stringResource(R.string.fm_new_window_cd),
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    )
-                }
-            }
-
-            // =================================================================
-            // CONTEXTUAL MULTI-SELECT BAR OR COMPACT CONTROLS & PATH BAR
-            // =================================================================
-            if (isMultiSelect) {
-                val selectedEntries = remember(entries, selectedPaths) {
-                    entries.filter { it.path in selectedPaths }
-                }
-                MultiSelectActionBar(
-                    selectedCount = selectedEntries.size,
-                    allSelected = selectedEntries.size == entries.size && entries.isNotEmpty(),
-                    onClear = { selectedPaths = emptySet() },
-                    onToggleSelectAll = {
-                        selectedPaths = if (selectedEntries.size == entries.size) {
-                            emptySet()
-                        } else {
-                            entries.map { it.path }.toSet()
-                        }
-                    },
-                    onDownload = {
-                        startQuickDownload(selectedEntries)
-                        selectedPaths = emptySet()
-                    },
-                    onCopy = {
-                        copyMoveRequest = "copy" to selectedEntries
-                    },
-                    onMove = {
-                        copyMoveRequest = "move" to selectedEntries
-                    },
-                    onRename = if (selectedEntries.size == 1) {
-                        { renameTarget = selectedEntries.first() }
-                    } else {
-                        null
-                    },
-                    onDelete = {
-                        deleteTargets = selectedEntries
-                    }
-                )
-            } else {
-                // Path Breadcrumbs + Quota + Inline Actions
-                CompactControlsAndPathBar(
-                    providerType = activeProviderType,
-                    currentPath = activeWindow?.currentPath.orEmpty(),
-                    canGoBack = canGoBackInWindow,
-                    quota = quota,
-                    prefs = state.prefs,
-                    searchExpanded = searchExpanded,
-                    layoutMenuExpanded = layoutMenuExpanded,
-                    sortMenuExpanded = sortMenuExpanded,
-                    overflowMenuExpanded = overflowMenuExpanded,
-                    onBack = {
-                        if (activeWindowId.isNotBlank()) {
-                            dispatchStateUpdate { NativeBridge.fmNavigateBack(activeWindowId) }
-                        }
-                    },
-                    onNavigatePath = { path ->
-                        if (activeWindowId.isNotBlank()) {
-                            dispatchStateUpdate { NativeBridge.fmNavigate(activeWindowId, path) }
-                        }
-                    },
-                    onToggleSearch = {
-                        searchExpanded = !searchExpanded
-                        if (!searchExpanded && searchInput.isNotEmpty()) {
-                            searchInput = ""
-                            if (activeWindowId.isNotBlank()) {
-                                dispatchStateUpdate { NativeBridge.fmSetSearchQuery(activeWindowId, "") }
-                            }
-                        }
-                    },
-                    onLayoutMenuToggle = { layoutMenuExpanded = it },
-                    onSortMenuToggle = { sortMenuExpanded = it },
-                    onOverflowMenuToggle = { overflowMenuExpanded = it },
-                    onUpdateViewPrefs = { layout, sortField, sortAsc, foldersFirst, showHidden ->
-                        updateViewPrefs(layout, sortField, sortAsc, foldersFirst, showHidden)
-                    },
-                    onRefresh = {
-                        if (activeWindowId.isNotBlank()) {
-                            dispatchStateUpdate { NativeBridge.fmRefresh(activeWindowId) }
-                        }
-                    },
-                    onEmptyTrash = if (activeProviderType != "local" && activeWindow?.needsAccountSetup == false) {
-                        { showEmptyTrashDialog = true }
-                    } else {
-                        null
-                    },
-                    onOpenConf = {
-                        addAccountRequest = AddAccountLaunchRequest(
-                            tab = AddAccountTab.RCLONE_CONF,
-                            providerId = activeProviderType
-                        )
-                    },
-                    onOpenStorageSettings = if (activeProviderType == "local") {
-                        {
-                            runCatching {
-                                context.startActivity(FileManagerStorageGlue.buildAllFilesAccessIntent(context))
-                            }
-                        }
-                    } else {
-                        null
-                    }
-                )
-            }
-
-            // Expandable Search Bar
-            AnimatedVisibility(visible = searchExpanded && !isMultiSelect) {
-                OutlinedTextField(
-                    value = searchInput,
-                    onValueChange = { searchInput = it },
-                    placeholder = {
-                        Text(
-                            text = stringResource(R.string.fm_search_placeholder),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    },
-                    leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    trailingIcon = {
-                        IconButton(
-                            onClick = {
-                                searchInput = ""
-                                searchExpanded = false
-                                if (activeWindowId.isNotBlank()) {
-                                    dispatchStateUpdate { NativeBridge.fmSetSearchQuery(activeWindowId, "") }
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close search")
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .testTag("fm_search_input")
-                )
-            }
-
-            // Active Clipboard Banner (when items are staged for Paste/Move Here)
-            AnimatedVisibility(visible = clipboardSelection != null) {
-                clipboardSelection?.let { clip ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .testTag("fm_clipboard_banner")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (clip.mode == "move") Icons.Rounded.DriveFileMove else Icons.Rounded.ContentPaste,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "${clip.items.size} item(s) ready to ${clip.mode}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = {
-                                    val dstRemote = if (activeProviderType == "local") "device" else activeAccountName
-                                    val dstDir = activeWindow?.currentPath.orEmpty()
-                                    scope.launch {
-                                        val raw = withContext(Dispatchers.IO) {
-                                            NativeBridge.fmStartTransfer(
-                                                mode = clip.mode,
-                                                srcRemote = clip.srcRemote,
-                                                srcPathsJson = buildEntriesTransferJson(clip.items),
-                                                dstRemote = dstRemote,
-                                                dstDirPath = dstDir
-                                            )
-                                        }
-                                        val obj = runCatching { JSONObject(raw) }.getOrNull()
-                                        if (obj?.optBoolean("ok", false) == true) {
-                                            clipboardSelection = null
-                                            showMessage("Started ${clip.mode} of ${clip.items.size} item(s)")
-                                            dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                                        } else {
-                                            showMessage(obj?.optString("error").orEmpty().ifBlank { "Transfer failed" })
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.testTag("fm_clipboard_paste_here")
-                            ) {
-                                Text(if (clip.mode == "move") "Move Here" else "Paste Here")
-                            }
-                            IconButton(
-                                onClick = { clipboardSelection = null },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear clipboard", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Inline Collapsible Transfer Progress Banner (active rclone transfers)
-            TransferProgressBanner(
-                activeTransfers = state.activeTransfers,
-                onCancelTransfer = { id ->
-                    scope.launch {
-                        withContext(Dispatchers.IO) { NativeBridge.fmCancelTransfer(id) }
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    }
-                }
-            )
-
-            // Optional Local Storage MANAGE_EXTERNAL_STORAGE prompt banner
-            if (activeProviderType == "local" && !hasLocalAllFilesAccess) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .testTag("fm_local_permission_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.fm_local_access_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = stringResource(R.string.fm_local_access_body),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(FileManagerStorageGlue.buildAllFilesAccessIntent(context))
-                                }
-                            },
-                            modifier = Modifier.testTag("fm_grant_all_files_button")
-                        ) {
-                            Text(stringResource(R.string.fm_local_access_action), maxLines = 1)
-                        }
-                    }
-                }
-            }
-
-            // Loading progress hairline
-            if (activeWindow?.isLoading == true) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                )
-            }
-
-            // Inline error banner
-            val errMsg = activeWindow?.errorMessage.orEmpty()
-            if (errMsg.isNotBlank()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = errMsg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            // =================================================================
-            // MAIN CONTENT: Account Setup / Empty / 4 Rust-Persisted Layouts
-            // =================================================================
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                when {
-                    activeWindow?.needsAccountSetup == true -> {
-                        ConnectAccountEmptyState(
-                            providerName = activeProviderName,
-                            rcloneAvailable = state.rcloneAvailable,
-                            onAddAccount = {
-                                addAccountRequest = AddAccountLaunchRequest(
-                                    tab = AddAccountTab.CONFIGURE,
-                                    providerId = activeProviderType,
-                                    subProvider = state.activeSubProvider
-                                )
-                            },
-                            onImportConf = {
-                                addAccountRequest = AddAccountLaunchRequest(
-                                    tab = AddAccountTab.RCLONE_CONF,
-                                    providerId = activeProviderType
-                                )
-                            },
-                            onSwitchLocal = {
-                                if (activeWindowId.isNotBlank()) {
-                                    dispatchStateUpdate { NativeBridge.fmSelectProvider(activeWindowId, "local") }
-                                }
-                            }
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = stringResource(R.string.fm_fab_add_cd)
                         )
                     }
-
-                    entries.isEmpty() && activeWindow?.isLoading != true -> {
-                        EmptyFolderState(
-                            searchActive = searchInput.isNotBlank(),
-                            onUpload = { uploadFilesLauncher.launch(arrayOf("*/*")) },
-                            onCreateFolder = { showCreateFolderDialog = true }
-                        )
-                    }
-
-                    else -> {
-                        val onItemClick: (FmFileEntryUi) -> Unit = { entry ->
-                            if (isMultiSelect) {
-                                selectedPaths = if (entry.path in selectedPaths) {
-                                    selectedPaths - entry.path
-                                } else {
-                                    selectedPaths + entry.path
-                                }
-                            } else if (entry.isDir) {
-                                if (activeWindowId.isNotBlank()) {
-                                    dispatchStateUpdate { NativeBridge.fmNavigate(activeWindowId, entry.path) }
-                                }
-                            } else {
-                                propertiesTarget = entry
-                            }
-                        }
-
-                        val onItemLongClick: (FmFileEntryUi) -> Unit = { entry ->
-                            selectedPaths = if (entry.path in selectedPaths) {
-                                selectedPaths - entry.path
-                            } else {
-                                selectedPaths + entry.path
-                            }
-                        }
-
-                        val itemActionCallbacks = FmItemCallbacks(
-                            onDownload = { startQuickDownload(listOf(it)) },
-                            onDownloadToFolder = {
-                                pendingDownloadTargets = listOf(it)
-                                downloadFolderLauncher.launch(null)
-                            },
-                            onCopy = { copyMoveRequest = "copy" to listOf(it) },
-                            onMove = { copyMoveRequest = "move" to listOf(it) },
-                            onRename = { renameTarget = it },
-                            onShareLink = if (activeProviderType != "local") {
-                                { requestShareLink(it) }
-                            } else {
-                                null
-                            },
-                            onProperties = { propertiesTarget = it },
-                            onDelete = { deleteTargets = listOf(it) }
-                        )
-
-                        when (state.prefs.viewLayout) {
-                            "compact_list" -> {
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("fm_entries_compact_list"),
-                                    contentPadding = PaddingValues(bottom = 84.dp)
-                                ) {
-                                    items(entries, key = { it.path }) { entry ->
-                                        CompactFileRow(
-                                            entry = entry,
-                                            selected = entry.path in selectedPaths,
-                                            isMultiSelect = isMultiSelect,
-                                            onClick = { onItemClick(entry) },
-                                            onLongClick = { onItemLongClick(entry) },
-                                            callbacks = itemActionCallbacks
-                                        )
-                                        HorizontalDivider(
-                                            thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                                        )
-                                    }
-                                }
-                            }
-
-                            "grid_2", "grid_3" -> {
-                                val columns = if (state.prefs.viewLayout == "grid_3") 3 else 2
-                                LazyVerticalGrid(
-                                    columns = GridCells.Fixed(columns),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("fm_entries_grid_$columns"),
-                                    contentPadding = PaddingValues(
-                                        start = 10.dp,
-                                        end = 10.dp,
-                                        top = 8.dp,
-                                        bottom = 88.dp
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    items(entries, key = { it.path }) { entry ->
-                                        FileGridTile(
-                                            entry = entry,
-                                            compact = columns == 3,
-                                            selected = entry.path in selectedPaths,
-                                            isMultiSelect = isMultiSelect,
-                                            onClick = { onItemClick(entry) },
-                                            onLongClick = { onItemLongClick(entry) },
-                                            callbacks = itemActionCallbacks
-                                        )
-                                    }
-                                }
-                            }
-
-                            else -> {
-                                // Default: "detailed_list"
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("fm_entries_detailed_list"),
-                                    contentPadding = PaddingValues(
-                                        start = 8.dp,
-                                        end = 8.dp,
-                                        top = 4.dp,
-                                        bottom = 88.dp
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    items(entries, key = { it.path }) { entry ->
-                                        DetailedFileRow(
-                                            entry = entry,
-                                            selected = entry.path in selectedPaths,
-                                            isMultiSelect = isMultiSelect,
-                                            onClick = { onItemClick(entry) },
-                                            onLongClick = { onItemLongClick(entry) },
-                                            callbacks = itemActionCallbacks
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
-        }
-    }
-
-        // Top-Bar Right-Side Cloud Provider List View Overlay (full Rust rclone catalog)
-        ProviderListViewPanel(
-            visible = showProviderSwitcher,
-            activeProviderId = activeProviderType,
-            catalogRefreshKey = fmStateVersion,
-            onSelectConfiguredProvider = { providerId ->
-                showProviderSwitcher = false
-                if (activeWindowId.isNotBlank()) {
-                    dispatchStateUpdate { NativeBridge.fmSelectProvider(activeWindowId, providerId) }
-                }
-            },
-            onConnectProvider = { providerId, subProvider ->
-                showProviderSwitcher = false
-                addAccountRequest = AddAccountLaunchRequest(
-                    tab = AddAccountTab.CONFIGURE,
-                    providerId = providerId,
-                    subProvider = subProvider
-                )
-            },
-            onImportRcloneConf = {
-                showProviderSwitcher = false
-                addAccountRequest = AddAccountLaunchRequest(
-                    tab = AddAccountTab.RCLONE_CONF,
-                    providerId = activeProviderType
-                )
-            },
-            onDismiss = { showProviderSwitcher = false },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // In-Window Cloud Account Setup / Login Overlay (shares MainActivity's adjustResize window;
-        // hiding the soft keyboard or pressing Back while IME is open NEVER destroys this screen)
-        addAccountRequest?.let { req ->
-            AddCloudAccountDialog(
-                initialProviderId = req.providerId,
-                initialSubProvider = req.subProvider,
-                initialTab = req.tab,
-                onOpenUrlInBrowser = onOpenUrlInBrowser,
-                onDismiss = { addAccountRequest = null },
-                onAccountAdded = { providerType, acctName ->
-                    addAccountRequest = null
-                    showMessage("Connected $acctName")
-                    if (activeWindowId.isNotBlank()) {
-                        dispatchStateUpdate {
-                            NativeBridge.fmSelectProvider(activeWindowId, providerType)
-                            NativeBridge.fmSelectAccount(activeWindowId, acctName)
-                        }
-                    } else {
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    }
-                },
-                onConfImported = { count ->
-                    addAccountRequest = null
-                    showMessage("Imported $count remote(s) from rclone.conf")
-                    dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                },
-                onMessage = { showMessage(it) },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-    }
-
-    // =========================================================================
-    // MODAL SHEETS & DIALOGS
-    // =========================================================================
-
-    if (showAccountSwitcher) {
-        AccountSwitcherSheet(
-            providerName = activeProviderName,
-            providerType = activeProviderType,
-            activeAccountName = activeAccountName,
-            accountsForProvider = state.accountsForActiveProvider,
-            onSelectAccount = { acctName ->
-                showAccountSwitcher = false
-                if (activeWindowId.isNotBlank()) {
-                    dispatchStateUpdate { NativeBridge.fmSelectAccount(activeWindowId, acctName) }
-                }
-            },
-            onDeleteAccount = { acctName ->
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) { NativeBridge.fmDeleteRemote(acctName) }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        showMessage("Disconnected $acctName")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Failed to remove account" })
-                    }
-                }
-            },
-            onAddAccount = {
-                showAccountSwitcher = false
-                addAccountRequest = AddAccountLaunchRequest(
-                    tab = AddAccountTab.CONFIGURE,
-                    providerId = activeProviderType,
-                    subProvider = state.activeSubProvider
-                )
-            },
-            onImportExportConf = {
-                showAccountSwitcher = false
-                addAccountRequest = AddAccountLaunchRequest(
-                    tab = AddAccountTab.RCLONE_CONF,
-                    providerId = activeProviderType
-                )
-            },
-            onDismiss = { showAccountSwitcher = false }
-        )
-    }
-
-    if (showFabSheet) {
-        val fabSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showFabSheet = false },
-            sheetState = fabSheetState,
-            containerColor = MaterialTheme.colorScheme.surface
-        ) {
+        ) { innerPadding ->
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 24.dp)
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .statusBarsPadding()
             ) {
-                Text(
-                    text = "File Actions",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.fm_upload_files)) },
-                    supportingContent = { Text("Pick local files via Android SAF to upload here") },
-                    leadingContent = {
-                        Icon(
-                            Icons.Rounded.UploadFile,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                FmTopBar(
+                    providerType = uiState.activeProviderType,
+                    providerName = uiState.activeProviderName,
+                    accountLabel = if (uiState.activeWindow?.needsAccountSetup == true) {
+                        "Add Account"
+                    } else {
+                        uiState.activeAccountName.ifBlank { "Account" }
                     },
-                    modifier = Modifier
-                        .clickable {
-                            showFabSheet = false
-                            uploadFilesLauncher.launch(arrayOf("*/*"))
-                        }
-                        .testTag("fm_action_upload_files")
+                    needsSetup = uiState.activeWindow?.needsAccountSetup == true,
+                    accountCount = uiState.snapshot.accountsForActiveProvider.size,
+                    providerCount = uiState.snapshot.providerCount,
+                    onOpenAccounts = { controller.openOverlay(FmOverlayState.AccountSwitcher) },
+                    onOpenProviders = { controller.openOverlay(FmOverlayState.ProviderCatalog) }
                 )
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.fm_new_folder)) },
-                    supportingContent = { Text("Create a subfolder in the current directory") },
-                    leadingContent = {
-                        Icon(
-                            Icons.Rounded.CreateNewFolder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    },
-                    modifier = Modifier
-                        .clickable {
-                            showFabSheet = false
-                            showCreateFolderDialog = true
-                        }
-                        .testTag("fm_action_new_folder")
+
+                FmWindowStrip(
+                    windows = uiState.snapshot.windows,
+                    activeWindowId = uiState.activeWindowId,
+                    onSwitchWindow = controller::switchWindow,
+                    onCloseWindow = controller::closeWindow,
+                    onCreateWindow = controller::createWindow
                 )
-                clipboardSelection?.let { clip ->
-                    ListItem(
-                        headlineContent = {
-                            Text(
-                                if (clip.mode == "move") {
-                                    "Move ${clip.items.size} Staged Item(s) Here"
-                                } else {
-                                    "Paste ${clip.items.size} Staged Item(s) Here"
-                                }
-                            )
+
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+
+                if (uiState.isMultiSelect) {
+                    FmSelectionBar(
+                        selectedCount = uiState.selectedPaths.size,
+                        allSelected = uiState.entries.isNotEmpty &&
+                            uiState.selectedPaths.size == uiState.entries.size,
+                        onClear = controller::clearSelection,
+                        onToggleSelectAll = controller::toggleSelectAll,
+                        onDownload = {
+                            controller.startQuickDownload(context, controller.selectedEntries().items)
                         },
-                        leadingContent = {
-                            Icon(
-                                Icons.Rounded.ContentPaste,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary
-                            )
+                        onCopy = {
+                            controller.openOverlay(FmOverlayState.CopyMove("copy", controller.selectedEntries()))
                         },
-                        modifier = Modifier
-                            .clickable {
-                                showFabSheet = false
-                                val dstRemote = if (activeProviderType == "local") "device" else activeAccountName
-                                val dstDir = activeWindow?.currentPath.orEmpty()
-                                scope.launch {
-                                    val raw = withContext(Dispatchers.IO) {
-                                        NativeBridge.fmStartTransfer(
-                                            mode = clip.mode,
-                                            srcRemote = clip.srcRemote,
-                                            srcPathsJson = buildEntriesTransferJson(clip.items),
-                                            dstRemote = dstRemote,
-                                            dstDirPath = dstDir
-                                        )
-                                    }
-                                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                                    if (obj?.optBoolean("ok", false) == true) {
-                                        clipboardSelection = null
-                                        showMessage("Transfer started")
-                                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                                    } else {
-                                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Transfer failed" })
-                                    }
+                        onMove = {
+                            controller.openOverlay(FmOverlayState.CopyMove("move", controller.selectedEntries()))
+                        },
+                        onRename = if (uiState.selectedPaths.size == 1) {
+                            {
+                                controller.selectedEntries().firstOrNull()?.let {
+                                    controller.openConfirmDialog(FmConfirmDialogState.Rename(it))
                                 }
                             }
-                            .testTag("fm_action_paste_here")
+                        } else {
+                            null
+                        },
+                        onDelete = {
+                            controller.openConfirmDialog(FmConfirmDialogState.Delete(controller.selectedEntries()))
+                        }
+                    )
+                } else {
+                    FmPathAndControlsBar(
+                        providerType = uiState.activeProviderType,
+                        currentPath = uiState.activeWindow?.currentPath.orEmpty(),
+                        canGoBack = uiState.canGoBackInWindow,
+                        quota = uiState.quota,
+                        viewLayout = uiState.snapshot.prefs.viewLayout,
+                        searchExpanded = uiState.searchExpanded,
+                        canEmptyTrash = uiState.activeProviderType != "local" &&
+                            uiState.activeWindow?.needsAccountSetup == false,
+                        onBack = controller::navigateBack,
+                        onNavigatePath = controller::navigate,
+                        onToggleSearch = controller::toggleSearchBar,
+                        onOpenSortLayout = { controller.openOverlay(FmOverlayState.SortAndLayout) },
+                        onRefresh = { controller.refresh(showSpinner = true) },
+                        onEmptyTrash = { controller.openConfirmDialog(FmConfirmDialogState.EmptyTrash) },
+                        onOpenConf = {
+                            controller.openOverlay(
+                                FmOverlayState.AddAccount(AddAccountTab.RCLONE_CONF, uiState.activeProviderType)
+                            )
+                        },
+                        onOpenStorageSettings = openAllFilesSettings
                     )
                 }
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.fm_add_account)) },
-                    supportingContent = { Text("Connect a cloud storage remote or import rclone.conf") },
-                    leadingContent = {
-                        Icon(
-                            Icons.Rounded.PersonAdd,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    modifier = Modifier
-                        .clickable {
-                            showFabSheet = false
-                            addAccountRequest = AddAccountLaunchRequest(
-                                tab = AddAccountTab.CONFIGURE,
-                                providerId = activeProviderType,
-                                subProvider = state.activeSubProvider
-                            )
-                        }
-                        .testTag("fm_action_add_account")
+
+                FmSearchInlineBar(
+                    visible = uiState.searchExpanded && !uiState.isMultiSelect,
+                    query = uiState.searchInput,
+                    onQueryChange = controller::onSearchInputChanged,
+                    onClose = controller::closeSearchBar
                 )
+
+                FmClipboardBanner(
+                    clipboard = uiState.clipboard,
+                    onPasteHere = controller::pasteClipboardHere,
+                    onClear = controller::clearClipboard
+                )
+
+                FmTransferBanner(
+                    activeTransfers = uiState.snapshot.activeTransfers,
+                    onCancelTransfer = controller::cancelTransfer
+                )
+
+                if (uiState.activeProviderType == "local" && !uiState.hasLocalAllFilesAccess) {
+                    FmLocalAccessBanner(onGrantClick = openAllFilesSettings)
+                }
+
+                if (uiState.activeWindow?.isLoading == true && !uiState.isRefreshing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                    )
+                }
+
+                val errMsg = uiState.activeWindow?.errorMessage.orEmpty()
+                if (errMsg.isNotBlank()) {
+                    FmInlineErrorBanner(message = errMsg)
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    FmMainBody(
+                        uiState = uiState,
+                        controller = controller,
+                        onUploadFiles = openUploadPicker
+                    )
+                }
             }
         }
-    }
 
-    if (showCreateFolderDialog) {
-        CreateFolderDialog(
-            onConfirm = { name ->
-                showCreateFolderDialog = false
-                if (activeWindowId.isBlank()) return@CreateFolderDialog
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) {
-                        NativeBridge.fmCreateFolder(activeWindowId, name)
-                    }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        showMessage("Created folder \"$name\"")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Failed to create folder" })
-                    }
-                }
-            },
-            onDismiss = { showCreateFolderDialog = false }
+        // In-Window Overlays (zero ModalBottomSheet / zero extra Android Window)
+        FmOverlaysHost(
+            uiState = uiState,
+            fmStateVersion = fmStateVersion,
+            controller = controller,
+            onOpenUrlInBrowser = onOpenUrlInBrowser,
+            onUploadFiles = openUploadPicker,
+            onDownloadToFolder = openDownloadFolderPicker
         )
     }
 
-    renameTarget?.let { entry ->
-        RenameEntryDialog(
-            entry = entry,
-            onConfirm = { newName ->
-                renameTarget = null
-                selectedPaths = emptySet()
-                if (activeWindowId.isBlank()) return@RenameEntryDialog
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) {
-                        NativeBridge.fmRenameEntry(activeWindowId, entry.path, newName, entry.isDir)
-                    }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        showMessage("Renamed to \"$newName\"")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Rename failed" })
-                    }
-                }
-            },
-            onDismiss = { renameTarget = null }
-        )
-    }
+    FmConfirmDialogsHost(
+        dialog = uiState.confirmDialog,
+        activeAccountName = uiState.activeAccountName,
+        controller = controller
+    )
+}
 
-    deleteTargets?.let { items ->
-        DeleteConfirmDialog(
-            items = items,
-            onConfirm = {
-                deleteTargets = null
-                selectedPaths = emptySet()
-                if (activeWindowId.isBlank()) return@DeleteConfirmDialog
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) {
-                        NativeBridge.fmDeleteEntries(activeWindowId, buildEntriesTransferJson(items))
-                    }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        val deleted = obj.optInt("deleted", items.size)
-                        showMessage("Deleted $deleted item(s)")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Delete failed" })
-                    }
-                }
-            },
-            onDismiss = { deleteTargets = null }
+/**
+ * Compact 48dp Top Bar: Left = Account Switcher pill, Right = Cloud Provider pill.
+ */
+@Composable
+private fun FmTopBar(
+    providerType: String,
+    providerName: String,
+    accountLabel: String,
+    needsSetup: Boolean,
+    accountCount: Int,
+    providerCount: Int,
+    onOpenAccounts: () -> Unit,
+    onOpenProviders: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FmSelectorPill(
+            icon = if (providerType == "local") providerDisplayIcon("local") else Icons.Rounded.FolderShared,
+            label = accountLabel,
+            badgeText = if (accountCount > 1) "$accountCount" else null,
+            contentDescription = stringResource(R.string.fm_switch_account_cd),
+            highlighted = needsSetup,
+            onClick = onOpenAccounts,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("fm_account_switcher_chip")
         )
-    }
 
-    if (showEmptyTrashDialog) {
-        EmptyTrashConfirmDialog(
-            accountName = activeAccountName,
-            onConfirm = {
-                showEmptyTrashDialog = false
-                if (activeWindowId.isBlank()) return@EmptyTrashConfirmDialog
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) {
-                        NativeBridge.fmEmptyTrash(activeWindowId)
-                    }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        showMessage("Trash emptied for $activeAccountName")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Empty trash not supported" })
-                    }
-                }
-            },
-            onDismiss = { showEmptyTrashDialog = false }
-        )
-    }
-
-    copyMoveRequest?.let { (mode, items) ->
-        val srcRemote = if (activeProviderType == "local") "device" else activeAccountName
-        CopyMoveDestinationSheet(
-            mode = mode,
-            itemCount = items.size,
-            windows = state.windows,
-            allAccounts = state.allAccounts,
-            providers = state.providers,
-            onConfirm = { dstRemote, dstDirPath ->
-                copyMoveRequest = null
-                selectedPaths = emptySet()
-                scope.launch {
-                    val raw = withContext(Dispatchers.IO) {
-                        NativeBridge.fmStartTransfer(
-                            mode = mode,
-                            srcRemote = srcRemote,
-                            srcPathsJson = buildEntriesTransferJson(items),
-                            dstRemote = dstRemote,
-                            dstDirPath = dstDirPath
-                        )
-                    }
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    if (obj?.optBoolean("ok", false) == true) {
-                        showMessage("Started $mode of ${items.size} item(s) to $dstRemote")
-                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                    } else {
-                        showMessage(obj?.optString("error").orEmpty().ifBlank { "Transfer failed to start" })
-                    }
-                }
-            },
-            onStageClipboard = {
-                clipboardSelection = FmClipboardSelection(
-                    mode = mode,
-                    srcRemote = srcRemote,
-                    srcProviderType = activeProviderType,
-                    items = items
-                )
-                copyMoveRequest = null
-                selectedPaths = emptySet()
-                showMessage("Navigate to any folder or window and tap ${if (mode == "move") "Move Here" else "Paste Here"}")
-            },
-            onDismiss = { copyMoveRequest = null }
-        )
-    }
-
-    propertiesTarget?.let { entry ->
-        EntryPropertiesSheet(
-            entry = entry,
-            providerName = activeProviderName,
-            accountName = activeAccountName,
-            onCopyPath = {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("Path", entry.path))
-                showMessage("Path copied")
-            },
-            onShareLink = if (activeProviderType != "local") {
-                {
-                    propertiesTarget = null
-                    requestShareLink(entry)
-                }
-            } else {
-                null
-            },
-            onDismiss = { propertiesTarget = null }
+        FmSelectorPill(
+            icon = providerDisplayIcon(providerType),
+            label = providerName,
+            badgeText = if (providerCount > 1) "$providerCount" else null,
+            contentDescription = stringResource(R.string.fm_switch_provider_cd),
+            highlighted = false,
+            onClick = onOpenProviders,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("fm_provider_switcher_chip")
         )
     }
 }
 
-private data class FmItemCallbacks(
-    val onDownload: (FmFileEntryUi) -> Unit,
-    val onDownloadToFolder: (FmFileEntryUi) -> Unit,
-    val onCopy: (FmFileEntryUi) -> Unit,
-    val onMove: (FmFileEntryUi) -> Unit,
-    val onRename: (FmFileEntryUi) -> Unit,
-    val onShareLink: ((FmFileEntryUi) -> Unit)?,
-    val onProperties: (FmFileEntryUi) -> Unit,
-    val onDelete: (FmFileEntryUi) -> Unit
-)
-
 @Composable
-private fun CompactTopSelectorChip(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+private fun FmSelectorPill(
+    icon: ImageVector,
     label: String,
     badgeText: String?,
     contentDescription: String,
@@ -1433,166 +461,204 @@ private fun CompactTopSelectorChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        color = if (highlighted) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
-        shape = RoundedCornerShape(12.dp),
+    val colors = MaterialTheme.colorScheme
+    Row(
         modifier = modifier
-            .height(38.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(36.dp)
+            .clip(TopPillShape)
+            .background(
+                if (highlighted) colors.primaryContainer.copy(alpha = 0.72f)
+                else colors.surfaceContainerHigh
+            )
             .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp)
-            )
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = colors.primary,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (!badgeText.isNullOrBlank()) {
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
+                text = badgeText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.onPrimaryContainer,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.primaryContainer)
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
             )
-            if (!badgeText.isNullOrBlank()) {
-                Text(
-                    text = badgeText,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer)
-                        .padding(horizontal = 5.dp, vertical = 1.dp)
+        }
+        Icon(
+            imageVector = Icons.Rounded.ArrowDropDown,
+            contentDescription = null,
+            tint = colors.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+/**
+ * Compact 36dp Multi-Window Strip with active tab highlight, × close, and + new window button.
+ */
+@Composable
+private fun FmWindowStrip(
+    windows: StableList<FmWindowUi>,
+    activeWindowId: String,
+    onSwitchWindow: (String) -> Unit,
+    onCloseWindow: (String) -> Unit,
+    onCreateWindow: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+            .background(colors.surface)
+            .padding(start = 10.dp, end = 6.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(
+                items = windows.items,
+                key = { it.windowId },
+                contentType = { "window_tab" }
+            ) { win ->
+                FmWindowChip(
+                    window = win,
+                    selected = win.windowId == activeWindowId,
+                    showClose = windows.size > 1,
+                    onSelect = onSwitchWindow,
+                    onClose = onCloseWindow
                 )
             }
+        }
+
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(WindowChipShape)
+                .background(colors.primaryContainer)
+                .clickable(onClick = onCreateWindow)
+                .testTag("fm_new_window_button"),
+            contentAlignment = Alignment.Center
+        ) {
             Icon(
-                imageVector = Icons.Rounded.ArrowDropDown,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
+                imageVector = Icons.Rounded.Add,
+                contentDescription = stringResource(R.string.fm_new_window_cd),
+                tint = colors.onPrimaryContainer,
+                modifier = Modifier.size(17.dp)
             )
         }
     }
 }
 
 @Composable
-private fun CompactWindowChip(
+private fun FmWindowChip(
     window: FmWindowUi,
-    folderLabel: String,
     selected: Boolean,
     showClose: Boolean,
-    onSelect: () -> Unit,
-    onClose: () -> Unit
+    onSelect: (String) -> Unit,
+    onClose: (String) -> Unit
 ) {
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
-    }
-    val fg = if (selected) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val colors = MaterialTheme.colorScheme
+    val bg = if (selected) colors.primaryContainer else colors.surfaceContainerLow
+    val fg = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
 
-    Surface(
-        color = bg,
-        shape = RoundedCornerShape(10.dp),
+    Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(30.dp)
+            .clip(WindowChipShape)
+            .background(bg)
             .border(
                 width = 0.75.dp,
-                color = if (selected) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                },
-                shape = RoundedCornerShape(10.dp)
+                color = if (selected) colors.primary.copy(alpha = 0.6f)
+                else colors.outlineVariant.copy(alpha = 0.45f),
+                shape = WindowChipShape
             )
-            .clickable(onClick = onSelect)
-            .testTag("fm_window_tab_${window.windowId}")
+            .clickable { onSelect(window.windowId) }
+            .padding(start = 8.dp, end = if (showClose) 3.dp else 9.dp)
+            .testTag("fm_window_tab_${window.windowId}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(
-                start = 8.dp,
-                end = if (showClose) 4.dp else 10.dp
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Icon(
-                imageVector = providerDisplayIcon(window.providerType),
-                contentDescription = null,
-                tint = if (selected) MaterialTheme.colorScheme.primary else fg,
-                modifier = Modifier.size(14.dp)
-            )
-            Text(
-                text = "${window.accountName.ifBlank { window.providerType }} • $folderLabel",
-                color = fg,
-                fontSize = 11.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 148.dp)
-            )
-            if (showClose) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClose)
-                        .testTag("fm_close_window_${window.windowId}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = stringResource(R.string.fm_close_window_cd),
-                        tint = fg,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
+        Icon(
+            imageVector = providerDisplayIcon(window.providerType),
+            contentDescription = null,
+            tint = if (selected) colors.primary else fg,
+            modifier = Modifier.size(13.dp)
+        )
+        Text(
+            text = "${window.accountName.ifBlank { window.providerType }} • ${window.folderLabel}",
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 144.dp)
+        )
+        if (showClose) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .clickable { onClose(window.windowId) }
+                    .testTag("fm_close_window_${window.windowId}"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.fm_close_window_cd),
+                    tint = fg,
+                    modifier = Modifier.size(12.dp)
+                )
             }
         }
     }
 }
 
+/**
+ * Compact Path Breadcrumbs + Controls + Optional Quota Bar.
+ * Uses a single fast in-window `FmSortLayoutOverlay` instead of nested DropdownMenus.
+ */
 @Composable
-private fun CompactControlsAndPathBar(
+private fun FmPathAndControlsBar(
     providerType: String,
     currentPath: String,
     canGoBack: Boolean,
     quota: FmQuotaUi,
-    prefs: FmPrefsUi,
+    viewLayout: String,
     searchExpanded: Boolean,
-    layoutMenuExpanded: Boolean,
-    sortMenuExpanded: Boolean,
-    overflowMenuExpanded: Boolean,
+    canEmptyTrash: Boolean,
     onBack: () -> Unit,
     onNavigatePath: (String) -> Unit,
     onToggleSearch: () -> Unit,
-    onLayoutMenuToggle: (Boolean) -> Unit,
-    onSortMenuToggle: (Boolean) -> Unit,
-    onOverflowMenuToggle: (Boolean) -> Unit,
-    onUpdateViewPrefs: (String, String, Boolean, Boolean, Boolean) -> Unit,
+    onOpenSortLayout: () -> Unit,
     onRefresh: () -> Unit,
-    onEmptyTrash: (() -> Unit)?,
+    onEmptyTrash: () -> Unit,
     onOpenConf: () -> Unit,
-    onOpenStorageSettings: (() -> Unit)?
+    onOpenStorageSettings: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
+    var overflowExpanded by remember { mutableStateOf(false) }
     val breadcrumbs = remember(providerType, currentPath) {
         buildBreadcrumbs(providerType, currentPath)
     }
@@ -1600,9 +666,8 @@ private fun CompactControlsAndPathBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .background(colors.surfaceContainerLowest)
     ) {
-        // Row A: Back + Clickable Breadcrumbs + Inline Action Icons
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1623,7 +688,6 @@ private fun CompactControlsAndPathBar(
                 )
             }
 
-            // Clickable breadcrumb strip
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -1636,11 +700,7 @@ private fun CompactControlsAndPathBar(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isLast) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        color = if (isLast) colors.onSurface else colors.onSurfaceVariant,
                         maxLines = 1,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -1651,14 +711,13 @@ private fun CompactControlsAndPathBar(
                         Icon(
                             imageVector = Icons.Rounded.ChevronRight,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            tint = colors.onSurfaceVariant.copy(alpha = 0.6f),
                             modifier = Modifier.size(14.dp)
                         )
                     }
                 }
             }
 
-            // Search toggle
             IconButton(
                 onClick = onToggleSearch,
                 modifier = Modifier
@@ -1668,196 +727,30 @@ private fun CompactControlsAndPathBar(
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = stringResource(R.string.fm_search_cd),
-                    tint = if (searchExpanded) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                    tint = if (searchExpanded) colors.primary else colors.onSurfaceVariant,
                     modifier = Modifier.size(18.dp)
                 )
             }
 
-            // View / Layout Menu
-            Box {
-                IconButton(
-                    onClick = { onLayoutMenuToggle(true) },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("fm_layout_menu_button")
-                ) {
-                    Icon(
-                        imageVector = when (prefs.viewLayout) {
-                            "compact_list" -> Icons.AutoMirrored.Rounded.ViewList
-                            "grid_2" -> Icons.Rounded.GridView
-                            "grid_3" -> Icons.Rounded.ViewModule
-                            else -> Icons.Rounded.ViewAgenda
-                        },
-                        contentDescription = stringResource(R.string.fm_view_layout_cd),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = layoutMenuExpanded,
-                    onDismissRequest = { onLayoutMenuToggle(false) }
-                ) {
-                    val layoutOptions = listOf(
-                        "compact_list" to "Compact List",
-                        "detailed_list" to "Detailed List",
-                        "grid_2" to "Grid (2 Columns)",
-                        "grid_3" to "Grid (3 Columns)"
-                    )
-                    layoutOptions.forEach { (id, title) ->
-                        DropdownMenuItem(
-                            text = { Text(title) },
-                            trailingIcon = if (prefs.viewLayout == id) {
-                                {
-                                    Icon(
-                                        Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            onClick = {
-                                onLayoutMenuToggle(false)
-                                onUpdateViewPrefs(
-                                    id,
-                                    prefs.sortField,
-                                    prefs.sortAsc,
-                                    prefs.foldersFirst,
-                                    prefs.showHidden
-                                )
-                            }
-                        )
-                    }
-                }
+            IconButton(
+                onClick = onOpenSortLayout,
+                modifier = Modifier
+                    .size(36.dp)
+                    .testTag("fm_layout_menu_button")
+            ) {
+                Icon(
+                    imageVector = when (viewLayout) {
+                        "compact_list" -> Icons.AutoMirrored.Rounded.ViewList
+                        "grid_2" -> Icons.Rounded.GridView
+                        "grid_3" -> Icons.Rounded.ViewModule
+                        else -> Icons.AutoMirrored.Rounded.Sort
+                    },
+                    contentDescription = stringResource(R.string.fm_view_layout_cd),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
             }
 
-            // Sort By Menu
-            Box {
-                IconButton(
-                    onClick = { onSortMenuToggle(true) },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("fm_sort_menu_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Sort,
-                        contentDescription = stringResource(R.string.fm_sort_by_cd),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = sortMenuExpanded,
-                    onDismissRequest = { onSortMenuToggle(false) }
-                ) {
-                    val sortFields = listOf(
-                        "name" to "Name",
-                        "size" to "Size",
-                        "date" to "Date Modified",
-                        "type" to "File Type"
-                    )
-                    sortFields.forEach { (field, title) ->
-                        val active = prefs.sortField == field
-                        DropdownMenuItem(
-                            text = { Text(title) },
-                            trailingIcon = if (active) {
-                                {
-                                    Icon(
-                                        imageVector = if (prefs.sortAsc) {
-                                            Icons.Rounded.ArrowUpward
-                                        } else {
-                                            Icons.Rounded.ArrowDownward
-                                        },
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            onClick = {
-                                onSortMenuToggle(false)
-                                val nextAsc = if (active) !prefs.sortAsc else prefs.sortAsc
-                                onUpdateViewPrefs(
-                                    prefs.viewLayout,
-                                    field,
-                                    nextAsc,
-                                    prefs.foldersFirst,
-                                    prefs.showHidden
-                                )
-                            }
-                        )
-                    }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text(if (prefs.sortAsc) "Order: Ascending" else "Order: Descending") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (prefs.sortAsc) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        onClick = {
-                            onSortMenuToggle(false)
-                            onUpdateViewPrefs(
-                                prefs.viewLayout,
-                                prefs.sortField,
-                                !prefs.sortAsc,
-                                prefs.foldersFirst,
-                                prefs.showHidden
-                            )
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Folders First") },
-                        trailingIcon = {
-                            Checkbox(
-                                checked = prefs.foldersFirst,
-                                onCheckedChange = null
-                            )
-                        },
-                        onClick = {
-                            onSortMenuToggle(false)
-                            onUpdateViewPrefs(
-                                prefs.viewLayout,
-                                prefs.sortField,
-                                prefs.sortAsc,
-                                !prefs.foldersFirst,
-                                prefs.showHidden
-                            )
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Show Hidden Files") },
-                        trailingIcon = {
-                            Checkbox(
-                                checked = prefs.showHidden,
-                                onCheckedChange = null
-                            )
-                        },
-                        onClick = {
-                            onSortMenuToggle(false)
-                            onUpdateViewPrefs(
-                                prefs.viewLayout,
-                                prefs.sortField,
-                                prefs.sortAsc,
-                                prefs.foldersFirst,
-                                !prefs.showHidden
-                            )
-                        }
-                    )
-                }
-            }
-
-            // Refresh
             IconButton(
                 onClick = onRefresh,
                 modifier = Modifier
@@ -1867,15 +760,14 @@ private fun CompactControlsAndPathBar(
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = stringResource(R.string.fm_refresh_cd),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = colors.onSurfaceVariant,
                     modifier = Modifier.size(18.dp)
                 )
             }
 
-            // Overflow (Empty Trash, rclone.conf, Storage Settings)
             Box {
                 IconButton(
-                    onClick = { onOverflowMenuToggle(true) },
+                    onClick = { overflowExpanded = true },
                     modifier = Modifier
                         .size(36.dp)
                         .testTag("fm_more_options_button")
@@ -1883,22 +775,22 @@ private fun CompactControlsAndPathBar(
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
                         contentDescription = stringResource(R.string.fm_more_options_cd),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = colors.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
                 }
                 DropdownMenu(
-                    expanded = overflowMenuExpanded,
-                    onDismissRequest = { onOverflowMenuToggle(false) }
+                    expanded = overflowExpanded,
+                    onDismissRequest = { overflowExpanded = false }
                 ) {
-                    if (onEmptyTrash != null) {
+                    if (canEmptyTrash) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.fm_empty_trash)) },
                             leadingIcon = {
                                 Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                             },
                             onClick = {
-                                onOverflowMenuToggle(false)
+                                overflowExpanded = false
                                 onEmptyTrash()
                             }
                         )
@@ -1909,18 +801,18 @@ private fun CompactControlsAndPathBar(
                             Icon(Icons.Rounded.SettingsApplications, contentDescription = null, modifier = Modifier.size(18.dp))
                         },
                         onClick = {
-                            onOverflowMenuToggle(false)
+                            overflowExpanded = false
                             onOpenConf()
                         }
                     )
-                    if (onOpenStorageSettings != null) {
+                    if (providerType == "local") {
                         DropdownMenuItem(
                             text = { Text("All Files Access Settings") },
                             leadingIcon = {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             },
                             onClick = {
-                                onOverflowMenuToggle(false)
+                                overflowExpanded = false
                                 onOpenStorageSettings()
                             }
                         )
@@ -1929,7 +821,6 @@ private fun CompactControlsAndPathBar(
             }
         }
 
-        // Row B: Mini Storage Quota Bar (only when available)
         if (quota.available && quota.totalBytes > 0L) {
             val fraction = (quota.usedBytes.toFloat() / quota.totalBytes.toFloat()).coerceIn(0f, 1f)
             Row(
@@ -1949,7 +840,7 @@ private fun CompactControlsAndPathBar(
                 Text(
                     text = "${formatFmBytes(quota.usedBytes)} / ${formatFmBytes(quota.totalBytes)}",
                     fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = colors.onSurfaceVariant,
                     maxLines = 1
                 )
             }
@@ -1958,7 +849,7 @@ private fun CompactControlsAndPathBar(
 }
 
 @Composable
-private fun MultiSelectActionBar(
+private fun FmSelectionBar(
     selectedCount: Int,
     allSelected: Boolean,
     onClear: () -> Unit,
@@ -1969,222 +860,438 @@ private fun MultiSelectActionBar(
     onRename: (() -> Unit)?,
     onDelete: () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+    val colors = MaterialTheme.colorScheme
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("fm_multiselect_bar")
+            .background(colors.primaryContainer.copy(alpha = 0.65f))
+            .padding(horizontal = 4.dp, vertical = 3.dp)
+            .testTag("fm_multiselect_bar"),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        IconButton(onClick = onClear, modifier = Modifier.size(38.dp)) {
+            Icon(Icons.Rounded.Close, contentDescription = "Exit multi-select", modifier = Modifier.size(20.dp))
+        }
+        Text(
+            text = "$selectedCount selected",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(
+            onClick = onToggleSelectAll,
+            modifier = Modifier.size(38.dp).testTag("fm_ms_select_all")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SelectAll,
+                contentDescription = if (allSelected) "Deselect all" else "Select all",
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        IconButton(
+            onClick = onDownload,
+            modifier = Modifier.size(38.dp).testTag("fm_ms_download")
+        ) {
+            Icon(Icons.Rounded.Download, contentDescription = "Download selected", modifier = Modifier.size(19.dp))
+        }
+        IconButton(
+            onClick = onCopy,
+            modifier = Modifier.size(38.dp).testTag("fm_ms_copy")
+        ) {
+            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy selected", modifier = Modifier.size(19.dp))
+        }
+        IconButton(
+            onClick = onMove,
+            modifier = Modifier.size(38.dp).testTag("fm_ms_move")
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "Move selected", modifier = Modifier.size(19.dp))
+        }
+        if (onRename != null) {
+            IconButton(
+                onClick = onRename,
+                modifier = Modifier.size(38.dp).testTag("fm_ms_rename")
+            ) {
+                Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "Rename selected", modifier = Modifier.size(19.dp))
+            }
+        }
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(38.dp).testTag("fm_ms_delete")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Delete,
+                contentDescription = "Delete selected",
+                tint = colors.error,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FmSearchInlineBar(
+    visible: Boolean,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    AnimatedVisibility(visible = visible) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .height(40.dp)
+                .clip(SearchBarShape)
+                .background(colors.surfaceContainerHigh)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            IconButton(onClick = onClear, modifier = Modifier.size(38.dp)) {
-                Icon(Icons.Rounded.Close, contentDescription = "Exit multi-select", modifier = Modifier.size(20.dp))
-            }
-            Text(
-                text = "$selectedCount selected",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f)
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(17.dp)
             )
-            IconButton(
-                onClick = onToggleSelectAll,
-                modifier = Modifier
-                    .size(38.dp)
-                    .testTag("fm_ms_select_all")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SelectAll,
-                    contentDescription = if (allSelected) "Deselect all" else "Select all",
-                    modifier = Modifier.size(19.dp)
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.fm_search_placeholder),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant.copy(alpha = 0.78f),
+                        maxLines = 1
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fm_search_input")
                 )
             }
-            IconButton(
-                onClick = onDownload,
+            Box(
                 modifier = Modifier
-                    .size(38.dp)
-                    .testTag("fm_ms_download")
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Download, contentDescription = "Download selected", modifier = Modifier.size(19.dp))
+                Icon(Icons.Rounded.Close, contentDescription = "Close search", modifier = Modifier.size(16.dp))
             }
-            IconButton(
-                onClick = onCopy,
+        }
+    }
+}
+
+@Composable
+private fun FmClipboardBanner(
+    clipboard: FmClipboardSelection?,
+    onPasteHere: () -> Unit,
+    onClear: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    AnimatedVisibility(visible = clipboard != null) {
+        clipboard?.let { clip ->
+            Row(
                 modifier = Modifier
-                    .size(38.dp)
-                    .testTag("fm_ms_copy")
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.secondaryContainer.copy(alpha = 0.55f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("fm_clipboard_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy selected", modifier = Modifier.size(19.dp))
-            }
-            IconButton(
-                onClick = onMove,
-                modifier = Modifier
-                    .size(38.dp)
-                    .testTag("fm_ms_move")
-            ) {
-                Icon(Icons.Rounded.DriveFileMove, contentDescription = "Move selected", modifier = Modifier.size(19.dp))
-            }
-            if (onRename != null) {
-                IconButton(
-                    onClick = onRename,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .testTag("fm_ms_rename")
+                Icon(
+                    imageVector = if (clip.mode == "move") {
+                        Icons.AutoMirrored.Rounded.DriveFileMove
+                    } else {
+                        Icons.Rounded.ContentPaste
+                    },
+                    contentDescription = null,
+                    tint = colors.secondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "${clip.items.size} item(s) ready to ${clip.mode}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onPasteHere,
+                    modifier = Modifier.testTag("fm_clipboard_paste_here")
                 ) {
-                    Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "Rename selected", modifier = Modifier.size(19.dp))
+                    Text(if (clip.mode == "move") "Move Here" else "Paste Here")
+                }
+                IconButton(onClick = onClear, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Clear clipboard", modifier = Modifier.size(16.dp))
                 }
             }
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier
-                    .size(38.dp)
-                    .testTag("fm_ms_delete")
+        }
+    }
+}
+
+@Composable
+private fun FmLocalAccessBanner(onGrantClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surfaceContainerHigh)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("fm_local_permission_banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.fm_local_access_title),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = stringResource(R.string.fm_local_access_body),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant
+            )
+        }
+        FilledTonalButton(
+            onClick = onGrantClick,
+            modifier = Modifier.testTag("fm_grant_all_files_button")
+        ) {
+            Text(stringResource(R.string.fm_local_access_action), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun FmInlineErrorBanner(message: String) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.errorContainer)
+            .padding(10.dp)
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onErrorContainer
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FmMainBody(
+    uiState: FmScreenUiState,
+    controller: FileManagerController,
+    onUploadFiles: () -> Unit
+) {
+    val win = uiState.activeWindow
+    val onOpenItemActions = remember(controller) {
+        { entry: FmFileEntryUi -> controller.openOverlay(FmOverlayState.ItemActions(entry)) }
+    }
+    val onRefresh = remember(controller) { { controller.refresh(showSpinner = true) } }
+
+    when {
+        win?.needsAccountSetup == true -> {
+            ConnectAccountEmptyState(
+                providerName = uiState.activeProviderName,
+                rcloneAvailable = uiState.snapshot.rcloneAvailable,
+                onAddAccount = {
+                    controller.openOverlay(
+                        FmOverlayState.AddAccount(
+                            tab = AddAccountTab.CONFIGURE,
+                            providerId = uiState.activeProviderType,
+                            subProvider = uiState.snapshot.activeSubProvider
+                        )
+                    )
+                },
+                onImportConf = {
+                    controller.openOverlay(
+                        FmOverlayState.AddAccount(
+                            tab = AddAccountTab.RCLONE_CONF,
+                            providerId = uiState.activeProviderType
+                        )
+                    )
+                },
+                onSwitchLocal = { controller.selectProvider("local") }
+            )
+        }
+
+        uiState.entries.isEmpty && win?.isLoading != true -> {
+            EmptyFolderState(
+                searchActive = uiState.searchInput.isNotBlank(),
+                onUpload = onUploadFiles,
+                onCreateFolder = { controller.openConfirmDialog(FmConfirmDialogState.CreateFolder) }
+            )
+        }
+
+        else -> {
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.fillMaxSize()
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Delete,
-                    contentDescription = "Delete selected",
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(19.dp)
-                )
+                when (val layout = uiState.snapshot.prefs.viewLayout) {
+                    "grid_2", "grid_3" -> {
+                        FmFileGrid(
+                            entries = uiState.entries,
+                            columns = if (layout == "grid_3") 3 else 2,
+                            selectedPaths = uiState.selectedPaths,
+                            isMultiSelect = uiState.isMultiSelect,
+                            onEntryClick = controller::onEntryClick,
+                            onEntryLongClick = controller::onEntryLongClick,
+                            onEntryMoreClick = onOpenItemActions
+                        )
+                    }
+
+                    else -> {
+                        FmFileList(
+                            entries = uiState.entries,
+                            compact = layout == "compact_list",
+                            selectedPaths = uiState.selectedPaths,
+                            isMultiSelect = uiState.isMultiSelect,
+                            onEntryClick = controller::onEntryClick,
+                            onEntryLongClick = controller::onEntryLongClick,
+                            onEntryMoreClick = onOpenItemActions
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+/**
+ * 120fps Flat File List (`compact_list` & `detailed_list`).
+ * Zero nested `Surface`/`Card`/shadows or per-row `DropdownMenu` state.
+ */
+@Composable
+private fun FmFileList(
+    entries: StableList<FmFileEntryUi>,
+    compact: Boolean,
+    selectedPaths: StableSet<String>,
+    isMultiSelect: Boolean,
+    onEntryClick: (FmFileEntryUi) -> Unit,
+    onEntryLongClick: (FmFileEntryUi) -> Unit,
+    onEntryMoreClick: (FmFileEntryUi) -> Unit
+) {
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag(if (compact) "fm_entries_compact_list" else "fm_entries_detailed_list"),
+        contentPadding = PaddingValues(bottom = 88.dp)
+    ) {
+        items(
+            items = entries.items,
+            key = { it.path },
+            contentType = { if (it.isDir) "dir_row" else "file_row" }
+        ) { entry ->
+            FmFileRow(
+                entry = entry,
+                compact = compact,
+                selected = entry.path in selectedPaths,
+                isMultiSelect = isMultiSelect,
+                onClick = onEntryClick,
+                onLongClick = onEntryLongClick,
+                onMoreClick = onEntryMoreClick
+            )
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = dividerColor,
+                modifier = Modifier.padding(start = if (compact) 44.dp else 64.dp, end = 12.dp)
+            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CompactFileRow(
+private fun FmFileRow(
     entry: FmFileEntryUi,
+    compact: Boolean,
     selected: Boolean,
     isMultiSelect: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    callbacks: FmItemCallbacks
+    onClick: (FmFileEntryUi) -> Unit,
+    onLongClick: (FmFileEntryUi) -> Unit,
+    onMoreClick: (FmFileEntryUi) -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
-    } else {
-        MaterialTheme.colorScheme.background
-    }
+    val colors = MaterialTheme.colorScheme
+    val (badgeBg, badgeTint) = fileKindColors(entry.fileKind, selected)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(bg)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .heightIn(min = if (compact) 46.dp else 58.dp)
+            .background(
+                if (selected) colors.primaryContainer.copy(alpha = 0.28f) else Color.Transparent
+            )
+            .combinedClickable(
+                onClick = { onClick(entry) },
+                onLongClick = { onLongClick(entry) }
+            )
+            .padding(
+                start = 12.dp,
+                end = 6.dp,
+                top = if (compact) 7.dp else 8.dp,
+                bottom = if (compact) 7.dp else 8.dp
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Icon(
-            imageVector = if (selected) Icons.Rounded.CheckCircle else fileEntryDisplayIcon(entry),
-            contentDescription = null,
-            tint = when {
-                selected -> MaterialTheme.colorScheme.primary
-                entry.isDir -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            modifier = Modifier.size(20.dp)
-        )
-        Text(
-            text = entry.name,
-            style = MaterialTheme.typography.bodyMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        if (!entry.isDir) {
-            Text(
-                text = formatFmBytes(entry.size),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+        if (compact) {
+            Icon(
+                imageVector = if (selected) Icons.Rounded.CheckCircle else fileKindDisplayIcon(entry.fileKind),
+                contentDescription = null,
+                tint = badgeTint,
+                modifier = Modifier.size(20.dp)
             )
-        }
-        if (!isMultiSelect) {
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = stringResource(R.string.fm_item_menu_cd),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                EntryOverflowMenu(
-                    entry = entry,
-                    expanded = menuExpanded,
-                    onDismiss = { menuExpanded = false },
-                    callbacks = callbacks
+            Text(
+                text = entry.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (!entry.isDir) {
+                Text(
+                    text = entry.formattedSize,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1
                 )
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun DetailedFileRow(
-    entry: FmFileEntryUi,
-    selected: Boolean,
-    isMultiSelect: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    callbacks: FmItemCallbacks
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    Surface(
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
         } else {
-            MaterialTheme.colorScheme.surface
-        },
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
             Box(
                 modifier = Modifier
                     .size(38.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(
-                        if (selected || entry.isDir) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        }
-                    ),
+                    .clip(EntryIconBadgeShape)
+                    .background(badgeBg),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (selected) Icons.Rounded.CheckCircle else fileEntryDisplayIcon(entry),
+                    imageVector = if (selected) Icons.Rounded.CheckCircle else fileKindDisplayIcon(entry.fileKind),
                     contentDescription = null,
-                    tint = if (selected || entry.isDir) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                    tint = badgeTint,
                     modifier = Modifier.size(20.dp)
                 )
             }
-
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(1.dp)
             ) {
                 Text(
                     text = entry.name,
@@ -2193,242 +1300,393 @@ private fun DetailedFileRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val subtitle = buildString {
-                    if (entry.isDir) {
-                        append("Folder")
-                    } else {
-                        append(formatFmBytes(entry.size))
-                    }
-                    if (entry.modTimeMs > 0L) {
-                        append(" • ")
-                        append(formatFmDate(entry.modTimeMs))
-                    }
-                }
                 Text(
-                    text = subtitle,
+                    text = entry.subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
 
-            if (!isMultiSelect) {
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = stringResource(R.string.fm_item_menu_cd),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    EntryOverflowMenu(
-                        entry = entry,
-                        expanded = menuExpanded,
-                        onDismiss = { menuExpanded = false },
-                        callbacks = callbacks
-                    )
-                }
+        if (!isMultiSelect) {
+            IconButton(
+                onClick = { onMoreClick(entry) },
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = stringResource(R.string.fm_item_menu_cd),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
             }
+        }
+    }
+}
+
+/**
+ * 120fps Flat File Grid (`grid_2` & `grid_3`).
+ * Zero nested `Surface` elevation or per-tile `DropdownMenu` state.
+ */
+@Composable
+private fun FmFileGrid(
+    entries: StableList<FmFileEntryUi>,
+    columns: Int,
+    selectedPaths: StableSet<String>,
+    isMultiSelect: Boolean,
+    onEntryClick: (FmFileEntryUi) -> Unit,
+    onEntryLongClick: (FmFileEntryUi) -> Unit,
+    onEntryMoreClick: (FmFileEntryUi) -> Unit
+) {
+    val compact = columns >= 3
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("fm_entries_grid_$columns"),
+        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 88.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(
+            items = entries.items,
+            key = { it.path },
+            contentType = { if (it.isDir) "dir_tile" else "file_tile" }
+        ) { entry ->
+            FmFileGridTile(
+                entry = entry,
+                compact = compact,
+                selected = entry.path in selectedPaths,
+                isMultiSelect = isMultiSelect,
+                onClick = onEntryClick,
+                onLongClick = onEntryLongClick,
+                onMoreClick = onEntryMoreClick
+            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FileGridTile(
+private fun FmFileGridTile(
     entry: FmFileEntryUi,
     compact: Boolean,
     selected: Boolean,
     isMultiSelect: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    callbacks: FmItemCallbacks
+    onClick: (FmFileEntryUi) -> Unit,
+    onLongClick: (FmFileEntryUi) -> Unit,
+    onMoreClick: (FmFileEntryUi) -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    Surface(
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        shape = RoundedCornerShape(14.dp),
+    val colors = MaterialTheme.colorScheme
+    val (badgeBg, badgeTint) = fileKindColors(entry.fileKind, selected)
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(GridTileShape)
+            .background(
+                if (selected) colors.primaryContainer.copy(alpha = 0.32f) else colors.surfaceContainerLow
+            )
             .border(
                 width = if (selected) 1.25.dp else 0.5.dp,
-                color = if (selected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                },
-                shape = RoundedCornerShape(14.dp)
+                color = if (selected) colors.primary else colors.outlineVariant.copy(alpha = 0.4f),
+                shape = GridTileShape
             )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .combinedClickable(
+                onClick = { onClick(entry) },
+                onLongClick = { onLongClick(entry) }
+            )
+            .padding(if (compact) 8.dp else 10.dp)
     ) {
-        Box(modifier = Modifier.padding(if (compact) 8.dp else 10.dp)) {
-            if (!isMultiSelect) {
-                Box(modifier = Modifier.align(Alignment.TopEnd)) {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.size(26.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = stringResource(R.string.fm_item_menu_cd),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    EntryOverflowMenu(
-                        entry = entry,
-                        expanded = menuExpanded,
-                        onDismiss = { menuExpanded = false },
-                        callbacks = callbacks
-                    )
-                }
-            }
-
-            Column(
+        if (!isMultiSelect) {
+            IconButton(
+                onClick = { onMoreClick(entry) },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = if (compact) 4.dp else 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                    .align(Alignment.TopEnd)
+                    .size(28.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(if (compact) 38.dp else 46.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (selected || entry.isDir) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            }
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (selected) Icons.Rounded.CheckCircle else fileEntryDisplayIcon(entry),
-                        contentDescription = null,
-                        tint = if (selected || entry.isDir) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(if (compact) 22.dp else 26.dp)
-                    )
-                }
-                Text(
-                    text = entry.name,
-                    style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (entry.isDir) "Folder" else formatFmBytes(entry.size),
-                    fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = stringResource(R.string.fm_item_menu_cd),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
                 )
             }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = if (compact) 4.dp else 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 38.dp else 44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(badgeBg),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (selected) Icons.Rounded.CheckCircle else fileKindDisplayIcon(entry.fileKind),
+                    contentDescription = null,
+                    tint = badgeTint,
+                    modifier = Modifier.size(if (compact) 21.dp else 24.dp)
+                )
+            }
+            Text(
+                text = entry.name,
+                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = entry.formattedSize,
+                fontSize = 10.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 1
+            )
         }
     }
 }
 
 @Composable
-private fun EntryOverflowMenu(
-    entry: FmFileEntryUi,
-    expanded: Boolean,
-    onDismiss: () -> Unit,
-    callbacks: FmItemCallbacks
+private fun fileKindColors(kind: FmFileKind, selected: Boolean): Pair<Color, Color> {
+    val colors = MaterialTheme.colorScheme
+    if (selected) return colors.primaryContainer to colors.primary
+    return when (kind) {
+        FmFileKind.FOLDER -> colors.primaryContainer.copy(alpha = 0.65f) to colors.primary
+        FmFileKind.IMAGE, FmFileKind.VIDEO -> colors.tertiaryContainer.copy(alpha = 0.65f) to colors.onTertiaryContainer
+        FmFileKind.AUDIO, FmFileKind.ARCHIVE -> colors.secondaryContainer.copy(alpha = 0.65f) to colors.onSecondaryContainer
+        FmFileKind.PDF -> colors.errorContainer.copy(alpha = 0.6f) to colors.error
+        else -> colors.surfaceContainerHigh to colors.onSurfaceVariant
+    }
+}
+
+@Composable
+private fun FmOverlaysHost(
+    uiState: FmScreenUiState,
+    fmStateVersion: Long,
+    controller: FileManagerController,
+    onOpenUrlInBrowser: ((String) -> Unit)?,
+    onUploadFiles: () -> Unit,
+    onDownloadToFolder: (List<FmFileEntryUi>) -> Unit
 ) {
-    DropdownMenu(
-        expanded = expanded,
-        onDismissRequest = onDismiss
-    ) {
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_download)) },
-            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onDownload(entry)
-            }
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_download_to_folder)) },
-            leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onDownloadToFolder(entry)
-            }
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_copy_to)) },
-            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onCopy(entry)
-            }
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_move_to)) },
-            leadingIcon = { Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onMove(entry)
-            }
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_rename)) },
-            leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onRename(entry)
-            }
-        )
-        if (callbacks.onShareLink != null) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.fm_share_link)) },
-                leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                onClick = {
-                    onDismiss()
-                    callbacks.onShareLink.invoke(entry)
-                }
+    val context = LocalContext.current
+
+    // Right-side Cloud Provider Drawer stays mounted so its cached catalog opens in 0ms
+    ProviderListViewPanel(
+        visible = uiState.overlay is FmOverlayState.ProviderCatalog,
+        activeProviderId = uiState.activeProviderType,
+        catalogRefreshKey = fmStateVersion,
+        onSelectConfiguredProvider = controller::selectProvider,
+        onConnectProvider = { providerId, subProvider ->
+            controller.openOverlay(
+                FmOverlayState.AddAccount(AddAccountTab.CONFIGURE, providerId, subProvider)
+            )
+        },
+        onImportRcloneConf = {
+            controller.openOverlay(
+                FmOverlayState.AddAccount(AddAccountTab.RCLONE_CONF, uiState.activeProviderType)
+            )
+        },
+        onDismiss = controller::closeOverlay,
+        modifier = Modifier.fillMaxSize()
+    )
+
+    when (val ov = uiState.overlay) {
+        FmOverlayState.None, FmOverlayState.ProviderCatalog -> Unit
+
+        FmOverlayState.AccountSwitcher -> {
+            FmAccountSwitcherOverlay(
+                providerName = uiState.activeProviderName,
+                providerType = uiState.activeProviderType,
+                activeAccountName = uiState.activeAccountName,
+                accountsForProvider = uiState.snapshot.accountsForActiveProvider,
+                onSelectAccount = controller::selectAccount,
+                onDeleteAccount = controller::deleteRemoteAccount,
+                onAddAccount = {
+                    controller.openOverlay(
+                        FmOverlayState.AddAccount(
+                            tab = AddAccountTab.CONFIGURE,
+                            providerId = uiState.activeProviderType,
+                            subProvider = uiState.snapshot.activeSubProvider
+                        )
+                    )
+                },
+                onImportExportConf = {
+                    controller.openOverlay(
+                        FmOverlayState.AddAccount(AddAccountTab.RCLONE_CONF, uiState.activeProviderType)
+                    )
+                },
+                onDismiss = controller::closeOverlay
             )
         }
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.fm_properties)) },
-            leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = {
-                onDismiss()
-                callbacks.onProperties(entry)
-            }
-        )
-        HorizontalDivider()
-        DropdownMenuItem(
-            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-            leadingIcon = {
-                Icon(
-                    Icons.Rounded.Delete,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(18.dp)
-                )
-            },
-            onClick = {
-                onDismiss()
-                callbacks.onDelete(entry)
-            }
-        )
+
+        FmOverlayState.SortAndLayout -> {
+            FmSortLayoutOverlay(
+                prefs = uiState.snapshot.prefs,
+                onUpdatePrefs = controller::updateViewPrefs,
+                onDismiss = controller::closeOverlay
+            )
+        }
+
+        FmOverlayState.FabActions -> {
+            FmFabActionsOverlay(
+                clipboard = uiState.clipboard,
+                onUploadFiles = {
+                    controller.closeOverlay()
+                    onUploadFiles()
+                },
+                onCreateFolder = {
+                    controller.closeOverlay()
+                    controller.openConfirmDialog(FmConfirmDialogState.CreateFolder)
+                },
+                onPasteHere = controller::pasteClipboardHere,
+                onAddAccount = {
+                    controller.openOverlay(
+                        FmOverlayState.AddAccount(
+                            tab = AddAccountTab.CONFIGURE,
+                            providerId = uiState.activeProviderType,
+                            subProvider = uiState.snapshot.activeSubProvider
+                        )
+                    )
+                },
+                onDismiss = controller::closeOverlay
+            )
+        }
+
+        is FmOverlayState.ItemActions -> {
+            val entry = ov.entry
+            FmItemActionsOverlay(
+                entry = entry,
+                canShareLink = uiState.activeProviderType != "local",
+                onDownload = { controller.startQuickDownload(context, listOf(entry)) },
+                onDownloadToFolder = {
+                    controller.closeOverlay()
+                    onDownloadToFolder(listOf(entry))
+                },
+                onCopy = {
+                    controller.openOverlay(FmOverlayState.CopyMove("copy", StableList(listOf(entry))))
+                },
+                onMove = {
+                    controller.openOverlay(FmOverlayState.CopyMove("move", StableList(listOf(entry))))
+                },
+                onRename = {
+                    controller.closeOverlay()
+                    controller.openConfirmDialog(FmConfirmDialogState.Rename(entry))
+                },
+                onShareLink = {
+                    controller.requestPublicLink(entry) { url ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Public Link", url))
+                    }
+                },
+                onProperties = { controller.openOverlay(FmOverlayState.Properties(entry)) },
+                onDelete = {
+                    controller.closeOverlay()
+                    controller.openConfirmDialog(FmConfirmDialogState.Delete(StableList(listOf(entry))))
+                },
+                onDismiss = controller::closeOverlay
+            )
+        }
+
+        is FmOverlayState.AddAccount -> {
+            AddCloudAccountDialog(
+                initialProviderId = ov.providerId,
+                initialSubProvider = ov.subProvider,
+                initialTab = ov.tab,
+                onOpenUrlInBrowser = onOpenUrlInBrowser,
+                onDismiss = controller::closeOverlay,
+                onAccountAdded = controller::onAccountConnected,
+                onConfImported = controller::onRcloneConfImported,
+                onMessage = controller::showMessage,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        is FmOverlayState.CopyMove -> {
+            CopyMoveDestinationOverlay(
+                mode = ov.mode,
+                itemCount = ov.items.size,
+                windows = uiState.snapshot.windows,
+                allAccounts = uiState.snapshot.allAccounts,
+                providers = uiState.snapshot.providers,
+                onConfirm = { dstRemote, dstDirPath ->
+                    controller.startCopyOrMove(ov.mode, ov.items, dstRemote, dstDirPath)
+                },
+                onStageClipboard = { controller.stageClipboard(ov.mode, ov.items) },
+                onDismiss = controller::closeOverlay
+            )
+        }
+
+        is FmOverlayState.Properties -> {
+            val entry = ov.entry
+            EntryPropertiesOverlay(
+                entry = entry,
+                providerName = uiState.activeProviderName,
+                accountName = uiState.activeAccountName,
+                onCopyPath = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Path", entry.path))
+                    controller.showMessage("Path copied")
+                },
+                onShareLink = if (uiState.activeProviderType != "local") {
+                    {
+                        controller.requestPublicLink(entry) { url ->
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Public Link", url))
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDismiss = controller::closeOverlay
+            )
+        }
+    }
+}
+
+@Composable
+private fun FmConfirmDialogsHost(
+    dialog: FmConfirmDialogState,
+    activeAccountName: String,
+    controller: FileManagerController
+) {
+    when (dialog) {
+        FmConfirmDialogState.None -> Unit
+        FmConfirmDialogState.CreateFolder -> {
+            CreateFolderDialog(
+                onConfirm = controller::createFolder,
+                onDismiss = controller::closeConfirmDialog
+            )
+        }
+        is FmConfirmDialogState.Rename -> {
+            RenameEntryDialog(
+                entry = dialog.entry,
+                onConfirm = { newName -> controller.renameEntry(dialog.entry, newName) },
+                onDismiss = controller::closeConfirmDialog
+            )
+        }
+        is FmConfirmDialogState.Delete -> {
+            DeleteConfirmDialog(
+                items = dialog.items,
+                onConfirm = { controller.deleteEntries(dialog.items) },
+                onDismiss = controller::closeConfirmDialog
+            )
+        }
+        FmConfirmDialogState.EmptyTrash -> {
+            EmptyTrashConfirmDialog(
+                accountName = activeAccountName,
+                onConfirm = controller::emptyTrash,
+                onDismiss = controller::closeConfirmDialog
+            )
+        }
     }
 }
 
@@ -2440,65 +1698,53 @@ private fun ConnectAccountEmptyState(
     onImportConf: () -> Unit,
     onSwitchLocal: () -> Unit
 ) {
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(24.dp),
-        contentAlignment = Alignment.Center
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(20.dp),
-            tonalElevation = 1.dp,
-            modifier = Modifier.widthIn(max = 420.dp)
+        Icon(
+            imageVector = Icons.Rounded.CloudOff,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(48.dp)
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = stringResource(R.string.fm_connect_account_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = if (rcloneAvailable) {
+                "Connect a $providerName account or import an rclone.conf file to browse and transfer files."
+            } else {
+                "Connect a $providerName account or import rclone.conf. Cloud engine initializes automatically on device builds with librclone.so."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        Button(
+            onClick = onAddAccount,
+            modifier = Modifier.testTag("fm_empty_add_account_button")
         ) {
-            Column(
-                modifier = Modifier.padding(22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = if (rcloneAvailable) Icons.Rounded.FolderShared else Icons.Rounded.CloudOff,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(40.dp)
-                )
-                Text(
-                    text = "Connect $providerName",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = if (rcloneAvailable) {
-                        stringResource(R.string.fm_connect_account_body)
-                    } else {
-                        "Connect credentials or import rclone.conf. Cloud operations require librclone.so built into the APK."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Button(
-                    onClick = onAddAccount,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("fm_empty_connect_account")
-                ) {
-                    Text("+ Connect $providerName Account")
-                }
-                OutlinedButton(
-                    onClick = onImportConf,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("fm_empty_import_conf")
-                ) {
-                    Text(stringResource(R.string.fm_import_export_conf))
-                }
-                TextButton(onClick = onSwitchLocal) {
-                    Text("Switch to Device Storage")
-                }
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Connect $providerName")
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onImportConf) {
+                Text("Import rclone.conf")
+            }
+            TextButton(onClick = onSwitchLocal) {
+                Text("Local Storage")
             }
         }
     }
@@ -2510,94 +1756,82 @@ private fun EmptyFolderState(
     onUpload: () -> Unit,
     onCreateFolder: () -> Unit
 ) {
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(24.dp),
-        contentAlignment = Alignment.Center
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.FolderOpen,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.size(44.dp)
-            )
-            Text(
-                text = if (searchActive) "No Matching Files" else stringResource(R.string.fm_empty_folder_title),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = if (searchActive) {
-                    "Try a different filter query in this folder."
-                } else {
-                    stringResource(R.string.fm_empty_folder_body)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-            if (!searchActive) {
-                Row(
-                    modifier = Modifier.padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(onClick = onUpload) {
-                        Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Upload")
-                    }
-                    OutlinedButton(onClick = onCreateFolder) {
-                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("New Folder")
-                    }
+        Icon(
+            imageVector = Icons.Rounded.FolderOpen,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            modifier = Modifier.size(46.dp)
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = if (searchActive) "No Matching Files" else stringResource(R.string.fm_empty_folder_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = if (searchActive) {
+                "Try a different search query or clear the filter."
+            } else {
+                stringResource(R.string.fm_empty_folder_body)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        if (!searchActive) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(onClick = onUpload) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Upload")
+                }
+                OutlinedButton(onClick = onCreateFolder) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("New Folder")
                 }
             }
         }
     }
 }
 
-/**
- * Pure display helper splitting a path string into clickable `(label, targetPath)` breadcrumb pairs.
- */
-private fun buildBreadcrumbs(providerType: String, rawPath: String): List<Pair<String, String>> {
+private fun buildBreadcrumbs(providerType: String, currentPath: String): List<Pair<String, String>> {
     if (providerType == "local") {
-        val clean = rawPath.trim().ifBlank { "/storage/emulated/0" }
-        val base = "/storage/emulated/0"
-        if (clean == base || clean.startsWith("$base/")) {
-            val rel = clean.removePrefix(base).trim('/')
-            val out = mutableListOf("Storage" to base)
-            if (rel.isNotEmpty()) {
-                var acc = base
-                rel.split('/').filter { it.isNotBlank() }.forEach { seg ->
-                    acc = "$acc/$seg"
-                    out.add(seg to acc)
-                }
-            }
-            return out
+        val norm = currentPath.trimEnd('/')
+        if (norm.isEmpty() || norm == "/" || norm == "/storage/emulated/0") {
+            return listOf("Device" to "/storage/emulated/0")
         }
-        val out = mutableListOf("/" to "/")
-        var acc = ""
-        clean.trim('/').split('/').filter { it.isNotBlank() }.forEach { seg ->
-            acc = "$acc/$seg"
-            out.add(seg to acc)
+        val rel = norm.removePrefix("/storage/emulated/0").trim('/')
+        if (rel.isEmpty()) return listOf("Device" to "/storage/emulated/0")
+        val parts = rel.split('/').filter { it.isNotEmpty() }
+        val result = ArrayList<Pair<String, String>>(parts.size + 1)
+        result.add("Device" to "/storage/emulated/0")
+        var acc = "/storage/emulated/0"
+        for (p in parts) {
+            acc = "$acc/$p"
+            result.add(p to acc)
         }
-        return out
-    } else {
-        val out = mutableListOf("Root" to "")
-        val clean = rawPath.trim().trim('/')
-        if (clean.isNotEmpty()) {
-            var acc = ""
-            clean.split('/').filter { it.isNotBlank() }.forEach { seg ->
-                acc = if (acc.isEmpty()) seg else "$acc/$seg"
-                out.add(seg to acc)
-            }
-        }
-        return out
+        return result
     }
+
+    val clean = currentPath.trim('/')
+    if (clean.isEmpty()) return listOf("Root" to "")
+    val parts = clean.split('/').filter { it.isNotEmpty() }
+    val result = ArrayList<Pair<String, String>>(parts.size + 1)
+    result.add("Root" to "")
+    var acc = ""
+    for (p in parts) {
+        acc = if (acc.isEmpty()) p else "$acc/$p"
+        result.add(p to acc)
+    }
+    return result
 }
