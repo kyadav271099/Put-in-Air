@@ -1202,22 +1202,20 @@ class WebViewHolder(private val appContext: Context) {
                     val resolvedPid = pickedFileId.trim().ifBlank {
                         NativeBridge.getLatestPickedFileMeta(resolvedWvid)?.id.orEmpty()
                     }
+                    val isLikelyRealUpload = resolvedPid.isNotBlank() || expectedTotalBytes >= 65_536L
+                    if (!isLikelyRealUpload) {
+                        return
+                    }
                     managed.lastActivityMs = System.currentTimeMillis()
                     if (!isDone && !isFailed) {
                         NativeBridge.markJsSessionStarting(resolvedWvid)
                     }
                     val logKey = "$resolvedWvid::${resolvedPid.ifBlank { realFileName }}"
-                    if (loggedObservedSessions.add(logKey)) {
-                        Log.i(
-                            UPLOAD_LOG_TAG,
-                            "js_upload_seen mode=external wvid=$resolvedWvid pickedFileId=$resolvedPid name=$realFileName body=$bodySize expected=$expectedTotalBytes singleShot=$isSingleShot url=${targetUrl.take(120)}"
-                        )
-                    }
                     if (isDone || isFailed) {
                         loggedObservedSessions.remove(logKey)
                     }
                     ioScope.launch {
-                        NativeBridge.reportExternalUploadProgress(
+                        val uploadId = NativeBridge.reportExternalUploadProgress(
                             webviewId = resolvedWvid,
                             pickedFileId = resolvedPid,
                             fileName = realFileName,
@@ -1229,9 +1227,17 @@ class WebViewHolder(private val appContext: Context) {
                             isDone = isDone,
                             isFailed = isFailed
                         )
-                        if (!isDone && !isFailed) {
-                            ensureActiveForBackgroundUpload()
-                            UploadForegroundService.ensureRunning(appContext)
+                        if (uploadId != null) {
+                            if (!isDone && !isFailed && loggedObservedSessions.add(logKey)) {
+                                Log.i(
+                                    UPLOAD_LOG_TAG,
+                                    "js_upload_seen mode=external wvid=$resolvedWvid pickedFileId=$resolvedPid name=$realFileName body=$bodySize expected=$expectedTotalBytes singleShot=$isSingleShot url=${targetUrl.take(120)}"
+                                )
+                            }
+                            if (!isDone && !isFailed && NativeBridge.getActiveUploadCount() > 0) {
+                                ensureActiveForBackgroundUpload()
+                                UploadForegroundService.ensureRunning(appContext)
+                            }
                         }
                     }
                 }

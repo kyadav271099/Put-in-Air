@@ -156,6 +156,13 @@ bool putair_has_active_js_session(const char* webview_id);
 int32_t putair_mark_webview_parked(const char* webview_id, bool is_parked);
 int32_t putair_set_screen_off(bool is_screen_off);
 char* putair_get_background_proof_json(void);
+uint32_t putair_get_active_upload_count(void);
+char* putair_get_notification_summary_json(void);
+char* putair_get_notification_summary_json_with_telemetry(
+    uint64_t cpp_live_bytes,
+    uint64_t cpp_total_bytes,
+    uint64_t cpp_speed_bps
+);
 int32_t putair_control_upload(const char* upload_id, int32_t action);
 int32_t putair_resume_after_captcha(const char* upload_id, const char* fresh_cookies);
 int32_t putair_set_tor_mode(int32_t enabled, const char* socks_host, uint16_t socks_port);

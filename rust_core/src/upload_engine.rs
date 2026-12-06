@@ -178,6 +178,37 @@ fn is_synthetic_fallback_name(name: &str) -> bool {
     is_generic_blob_name(&lower) || lower.contains("_upload_")
 }
 
+fn is_synthetic_bin_upload_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("_upload_") && lower.ends_with(".bin")
+}
+
+fn is_ignored_external_rpc_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const IGNORED_RPC_SUBSTRINGS: &[&str] = &[
+        "/web-grpc/",
+        "/grpc",
+        "grpc-web",
+        "prefetch",
+        "fetchconstants",
+        "streamassignments",
+        "ux_analytics",
+        "uxanalytics",
+        "marketing_tracker",
+        "marketingtracker",
+        "fingerprintjs",
+        "stormcrow",
+        "idletimeout",
+        "duckduckgo.com",
+        "braintreegateway",
+        "paypal.com/xoplatform",
+    ];
+    IGNORED_RPC_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
 /// Never exposes raw `"blob"` as a card title; prefers `real_file_name`, then non-generic
 /// `file_name`, and falls back to `<host>_upload_<timestamp>.bin`.
 fn sanitize_display_name(file_name: &str, real_file_name: &str, target_url: &str) -> String {
@@ -357,6 +388,39 @@ fn format_bytes_human(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+fn format_speed_human(bps: u64) -> String {
+    if bps == 0 {
+        return String::new();
+    }
+    format!("{}/s", format_bytes_human(bps))
+}
+
+fn format_eta_human(secs: u64) -> String {
+    if secs == 0 {
+        return String::new();
+    }
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_secs = secs % 60;
+    if hours > 0 {
+        format!("{}h {}m", hours, mins)
+    } else if mins > 0 {
+        format!("{}m {}s", mins, rem_secs)
+    } else {
+        format!("{}s", rem_secs)
+    }
+}
+
+fn truncate_display_name(name: &str, max_chars: usize) -> String {
+    let clean = name.trim();
+    let count = clean.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return clean.to_string();
+    }
+    let head: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", head)
 }
 
 #[derive(Clone)]
@@ -710,6 +774,8 @@ pub struct UploadEngine {
     parked_webviews: Arc<Mutex<HashSet<String>>>,
     /// True while Android display is off/locked (authoritative proof of screen-off transfer)
     screen_is_off: Arc<AtomicBool>,
+    /// Most recently completed upload file name for foreground service completion notification
+    last_completed_file_name: Arc<Mutex<String>>,
     /// Bounded FIFO fair concurrency semaphore capping simultaneous Direct chunk HTTP sockets to 6
     direct_chunk_semaphore: Arc<Semaphore>,
     /// Bounded FIFO fair concurrency semaphore capping simultaneous Tor chunk HTTP streams to 3
@@ -798,6 +864,7 @@ impl UploadEngine {
             webview_current_hosts: Arc::new(Mutex::new(HashMap::new())),
             parked_webviews: Arc::new(Mutex::new(HashSet::new())),
             screen_is_off: Arc::new(AtomicBool::new(false)),
+            last_completed_file_name: Arc::new(Mutex::new(String::new())),
             direct_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_DIRECT)),
             tor_chunk_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS_TOR)),
             client_pool: Mutex::new(HashMap::new()),
@@ -970,6 +1037,161 @@ impl UploadEngine {
             !pf.is_empty()
         };
         (self.telemetry_set_active_flags_cb)(active_count, has_pending_picked);
+    }
+
+    /// Returns the live number of active upload sessions tracked in Rust.
+    pub fn get_active_upload_count(&self) -> u32 {
+        self.sessions.lock().len() as u32
+    }
+
+    /// Formats the Android foreground notification progress summary entirely in Rust,
+    /// blending authoritative Rust session state with C++20 `TelemetryEngine` live EWMA
+    /// speed and in-flight byte telemetry.
+    pub fn get_notification_summary_json(&self) -> String {
+        self.get_notification_summary_json_with_telemetry(0, 0, 0)
+    }
+
+    pub fn get_notification_summary_json_with_telemetry(
+        &self,
+        cpp_live_bytes: u64,
+        cpp_total_bytes: u64,
+        cpp_speed_bps: u64,
+    ) -> String {
+        let last_completed = self.last_completed_file_name.lock().clone();
+        let active_sessions: Vec<Arc<UploadSessionState>> = {
+            let guard = self.sessions.lock();
+            guard.values().cloned().collect()
+        };
+
+        let active_count = active_sessions.len() as u32;
+        if active_count == 0 {
+            let payload = serde_json::json!({
+                "activeCount": 0u32,
+                "title": "put in air",
+                "text": "Finishing background transfer…",
+                "percent": 0i32,
+                "indeterminate": true,
+                "lastCompletedName": last_completed,
+                "primaryUploadId": ""
+            });
+            return payload.to_string();
+        }
+
+        let mut rust_uploaded: u64 = 0;
+        let mut rust_total: u64 = 0;
+        let mut rust_speed_bps: u64 = 0;
+        let mut primary_session: Option<Arc<UploadSessionState>> = None;
+        let mut primary_last_ts: i64 = -1;
+
+        for sess in &active_sessions {
+            let committed = sess.completed_bytes.load(Ordering::Acquire);
+            let in_flight: u64 = sess.in_flight_bytes.lock().values().copied().sum();
+            let expected = sess.expected_total_bytes.load(Ordering::Acquire);
+            let live = if expected > 0 {
+                committed.saturating_add(in_flight).min(expected)
+            } else {
+                committed.saturating_add(in_flight)
+            };
+            rust_uploaded = rust_uploaded.saturating_add(live);
+            rust_total = rust_total.saturating_add(expected.max(live));
+            let ewma = sess.speed_state.lock().ewma_bps.max(0.0) as u64;
+            rust_speed_bps = rust_speed_bps.saturating_add(ewma);
+
+            let ts = sess.last_chunk_timestamp_ms.load(Ordering::Acquire);
+            if primary_session.is_none() || ts >= primary_last_ts {
+                primary_last_ts = ts;
+                primary_session = Some(Arc::clone(sess));
+            }
+        }
+
+        let primary_id = primary_session
+            .as_ref()
+            .map(|s| s.upload_id.clone())
+            .unwrap_or_default();
+        let primary_name = if !primary_id.is_empty() {
+            self.db
+                .get_by_id(&primary_id)
+                .ok()
+                .flatten()
+                .map(|r| r.file_name)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "File upload".to_string())
+        } else {
+            "File upload".to_string()
+        };
+
+        let merged_total = rust_total.max(cpp_total_bytes);
+        let merged_uploaded = {
+            let raw = rust_uploaded.max(cpp_live_bytes);
+            if merged_total > 0 {
+                raw.min(merged_total)
+            } else {
+                raw
+            }
+        };
+        let merged_speed = if cpp_speed_bps > 0 {
+            cpp_speed_bps
+        } else {
+            rust_speed_bps
+        };
+
+        let indeterminate = merged_total == 0;
+        let percent: i32 = if merged_total > 0 {
+            ((merged_uploaded.saturating_mul(100)) / merged_total).min(100) as i32
+        } else {
+            0
+        };
+
+        let remaining = merged_total.saturating_sub(merged_uploaded);
+        let eta_sec = if merged_speed > 64 && remaining > 0 {
+            (remaining + merged_speed - 1) / merged_speed
+        } else {
+            0
+        };
+
+        let short_name = truncate_display_name(&primary_name, 42);
+        let title = if active_count == 1 {
+            format!("Uploading {}", short_name)
+        } else {
+            format!("Uploading {} files — {}", active_count, short_name)
+        };
+
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if !indeterminate {
+            parts.push(format!("{}%", percent));
+            parts.push(format!(
+                "{} / {}",
+                format_bytes_human(merged_uploaded),
+                format_bytes_human(merged_total)
+            ));
+        } else if merged_uploaded > 0 {
+            parts.push(format!("{} uploaded", format_bytes_human(merged_uploaded)));
+        } else {
+            parts.push("Starting upload…".to_string());
+        }
+        let speed_str = format_speed_human(merged_speed);
+        if !speed_str.is_empty() {
+            parts.push(speed_str);
+        }
+        let eta_str = format_eta_human(eta_sec);
+        if !eta_str.is_empty() {
+            parts.push(format!("ETA {}", eta_str));
+        }
+        if self.is_screen_off() {
+            parts.push("Screen-off active".to_string());
+        }
+
+        let text = parts.join(" • ");
+        let payload = serde_json::json!({
+            "activeCount": active_count,
+            "title": title,
+            "text": text,
+            "percent": percent,
+            "indeterminate": indeterminate,
+            "lastCompletedName": last_completed,
+            "primaryUploadId": primary_id
+        });
+        payload.to_string()
     }
 
     /// Resolves a fresh pending OS-picked file STRICTLY for the exact `webview_id`
@@ -1781,6 +2003,12 @@ impl UploadEngine {
         let now = HistoryDb::now_ms();
         let wvid = webview_id.trim().to_string();
         let clean_url = target_url.trim().to_string();
+
+        // Strict RPC / analytics gate: never create cards, heartbeats, or DB rows for gRPC/RPC pings.
+        if is_ignored_external_rpc_url(&clean_url) {
+            return Err("Ignored RPC or analytics endpoint".to_string());
+        }
+
         let root_domain = extract_root_domain(&clean_url);
         let picked_fallback = self.resolve_picked_file_fallback(&wvid, now);
 
@@ -1821,6 +2049,16 @@ impl UploadEngine {
             .max(picked_total)
             .max(body_size)
             .max(delta_bytes);
+
+        // Strict unpicked gate: reject unpicked small payloads (< 64 KB) or synthetic *_upload_*.bin (< 256 KB).
+        let is_synthetic_bin =
+            is_synthetic_bin_upload_name(&display_name) || is_synthetic_bin_upload_name(file_name);
+        if resolved_picked_file_id.is_empty()
+            && (expected_total < 65_536 || (is_synthetic_bin && expected_total < 262_144))
+        {
+            return Err("Ignored unpicked small or synthetic non-upload".to_string());
+        }
+
         let file_identity_key = build_file_identity_key(&wvid, &display_name, expected_total);
 
         if !wvid.is_empty() && !is_done && !is_failed {
@@ -3009,7 +3247,15 @@ impl UploadEngine {
         self.sync_native_active_flags();
     }
 
-    fn cleanup_session_maps(&self, session: &UploadSessionState, _is_completed: bool) {
+    fn cleanup_session_maps(&self, session: &UploadSessionState, is_completed: bool) {
+        if is_completed {
+            if let Ok(Some(rec)) = self.db.get_by_id(&session.upload_id) {
+                let clean = rec.file_name.trim();
+                if !clean.is_empty() {
+                    *self.last_completed_file_name.lock() = clean.to_string();
+                }
+            }
+        }
         self.sessions.lock().remove(&session.upload_id);
         if !session.picked_file_id.is_empty() {
             let mut pid_map = self.picked_file_to_upload_id.lock();
@@ -4168,8 +4414,9 @@ fn is_ignored_http_upload_request(
         return true;
     }
 
-    // 3. Explicit thumbnail / preview / poster / cover / avatar endpoints
-    if lower_url.contains("/thumb")
+    // 3. Explicit gRPC-Web / RPC / thumbnail / preview / poster / cover / avatar endpoints
+    if is_ignored_external_rpc_url(&lower_url)
+        || lower_url.contains("/thumb")
         || lower_url.contains("thumbnail")
         || lower_url.contains("/preview")
         || lower_url.contains("/poster")
@@ -4180,6 +4427,9 @@ fn is_ignored_http_upload_request(
     }
 
     let ct = content_type.trim().to_ascii_lowercase();
+    if ct.contains("grpc") || ct.contains("protobuf") {
+        return true;
+    }
     let has_tus_or_range = upload_offset >= 0
         || !content_range.trim().is_empty()
         || ct.contains("offset+octet-stream");

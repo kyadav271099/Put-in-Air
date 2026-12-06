@@ -474,6 +474,43 @@ Java_com_putair_putair_NativeBridge_putair_1active_1session_1count(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_com_putair_putair_NativeBridge_putair_1get_1active_1upload_1count(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return static_cast<jint>(putair::TelemetryEngine::instance().activeUploadCount());
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1get_1notification_1summary_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    static constexpr const char* kFallbackSummary =
+        "{\"activeCount\":0,\"title\":\"put in air\",\"text\":\"Finishing background transfer…\","
+        "\"percent\":0,\"indeterminate\":true,\"lastCompletedName\":\"\",\"primaryUploadId\":\"\"}";
+    try {
+        uint64_t liveBytes = 0;
+        uint64_t totalBytes = 0;
+        uint64_t speedBps = 0;
+        putair::TelemetryEngine::instance().getAggregateLiveTelemetry(liveBytes, totalBytes, speedBps);
+        char* resp = putair_get_notification_summary_json_with_telemetry(
+            liveBytes,
+            totalBytes,
+            speedBps
+        );
+        return rustStringToJstringAndFree(env, resp, kFallbackSummary);
+    } catch (...) {
+        LOGE("Exception in putair_get_notification_summary_json");
+        return env->NewStringUTF(kFallbackSummary);
+    }
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_putair_putair_NativeBridge_hasActiveJsSession(
     JNIEnv* env,

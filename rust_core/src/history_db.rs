@@ -292,11 +292,13 @@ impl HistoryDb {
                 OR target_url LIKE 'http://127.0.0.1:%'
                 OR target_url LIKE 'http://localhost:%'
                 OR target_url LIKE '%duckduckgo.com%'
+                OR target_url LIKE '%/web-grpc/%'
                 OR target_url LIKE '%/t/perf%'
                 OR target_url LIKE '%/t/webvitals%'
                 OR target_url LIKE '%/t/apss_%'
                 OR target_url LIKE '%/t/atbsi_%'
                 OR target_url LIKE '%/t/tqpae%'
+                OR (file_name LIKE '%_upload_%.bin' AND total_bytes < 262144)
                 OR ((status = 'ACTIVE' OR status = 'QUEUED' OR status = 'Uploading')
                     AND uploaded_bytes = 0
                     AND created_at_ms < ?1)",

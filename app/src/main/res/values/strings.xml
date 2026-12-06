@@ -90,8 +90,11 @@
     <string name="notif_channel_desc">Live transfer speed, percentage, and Pause/Cancel controls for Rust background uploads.</string>
     <string name="notif_channel_uploads_name">Background Uploads</string>
     <string name="notif_channel_uploads_desc">Live transfer speed, percentage, and Pause/Cancel controls for Rust background uploads.</string>
+    <string name="notif_channel_completed_name">Completed Uploads</string>
+    <string name="notif_channel_completed_desc">Alerts when a background file upload finishes.</string>
     <string name="notif_channel_captcha_name">CAPTCHA Verification Alerts</string>
     <string name="notif_channel_captcha_desc">High-priority alerts when a website requires CAPTCHA verification to resume a paused upload.</string>
+    <string name="notif_upload_complete_title">Upload complete</string>
     <string name="notif_title_uploading">Uploading %1$d file(s)</string>
     <string name="notif_title_idle">put in air upload relay ready</string>
     <string name="notif_action_pause">Pause</string>

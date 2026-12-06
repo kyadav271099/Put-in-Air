@@ -115,6 +115,7 @@ constexpr size_t kSpeedWindowRingCapacity = 24;   // >= 1500ms / 120ms ticks wit
 std::atomic<bool> g_has_active_upload{false};
 std::atomic<bool> g_has_pending_picked_file{false};
 std::atomic<uint32_t> g_active_session_count{0};
+std::atomic<uint32_t> g_active_upload_count{0};
 
 struct SpeedBucket {
     int64_t timestampMs{0};
@@ -401,12 +402,14 @@ void TelemetryEngine::setActiveFlags(
     bool hasPendingPickedFile
 ) noexcept {
     g_active_session_count.store(activeSessionCount, std::memory_order_release);
+    g_active_upload_count.store(activeSessionCount, std::memory_order_release);
     g_has_active_upload.store(activeSessionCount > 0, std::memory_order_release);
     g_has_pending_picked_file.store(hasPendingPickedFile, std::memory_order_release);
 }
 
 bool TelemetryEngine::hasAnyActiveUpload() const noexcept {
     return g_has_active_upload.load(std::memory_order_acquire) ||
+           g_active_upload_count.load(std::memory_order_acquire) > 0 ||
            g_active_session_count.load(std::memory_order_acquire) > 0;
 }
 
@@ -418,10 +421,48 @@ uint32_t TelemetryEngine::activeSessionCount() const noexcept {
     return g_active_session_count.load(std::memory_order_acquire);
 }
 
+uint32_t TelemetryEngine::activeUploadCount() const noexcept {
+    return g_active_upload_count.load(std::memory_order_acquire);
+}
+
+void TelemetryEngine::getAggregateLiveTelemetry(
+    uint64_t& outLiveBytes,
+    uint64_t& outTotalBytes,
+    uint64_t& outSpeedBps
+) const {
+    outLiveBytes = 0;
+    outTotalBytes = 0;
+    outSpeedBps = 0;
+    std::vector<std::shared_ptr<AtomicSessionTelemetry>> slots;
+    {
+        std::lock_guard<std::mutex> lock(g_metricsMutex);
+        slots.reserve(g_streamMetrics.size());
+        for (const auto& kv : g_streamMetrics) {
+            if (kv.second) {
+                slots.push_back(kv.second);
+            }
+        }
+    }
+    for (const auto& slot : slots) {
+        const uint64_t committed = slot->committedBytes.load(std::memory_order_acquire);
+        const uint64_t inFlight = slot->inFlightBytes.load(std::memory_order_acquire);
+        const uint64_t total = std::max<uint64_t>(slot->totalBytes.load(std::memory_order_acquire), committed);
+        const uint64_t rawSum = committed + inFlight;
+        const uint64_t live = (total > 0) ? std::min<uint64_t>(total, rawSum) : rawSum;
+        outLiveBytes += live;
+        outTotalBytes += std::max<uint64_t>(total, live);
+        const double ewma = slot->ewmaSpeedBps.load(std::memory_order_relaxed);
+        if (ewma > 0.0) {
+            outSpeedBps += static_cast<uint64_t>(ewma);
+        }
+    }
+}
+
 void TelemetryEngine::reset() {
     g_has_active_upload.store(false, std::memory_order_release);
     g_has_pending_picked_file.store(false, std::memory_order_release);
     g_active_session_count.store(0, std::memory_order_release);
+    g_active_upload_count.store(0, std::memory_order_release);
     std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(g_metricsMutex);
@@ -581,6 +622,7 @@ void TelemetryEngine::onRustEvent(const char* rawJson) {
                 g_streamMetrics.erase(uid);
                 if (g_streamMetrics.empty() &&
                     g_active_session_count.load(std::memory_order_acquire) == 0) {
+                    g_active_upload_count.store(0, std::memory_order_release);
                     g_has_active_upload.store(false, std::memory_order_release);
                 }
             }

@@ -278,6 +278,63 @@ pub unsafe extern "C" fn putair_get_background_proof_json() -> *mut c_char {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_get_active_upload_count() -> u32 {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return 0;
+        };
+        core.uploader.get_active_upload_count()
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_get_notification_summary_json() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"activeCount":0,"title":"put in air","text":"Finishing background transfer…","percent":0,"indeterminate":true,"lastCompletedName":"","primaryUploadId":""}"#
+                    .to_string(),
+            );
+        };
+        string_to_cstr(core.uploader.get_notification_summary_json())
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"activeCount":0,"title":"put in air","text":"Finishing background transfer…","percent":0,"indeterminate":true,"lastCompletedName":"","primaryUploadId":""}"#
+                .to_string(),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_get_notification_summary_json_with_telemetry(
+    cpp_live_bytes: u64,
+    cpp_total_bytes: u64,
+    cpp_speed_bps: u64,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"activeCount":0,"title":"put in air","text":"Finishing background transfer…","percent":0,"indeterminate":true,"lastCompletedName":"","primaryUploadId":""}"#
+                    .to_string(),
+            );
+        };
+        string_to_cstr(core.uploader.get_notification_summary_json_with_telemetry(
+            cpp_live_bytes,
+            cpp_total_bytes,
+            cpp_speed_bps,
+        ))
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"activeCount":0,"title":"put in air","text":"Finishing background transfer…","percent":0,"indeterminate":true,"lastCompletedName":"","primaryUploadId":""}"#
+                .to_string(),
+        )
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_control_upload(upload_id: *const c_char, action: i32) -> i32 {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {

@@ -103,6 +103,16 @@ public:
     /** Lock-free (<0.01ms) count of active upload sessions. */
     uint32_t activeSessionCount() const noexcept;
 
+    /** Lock-free (<0.01ms) count of active uploads for foreground notification polling. */
+    uint32_t activeUploadCount() const noexcept;
+
+    /** Aggregates live in-flight + committed bytes, total bytes, and EWMA speed from active slots. */
+    void getAggregateLiveTelemetry(
+        uint64_t& outLiveBytes,
+        uint64_t& outTotalBytes,
+        uint64_t& outSpeedBps
+    ) const;
+
     void reset();
 };
 

@@ -22,6 +22,11 @@
 
   var THUMB_URL_REGEX = /thumb|thumbnail|preview|poster|cover|avatar/i;
   var THUMB_FIELD_REGEX = /thumb|thumbnail|preview|poster|cover|avatar/i;
+  var GRPC_OR_RPC_URL_REGEX = /\/web-grpc\/|\/grpc|FetchConstants|Prefetch|StreamAssignments|UxAnalytics|IdleTimeout|MarketingTracker|FingerPrint|stormcrow|braintreegateway|paypal\.com\/xoplatform/i;
+  var GRPC_PROTO_CT_REGEX = /grpc|protobuf/i;
+  var IGNORED_RPC_CT_REGEX = /grpc|protobuf|json|text\/|x-www-form-urlencoded/i;
+  var MIN_UNPICKED_FILE_BYTES = 1024;
+  var MIN_SYNTHETIC_BIN_BYTES = 64 * 1024;
 
   var pendingRequests = Object.create(null);
   var requestSeq = 0;
@@ -194,11 +199,18 @@
   function isStrictNonFileContentType(contentType) {
     var ct = String(contentType || '').toLowerCase();
     if (!ct) return false;
-    return ct.indexOf('application/json') >= 0 ||
+    return GRPC_PROTO_CT_REGEX.test(ct) ||
+      ct.indexOf('application/json') >= 0 ||
       ct.indexOf('+json') >= 0 ||
       ct.indexOf('application/x-www-form-urlencoded') >= 0 ||
       ct.indexOf('application/graphql') >= 0 ||
       ct.indexOf('text/html') >= 0;
+  }
+
+  function isIgnoredRpcContentType(contentType) {
+    var ct = String(contentType || '').toLowerCase();
+    if (!ct) return false;
+    return IGNORED_RPC_CT_REGEX.test(ct);
   }
 
   function isNonFileContentType(contentType) {
@@ -275,6 +287,9 @@
   }
 
   function isIgnoredTelemetryOrSearchUrl(absUrl) {
+    if (GRPC_OR_RPC_URL_REGEX.test(String(absUrl || ''))) {
+      return true;
+    }
     try {
       var u = new URL(absUrl);
       var host = (u.hostname || '').toLowerCase();
@@ -532,6 +547,8 @@
     if (isIgnoredTelemetryOrSearchUrl(absUrl) || isThumbnailOrPreviewUrl(absUrl)) return null;
 
     var reqCt = getHeaderCaseInsensitive(headersMap, 'content-type');
+    if (GRPC_PROTO_CT_REGEX.test(reqCt)) return null;
+
     var isApiEndpoint = isSmallAuthOrApiEndpoint(absUrl, headersMap);
     var isMegaUrl = isMegaUserStorageUrl(absUrl);
     var isCloudUrl = isCloudStorageUploadUrl(absUrl);
@@ -541,6 +558,8 @@
     var isBinaryLike = false;
     var sliceMeta = null;
     var hasExplicitFile = false;
+    var isRawBinaryBuffer = false;
+    var isNonFileBlob = false;
 
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       var pfF = getFreshOsPickedFile();
@@ -578,21 +597,25 @@
       bodyName = bestName;
       sliceMeta = bestSlice;
       hasExplicitFile = bestIsFile;
+      isNonFileBlob = !bestIsFile;
       isBinaryLike = !bodyMime || bodyMime.indexOf('application/octet-stream') === 0;
     } else if ((typeof File !== 'undefined' && body instanceof File) ||
                (typeof Blob !== 'undefined' && body instanceof Blob)) {
       hasExplicitFile = typeof File !== 'undefined' && body instanceof File;
+      isNonFileBlob = !hasExplicitFile;
       bodySize = body.size || 0;
       bodyMime = body.type || reqCt || 'application/octet-stream';
       bodyName = hasExplicitFile ? String(body.name || '') : '';
       sliceMeta = sliceMetaMap ? sliceMetaMap.get(body) : null;
       isBinaryLike = !bodyMime || bodyMime.indexOf('application/octet-stream') === 0;
     } else if (getBinaryBufferByteLength(body) >= 0) {
+      isRawBinaryBuffer = true;
       bodySize = getBinaryBufferByteLength(body);
       bodyMime = reqCt || 'application/octet-stream';
       bodyName = '';
       isBinaryLike = true;
     } else if (overrideBodySize > 0) {
+      isRawBinaryBuffer = true;
       bodySize = overrideBodySize;
       bodyMime = reqCt || 'application/octet-stream';
       bodyName = '';
@@ -602,6 +625,28 @@
     }
     if (overrideBodySize > 0 && overrideBodySize > bodySize) {
       bodySize = overrideBodySize;
+    }
+
+    if (GRPC_PROTO_CT_REGEX.test(bodyMime)) return null;
+
+    var pfEarly = getFreshOsPickedFile();
+    var hasActivePageUpload = activeUploadsTotal > 0 || computeTotalActiveCount() > 0;
+    var hasGenuineFile = hasExplicitFile && bodySize >= MIN_UNPICKED_FILE_BYTES;
+
+    // Hard Gate 1: Reject gRPC/protobuf/JSON/text/form-urlencoded RPC payloads unless
+    // the body is a genuine user-selected File (e.g., uploading a .txt/.json document).
+    if ((isIgnoredRpcContentType(reqCt) || (!hasGenuineFile && isIgnoredRpcContentType(bodyMime))) &&
+        !hasGenuineFile) {
+      return null;
+    }
+
+    // Hard Gate 2: When window.__putairPickedFile is null and no upload is active on this page,
+    // NEVER intercept raw Uint8Array / ArrayBuffer / DataView / non-File Blob RPCs.
+    // Only allow a genuine File >= 1024 bytes or FormData containing a genuine File >= 1024 bytes.
+    if (!pfEarly && !hasActivePageUpload) {
+      if (isRawBinaryBuffer || isNonFileBlob || !hasGenuineFile) {
+        return null;
+      }
     }
 
     var hasFileOrBlob = hasExplicitFile ||
@@ -620,8 +665,6 @@
     if (isApiEndpoint && !isMegaUrl && !isTusPatch && !hasFileOrBlob && !matchesSelectedFileSize(bodySize) && bodySize < SMALL_TEXT_SKIP_BYTES) {
       return null;
     }
-    // Always report non-trivial POST/PUT/PATCH binary/TUS/file bodies and let Rust decide filtering;
-    // only skip tiny (< 16 KiB) JSON/text pings without File/Blob.
     if (!hasFileOrBlob && !isBinaryLike && !isTusPatch && !isMegaUrl && !isCloudUrl &&
         !matchesSelectedFileSize(bodySize) && bodySize < SMALL_TEXT_SKIP_BYTES) {
       return null;
@@ -636,14 +679,6 @@
       ? fileSession.pickedFileId
       : (pf && pf.id ? pf.id : '');
 
-    var realFileName = !isGenericBlobName(bodyName)
-      ? bodyName
-      : (fileSession && !isGenericBlobName(fileSession.realFileName)
-          ? fileSession.realFileName
-          : (pf && pf.name && !isGenericBlobName(pf.name)
-              ? pf.name
-              : (host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin')));
-
     var rangeInfo = detectContentRangeOrTusTotal(headersMap);
     var selectedSize = Math.max(
       fileSession ? (fileSession.totalSizeBytes || 0) : 0,
@@ -653,6 +688,18 @@
     var expectedTotalBytes = (rangeInfo && rangeInfo.total > 0)
       ? Math.max(rangeInfo.total, selectedSize, bodySize)
       : Math.max(selectedSize, bodySize);
+
+    var resolvedKnownName = !isGenericBlobName(bodyName)
+      ? bodyName
+      : (fileSession && !isGenericBlobName(fileSession.realFileName)
+          ? fileSession.realFileName
+          : (pf && pf.name && !isGenericBlobName(pf.name) ? pf.name : ''));
+
+    // Never synthesize <host>_upload_<timestamp>.bin for bodies smaller than 64 KB
+    if (!resolvedKnownName && bodySize < MIN_SYNTHETIC_BIN_BYTES && expectedTotalBytes < MIN_SYNTHETIC_BIN_BYTES) {
+      return null;
+    }
+    var realFileName = resolvedKnownName || (host + '_upload_' + Math.floor(Date.now() / 1000) + '.bin');
 
     var isChunked = isMegaUrl ||
       isTusPatch ||
@@ -1622,12 +1669,16 @@
     if (typeof body === 'string' || (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)) {
       return Promise.resolve(null);
     }
-    if (isThumbnailOrPreviewUrl(absUrl)) {
+    if (isIgnoredTelemetryOrSearchUrl(absUrl) || isThumbnailOrPreviewUrl(absUrl)) {
       return Promise.resolve(null);
     }
 
     var reqCt = getHeaderCaseInsensitive(headersMap, 'content-type');
+    if (GRPC_PROTO_CT_REGEX.test(reqCt)) {
+      return Promise.resolve(null);
+    }
     var isApiEndpoint = isSmallAuthOrApiEndpoint(absUrl, headersMap);
+    var hasActivePickedOrUpload = !!getFreshOsPickedFile() || activeUploadsTotal > 0 || computeTotalActiveCount() > 0;
 
     // Case A: FormData (ignores thumbnail/preview fields and picks the largest real File/Blob)
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
@@ -1674,6 +1725,9 @@
       }
 
       if (eligibleFileCount === 0 || largestFileIdx < 0) return Promise.resolve(null);
+      if (!hasActivePickedOrUpload && (!hasExplicitRealFile || largestFileSize < MIN_UNPICKED_FILE_BYTES)) {
+        return Promise.resolve(null);
+      }
       var bestEntry = entries[largestFileIdx];
       var bestIsBinary = !bestEntry.mime || bestEntry.mime.indexOf('application/octet-stream') === 0;
       if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bestEntry.size, bestEntry.mime, bestEntry.name, bestIsBinary)) {
@@ -1745,6 +1799,12 @@
       if (isAuxiliaryThumbnailOrMetadataRequest(absUrl, headersMap, bodySizeB, blobCt, blobNameB, isBinaryBlobB)) {
         return Promise.resolve(null);
       }
+      if (!hasActivePickedOrUpload && (!isFileObjB || bodySizeB < MIN_UNPICKED_FILE_BYTES)) {
+        return Promise.resolve(null);
+      }
+      if (isIgnoredRpcContentType(reqCt) && (!isFileObjB || bodySizeB < MIN_UNPICKED_FILE_BYTES)) {
+        return Promise.resolve(null);
+      }
       if (!isFileObjB && !matchesSelected && bodySizeB < BINARY_THRESHOLD_BYTES &&
           (isStrictNonFileContentType(blobCt) || isStrictNonFileContentType(reqCt))) {
         return Promise.resolve(null);
@@ -1778,6 +1838,12 @@
     var isArrayBuffer = typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer;
     var isArrayView = typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body);
     if (isArrayBuffer || isArrayView) {
+      if (!hasActivePickedOrUpload) {
+        return Promise.resolve(null);
+      }
+      if (isIgnoredRpcContentType(reqCt)) {
+        return Promise.resolve(null);
+      }
       var byteLen = body.byteLength || 0;
       var matchesSelectedC = matchesSelectedFileSize(byteLen);
       var isCloudUrlC = isCloudStorageUploadUrl(absUrl);

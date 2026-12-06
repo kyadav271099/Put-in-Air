@@ -1,12 +1,18 @@
 package com.putair.putair
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.Choreographer
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,6 +56,12 @@ class MainActivity : ComponentActivity() {
 
     private val pendingBrowserUrl = mutableStateOf<String?>(null)
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Log.i("PutAirUpload", "notif_perm=$granted")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         splash.setOnExitAnimationListener { it.remove() }
@@ -58,6 +70,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         enableEdgeToEdge()
 
+        requestNotificationPermissionOnceIfNeeded()
         handleIncomingIntent(intent)
 
         // Defer native Rust/C++20 + JS asset init until right after frame 1 renders (<16ms cold start)
@@ -128,6 +141,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestNotificationPermissionOnceIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            Log.i("PutAirUpload", "notif_perm=true")
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            Log.i("PutAirUpload", "notif_perm=true")
+            return
+        }
+        if (!notifPermissionRequestedThisProcess) {
+            notifPermissionRequestedThisProcess = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         val captchaUrl = intent?.getStringExtra(UploadForegroundService.EXTRA_CAPTCHA_URL)
         if (!captchaUrl.isNullOrBlank() &&
@@ -135,6 +167,11 @@ class MainActivity : ComponentActivity() {
         ) {
             pendingBrowserUrl.value = captchaUrl
         }
+    }
+
+    companion object {
+        @Volatile
+        private var notifPermissionRequestedThisProcess: Boolean = false
     }
 }
 
