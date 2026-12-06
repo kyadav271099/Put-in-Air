@@ -2,13 +2,18 @@
 
 #include <android/log.h>
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -41,6 +46,7 @@ struct RcloneRuntime {
     FnRcloneRPC fnRpc = nullptr;
     FnRcloneFreeString fnFreeString = nullptr;
     bool initialized = false;
+    std::string boundConfigPath;
 };
 
 std::shared_mutex g_rcloneMutex;
@@ -88,6 +94,154 @@ bool isValidUtf8(std::string_view s) noexcept {
         i += extra + 1;
     }
     return true;
+}
+
+std::string normalizeConfigFilePath(std::string_view raw) {
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\n' || raw.back() == '\r')) {
+        raw.remove_suffix(1);
+    }
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    if (raw.empty()) {
+        return {};
+    }
+    while (raw.size() > 1 && raw.back() == '/') {
+        raw.remove_suffix(1);
+    }
+
+    std::string normalized(raw);
+    if (normalized.ends_with(".conf")) {
+        return normalized;
+    }
+    if (normalized == "/") {
+        return "/rclone.conf";
+    }
+    normalized.append("/rclone.conf");
+    return normalized;
+}
+
+std::string parentDirectoryOf(std::string_view path) {
+    const size_t pos = path.find_last_of('/');
+    if (pos == std::string_view::npos) {
+        return ".";
+    }
+    if (pos == 0) {
+        return "/";
+    }
+    return std::string(path.substr(0, pos));
+}
+
+bool mkdirRecursive(const std::string& dirPath, mode_t mode) noexcept {
+    if (dirPath.empty() || dirPath == "/") {
+        return true;
+    }
+    std::string current;
+    current.reserve(dirPath.size());
+    size_t i = 0;
+    if (dirPath[0] == '/') {
+        current.push_back('/');
+        i = 1;
+    }
+    while (i < dirPath.size()) {
+        const size_t nextSlash = dirPath.find('/', i);
+        const size_t end = (nextSlash == std::string::npos) ? dirPath.size() : nextSlash;
+        if (end > i) {
+            if (!current.empty() && current.back() != '/') {
+                current.push_back('/');
+            }
+            current.append(dirPath, i, end - i);
+            if (::mkdir(current.c_str(), mode) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+        if (nextSlash == std::string::npos) {
+            break;
+        }
+        i = nextSlash + 1;
+    }
+    return true;
+}
+
+void ensureConfigFileReady(
+    const std::string& filePath,
+    bool& outExists,
+    long long& outBytes
+) noexcept {
+    outExists = false;
+    outBytes = 0;
+    if (filePath.empty()) {
+        return;
+    }
+
+    const std::string parentDir = parentDirectoryOf(filePath);
+    if (!mkdirRecursive(parentDir, 0700)) {
+        RCLONE_LOGW("mkdirRecursive(%s) failed errno=%d", parentDir.c_str(), errno);
+    }
+
+    struct stat st{};
+    if (::stat(filePath.c_str(), &st) != 0) {
+        const int fd = ::open(filePath.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd >= 0) {
+            ::fsync(fd);
+            ::close(fd);
+        } else {
+            RCLONE_LOGW("open(%s, O_CREAT) failed errno=%d", filePath.c_str(), errno);
+        }
+    } else if (S_ISDIR(st.st_mode)) {
+        RCLONE_LOGE("config_path=%s is unexpectedly a directory", filePath.c_str());
+        return;
+    }
+
+    if (::stat(filePath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        outExists = true;
+        outBytes = static_cast<long long>(st.st_size);
+    }
+}
+
+std::string jsonEscapeString(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b"); break;
+            case '\f': out.append("\\f"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out.append(buf);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+int bindRcloneConfigPathLocked(const std::string& configFilePath) {
+    if (!g_runtime.initialized || g_runtime.fnRpc == nullptr || g_runtime.fnFreeString == nullptr) {
+        return -1;
+    }
+    if (configFilePath.empty()) {
+        return -1;
+    }
+    std::string method("config/setpath");
+    std::string payload = std::string(R"({"path":")") + jsonEscapeString(configFilePath) + R"("})";
+    RcloneRPCResult res = g_runtime.fnRpc(method.data(), payload.data());
+    if (res.Output != nullptr) {
+        g_runtime.fnFreeString(res.Output);
+    }
+    if (res.Status >= 200 && res.Status < 300) {
+        g_runtime.boundConfigPath = configFilePath;
+    }
+    return res.Status;
 }
 
 char* dupCString(std::string_view text) noexcept {
@@ -187,22 +341,37 @@ PUTAIR_EXPORT bool putair_rclone_init(
     try {
         std::unique_lock<std::shared_mutex> lock(g_rcloneMutex);
 
+        std::string normalizedConfigPath;
+        bool configExists = false;
+        long long configBytes = 0;
+
         if (config_path != nullptr && config_path[0] != '\0') {
-            if (!isValidUtf8(std::string_view(config_path))) {
+            const std::string_view rawConfig(config_path);
+            if (!isValidUtf8(rawConfig)) {
                 RCLONE_LOGE("putair_rclone_init rejected invalid UTF-8 config_path");
                 return false;
             }
-            ::setenv("RCLONE_CONFIG", config_path, 1);
+            normalizedConfigPath = normalizeConfigFilePath(rawConfig);
+            if (!normalizedConfigPath.empty()) {
+                ensureConfigFileReady(normalizedConfigPath, configExists, configBytes);
+                const std::string configParent = parentDirectoryOf(normalizedConfigPath);
+                ::setenv("RCLONE_CONFIG", normalizedConfigPath.c_str(), 1);
+                ::setenv("HOME", configParent.c_str(), 1);
+                ::setenv("XDG_CONFIG_HOME", configParent.c_str(), 1);
+            }
         }
 
         if (cache_dir != nullptr && cache_dir[0] != '\0') {
-            if (!isValidUtf8(std::string_view(cache_dir))) {
+            const std::string_view rawCache(cache_dir);
+            if (!isValidUtf8(rawCache)) {
                 RCLONE_LOGE("putair_rclone_init rejected invalid UTF-8 cache_dir");
                 return false;
             }
-            ::setenv("RCLONE_CACHE_DIR", cache_dir, 1);
-            ::setenv("TMPDIR", cache_dir, 1);
-            ::setenv("XDG_CACHE_HOME", cache_dir, 1);
+            const std::string cacheDirStr(rawCache);
+            mkdirRecursive(cacheDirStr, 0700);
+            ::setenv("RCLONE_CACHE_DIR", cacheDirStr.c_str(), 1);
+            ::setenv("TMPDIR", cacheDirStr.c_str(), 1);
+            ::setenv("XDG_CACHE_HOME", cacheDirStr.c_str(), 1);
         }
 
         configureProxyEnv(proxy_url);
@@ -212,12 +381,33 @@ PUTAIR_EXPORT bool putair_rclone_init(
             return false;
         }
 
-        if (!g_runtime.initialized) {
+        const bool firstInit = !g_runtime.initialized;
+        if (firstInit) {
             g_runtime.fnInit();
             g_runtime.initialized = true;
             RCLONE_LOGI("librclone.so loaded and initialized successfully");
         } else {
             RCLONE_LOGI("librclone.so already initialized; environment updated");
+        }
+
+        // CRITICAL: Always bind Go's internal configfile path via config/setpath immediately
+        // after RcloneInitialize() so rclone never defaults to an unwritable Android root path
+        // or ephemeral memory storage.
+        if (!normalizedConfigPath.empty() &&
+            (firstInit || g_runtime.boundConfigPath != normalizedConfigPath)) {
+            const int setPathStatus = bindRcloneConfigPathLocked(normalizedConfigPath);
+            struct stat postSt{};
+            if (::stat(normalizedConfigPath.c_str(), &postSt) == 0 && S_ISREG(postSt.st_mode)) {
+                configExists = true;
+                configBytes = static_cast<long long>(postSt.st_size);
+            }
+            RCLONE_LOGI(
+                "config_path=%s exists=%s bytes=%lld setpath_status=%d",
+                normalizedConfigPath.c_str(),
+                configExists ? "true" : "false",
+                configBytes,
+                setPathStatus
+            );
         }
 
         g_rcloneAvailable.store(true, std::memory_order_release);
@@ -311,6 +501,7 @@ PUTAIR_EXPORT void putair_rclone_shutdown(void) {
         if (g_runtime.initialized && g_runtime.fnFinalize != nullptr) {
             g_runtime.fnFinalize();
             g_runtime.initialized = false;
+            g_runtime.boundConfigPath.clear();
             RCLONE_LOGI("librclone.so finalized cleanly");
         }
         // Intentionally retain the dlopen handle after Go runtime initialization:

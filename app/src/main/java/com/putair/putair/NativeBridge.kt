@@ -248,6 +248,9 @@ object NativeBridge {
     private val _fmStateVersion = MutableStateFlow(0L)
     val fmStateVersion: StateFlow<Long> = _fmStateVersion.asStateFlow()
 
+    private val _fmReadyFlow = MutableStateFlow(false)
+    val fmReadyFlow: StateFlow<Boolean> = _fmReadyFlow.asStateFlow()
+
     private val _fmEvents = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val fmEvents: SharedFlow<String> = _fmEvents.asSharedFlow()
 
@@ -1746,7 +1749,7 @@ object NativeBridge {
     // Built-in rclone + POSIX File Manager Coarse-Grained Native API
     // -------------------------------------------------------------------------
     private fun fmEmptyStateJson(): String =
-        "{\"rcloneAvailable\":false,\"activeProviderId\":\"local\"," +
+        "{\"initialized\":false,\"rcloneAvailable\":false,\"activeProviderId\":\"local\"," +
             "\"activeProviderDisplayName\":\"Local Device Storage\"," +
             "\"activeRcloneType\":\"local\",\"activeSubProvider\":\"\",\"providerAccountCounts\":{}," +
             "\"windows\":[],\"activeWindowId\":\"\"," +
@@ -1759,8 +1762,15 @@ object NativeBridge {
             "\"activeTransfers\":[],\"transfers\":[],\"activeTransferCount\":0}"
 
     fun fmInit(configDir: String, cacheDir: String, proxyUrl: String = ""): Boolean {
-        if (!isNativeLoaded) return false
-        return runCatching { putair_fm_init(configDir, cacheDir, proxyUrl) }.getOrDefault(false)
+        if (!isNativeLoaded) {
+            _fmReadyFlow.value = true
+            return false
+        }
+        val ok = runCatching { putair_fm_init(configDir, cacheDir, proxyUrl) }.getOrDefault(false)
+        if (!ok) {
+            _fmReadyFlow.value = true
+        }
+        return ok
     }
 
     fun fmGetStateJson(): String {
@@ -2182,6 +2192,10 @@ object NativeBridge {
             }
 
             "fm_state_changed" -> {
+                val reason = obj.optString("reason", "")
+                if (reason == "fm_initialized" || reason == "catalog_updated") {
+                    _fmReadyFlow.value = true
+                }
                 _fmStateVersion.update { it + 1L }
                 _fmEvents.tryEmit(eventJson)
                 val activeFmTransfers = obj.optInt("activeTransferCount", 0)

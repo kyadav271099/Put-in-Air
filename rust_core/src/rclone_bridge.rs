@@ -5,8 +5,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
@@ -307,6 +307,10 @@ pub fn init_rclone(config_path: &str, cache_dir: &str, proxy_url: Option<&str>) 
         RCLONE_INITIALIZED_ONCE.store(true, AtomicOrdering::Release);
     }
     ok
+}
+
+pub fn get_config_path() -> String {
+    RCLONE_CONFIG_PATH.read().clone()
 }
 
 pub fn is_rclone_available() -> bool {
@@ -806,7 +810,140 @@ pub async fn delete_remote(name: &str) -> Result<Value, String> {
     if trimmed_name.is_empty() || is_local_remote(trimmed_name) {
         return Err("Cannot delete local storage account".to_string());
     }
-    rpc("config/delete", json!({ "name": trimmed_name })).await
+    if !is_rclone_available() {
+        return Ok(json!({ "deleted": trimmed_name }));
+    }
+    match rpc("config/delete", json!({ "name": trimmed_name })).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let low = e.to_ascii_lowercase();
+            if low.contains("didn't find section") || low.contains("not found") {
+                Ok(json!({ "deleted": trimmed_name }))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn json_val_to_ini_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Atomically writes `rclone.conf` via temp file + `fsync` + `rename` + parent dir `fsync`
+/// with `0600` permissions on POSIX so credentials survive app closes, swipes, and reboots.
+pub fn atomic_write_rclone_conf(path: &str, content: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("rclone config path is empty".to_string());
+    }
+    let target = Path::new(trimmed);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating rclone config directory: {}", e))?;
+    }
+    let tmp_path = format!("{}.tmp", trimmed);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temporary rclone.conf: {}", e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed writing temporary rclone.conf: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed fsyncing temporary rclone.conf: {}", e))?;
+    }
+    fs::rename(&tmp_path, target)
+        .map_err(|e| format!("Failed committing rclone.conf atomically: {}", e))?;
+    if let Some(parent) = target.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+pub async fn set_config_path(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !is_rclone_available() {
+        return Ok(());
+    }
+    let _ = rpc("config/setpath", json!({ "path": trimmed })).await?;
+    Ok(())
+}
+
+/// Dumps every remote section currently loaded in `librclone.so` via `config/dump`.
+pub async fn dump_config_sections() -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    if !is_rclone_available() {
+        return Err("librclone.so not available".to_string());
+    }
+    let resp = rpc("config/dump", json!({})).await?;
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    if let Some(obj) = resp.as_object() {
+        for (remote_name, cfg_val) in obj {
+            let clean_name = remote_name.trim();
+            if clean_name.is_empty() {
+                continue;
+            }
+            let Some(kv_obj) = cfg_val.as_object() else {
+                continue;
+            };
+            let mut kv_map: BTreeMap<String, String> = BTreeMap::new();
+            for (k, v) in kv_obj {
+                let ck = k.trim();
+                if ck.is_empty() {
+                    continue;
+                }
+                let val_str = json_val_to_ini_string(v);
+                if !val_str.is_empty() {
+                    kv_map.insert(ck.to_string(), val_str);
+                }
+            }
+            if kv_map
+                .get("type")
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+            {
+                sections.insert(clean_name.to_string(), kv_map);
+            }
+        }
+    }
+    Ok(sections)
+}
+
+/// Pulls the live rclone configuration via `config/dump`, serializes it to standard INI,
+/// and atomically writes + `fsync`s it to `<filesDir>/rclone/rclone.conf`.
+pub async fn sync_live_config_to_disk(
+) -> Result<(BTreeMap<String, BTreeMap<String, String>>, String), String> {
+    let sections = dump_config_sections().await?;
+    let serialized = serialize_rclone_ini(&sections);
+    let cfg_path = RCLONE_CONFIG_PATH.read().clone();
+    if !cfg_path.is_empty() {
+        let path_c = cfg_path.clone();
+        let ini_c = serialized.clone();
+        tokio::task::spawn_blocking(move || atomic_write_rclone_conf(&path_c, &ini_c))
+            .await
+            .map_err(|e| format!("sync_live_config_to_disk join error: {}", e))??;
+    }
+    Ok((sections, serialized))
 }
 
 fn is_valid_section_name(name: &str) -> bool {
@@ -818,7 +955,7 @@ fn is_valid_section_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ' | '@' | '+'))
 }
 
-fn parse_rclone_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+pub fn parse_rclone_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut current_section: Option<String> = None;
 
@@ -853,7 +990,7 @@ fn parse_rclone_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, Strin
     Ok(sections)
 }
 
-fn serialize_rclone_ini(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+pub fn serialize_rclone_ini(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
     let mut out = String::new();
     for (idx, (sec_name, kv)) in sections.iter().enumerate() {
         if idx > 0 {
@@ -911,15 +1048,7 @@ pub async fn import_rclone_conf(raw_conf_text: &str) -> Result<Vec<String>, Stri
             merged.insert(name, kv);
         }
         let serialized = serialize_rclone_ini(&merged);
-        if let Some(parent) = Path::new(&cfg_path_clone).parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed creating config dir: {}", e))?;
-        }
-        let tmp_path = format!("{}.tmp", cfg_path_clone);
-        fs::write(&tmp_path, serialized.as_bytes())
-            .map_err(|e| format!("Failed writing temporary rclone.conf: {}", e))?;
-        fs::rename(&tmp_path, &cfg_path_clone)
-            .map_err(|e| format!("Failed committing rclone.conf: {}", e))?;
-        Ok(())
+        atomic_write_rclone_conf(&cfg_path_clone, &serialized)
     })
     .await
     .map_err(|e| format!("import_rclone_conf join error: {}", e))??;
@@ -935,16 +1064,28 @@ pub async fn import_rclone_conf(raw_conf_text: &str) -> Result<Vec<String>, Stri
 
 pub async fn export_rclone_conf() -> Result<String, String> {
     let cfg_path = RCLONE_CONFIG_PATH.read().clone();
-    if cfg_path.is_empty() {
-        return Ok(String::new());
+    let disk_text = if cfg_path.is_empty() {
+        String::new()
+    } else {
+        tokio::task::spawn_blocking(move || match fs::read_to_string(&cfg_path) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("Failed reading rclone.conf: {}", e)),
+        })
+        .await
+        .map_err(|e| format!("export_rclone_conf join error: {}", e))??
+    };
+    if !disk_text.trim().is_empty() {
+        return Ok(disk_text);
     }
-    tokio::task::spawn_blocking(move || match fs::read_to_string(&cfg_path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("Failed reading rclone.conf: {}", e)),
-    })
-    .await
-    .map_err(|e| format!("export_rclone_conf join error: {}", e))?
+    if is_rclone_available() {
+        if let Ok(sections) = dump_config_sections().await {
+            if !sections.is_empty() {
+                return Ok(serialize_rclone_ini(&sections));
+            }
+        }
+    }
+    Ok(disk_text)
 }
 
 pub async fn set_proxy_url(proxy_url: Option<&str>) -> Result<(), String> {

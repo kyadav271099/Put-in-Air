@@ -69,6 +69,7 @@ import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewModule
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -141,6 +142,7 @@ fun FileManagerScreen(
     val controller = remember(scope) { FileManagerController(scope) }
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val fmStateVersion by NativeBridge.fmStateVersion.collectAsStateWithLifecycle()
+    val fmReady by NativeBridge.fmReadyFlow.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var pendingDownloadTargets by remember { mutableStateOf<List<FmFileEntryUi>?>(null) }
@@ -174,8 +176,8 @@ fun FileManagerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Hydrate snapshot from Rust whenever native emits fm_state_changed or on first compose
-    LaunchedEffect(fmStateVersion, controller) {
+    // Hydrate snapshot from Rust whenever native finishes fmInit or emits fm_state_changed
+    LaunchedEffect(fmStateVersion, fmReady, controller) {
         controller.hydrateFromNative()
     }
 
@@ -377,6 +379,7 @@ fun FileManagerScreen(
                 ) {
                     FmMainBody(
                         uiState = uiState,
+                        fmReady = fmReady,
                         controller = controller,
                         onUploadFiles = openUploadPicker
                     )
@@ -387,7 +390,7 @@ fun FileManagerScreen(
         // In-Window Overlays (zero ModalBottomSheet / zero extra Android Window)
         FmOverlaysHost(
             uiState = uiState,
-            fmStateVersion = fmStateVersion,
+            fmStateVersion = fmStateVersion + if (fmReady) 100_000L else 0L,
             controller = controller,
             onOpenUrlInBrowser = onOpenUrlInBrowser,
             onUploadFiles = openUploadPicker,
@@ -1095,6 +1098,7 @@ private fun FmInlineErrorBanner(message: String) {
 @Composable
 private fun FmMainBody(
     uiState: FmScreenUiState,
+    fmReady: Boolean,
     controller: FileManagerController,
     onUploadFiles: () -> Unit
 ) {
@@ -1103,8 +1107,28 @@ private fun FmMainBody(
         { entry: FmFileEntryUi -> controller.openOverlay(FmOverlayState.ItemActions(entry)) }
     }
     val onRefresh = remember(controller) { { controller.refresh(showSpinner = true) } }
+    val restoringAccounts = !uiState.snapshot.initialized && !fmReady && uiState.activeProviderType != "local"
 
     when {
+        restoringAccounts -> {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    Text(
+                        text = "Restoring accounts…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         win?.needsAccountSetup == true -> {
             ConnectAccountEmptyState(
                 providerName = uiState.activeProviderName,

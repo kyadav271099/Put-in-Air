@@ -285,6 +285,7 @@ data class FmConfigStepResultUi(
 
 @Immutable
 data class FmStateSnapshot(
+    val initialized: Boolean = false,
     val rcloneAvailable: Boolean = false,
     val providerCount: Int = 0,
     val activeProviderId: String = "local",
@@ -1011,6 +1012,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
     if (rawJson.isBlank()) return FmStateSnapshot()
     return runCatching {
         val root = JSONObject(rawJson)
+        val initialized = root.optBoolean("initialized", false)
         val rcloneAvailable = root.optBoolean("rcloneAvailable", false)
         val activeProviderId = root.optString("activeProviderId", "")
         val activeProviderDisplayName = root.optString("activeProviderDisplayName", "")
@@ -1049,6 +1051,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
         val activeTransferCount = root.optInt("activeTransferCount", activeTransfers.size)
 
         FmStateSnapshot(
+            initialized = initialized,
             rcloneAvailable = rcloneAvailable,
             providerCount = providerCount,
             activeProviderId = activeProviderId.ifBlank { prefs.lastProviderType },

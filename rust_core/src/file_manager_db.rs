@@ -5,6 +5,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+const KEY_RCLONE_CONF_BACKUP: &str = "fm_rclone_conf_backup";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FmPrefs {
@@ -31,6 +33,15 @@ impl Default for FmPrefs {
             updated_at_ms: HistoryDb::now_ms(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FmAccountRecord {
+    pub account_name: String,
+    pub provider_type: String,
+    pub params_json: String,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,7 +95,7 @@ impl FileManagerDb {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA temp_store = MEMORY;
             PRAGMA busy_timeout = 5000;
 
@@ -97,6 +108,19 @@ impl FileManagerDb {
                 show_hidden INTEGER NOT NULL DEFAULT 0,
                 last_provider_type TEXT NOT NULL DEFAULT 'local',
                 last_account_name TEXT NOT NULL DEFAULT 'device',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS fm_accounts (
+                account_name TEXT PRIMARY KEY NOT NULL,
+                provider_type TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS fm_kv (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             );
 
@@ -132,6 +156,7 @@ impl FileManagerDb {
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE INDEX IF NOT EXISTS idx_fm_accounts_provider ON fm_accounts(provider_type);
             CREATE INDEX IF NOT EXISTS idx_fm_windows_order ON fm_windows(tab_order ASC);
             CREATE INDEX IF NOT EXISTS idx_fm_transfers_updated ON fm_transfers(updated_at_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_fm_transfers_status ON fm_transfers(status);
@@ -161,6 +186,115 @@ impl FileManagerDb {
              WHERE status = 'ACTIVE'",
             params![now],
         )
+    }
+
+    /// Upserts one or more cloud accounts into the durable SQLite WAL account vault.
+    /// Never deletes existing accounts; removal is strictly performed via `delete_account`.
+    pub fn upsert_accounts(&self, accounts: &[FmAccountRecord]) -> rusqlite::Result<()> {
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = HistoryDb::now_ms();
+        for acct in accounts {
+            let clean_name = acct.account_name.trim();
+            let clean_type = acct.provider_type.trim();
+            if clean_name.is_empty() || clean_type.is_empty() {
+                continue;
+            }
+            let ts = if acct.updated_at_ms > 0 {
+                acct.updated_at_ms
+            } else {
+                now
+            };
+            tx.execute(
+                "INSERT INTO fm_accounts (account_name, provider_type, params_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_name) DO UPDATE SET
+                    provider_type = excluded.provider_type,
+                    params_json = excluded.params_json,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![clean_name, clean_type, acct.params_json, ts],
+            )?;
+        }
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Vec<FmAccountRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT account_name, provider_type, params_json, updated_at_ms
+             FROM fm_accounts
+             ORDER BY provider_type ASC, LOWER(account_name) ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok(FmAccountRecord {
+                account_name: row.get(0)?,
+                provider_type: row.get(1)?,
+                params_json: row.get(2)?,
+                updated_at_ms: row.get(3)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for rec in rows.flatten() {
+            if !rec.account_name.trim().is_empty() && !rec.provider_type.trim().is_empty() {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    /// Explicitly removes a single cloud account from the durable SQLite WAL vault.
+    /// Must ONLY be called when the user explicitly clicks Delete/Logout on that account.
+    pub fn delete_account(&self, account_name: &str) -> rusqlite::Result<usize> {
+        let clean = account_name.trim();
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM fm_accounts WHERE account_name = ?1",
+            params![clean],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(deleted)
+    }
+
+    /// Mirrors the full serialized `rclone.conf` INI text into SQLite WAL so startup can
+    /// reconstruct `rclone.conf` atomically if the file was ever missing or truncated.
+    pub fn save_rclone_conf_backup(&self, conf_text: &str) -> rusqlite::Result<()> {
+        let now = HistoryDb::now_ms();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO fm_kv (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_ms = excluded.updated_at_ms",
+            params![KEY_RCLONE_CONF_BACKUP, conf_text, now],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    pub fn load_rclone_conf_backup(&self) -> Option<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value FROM fm_kv WHERE key = ?1",
+            params![KEY_RCLONE_CONF_BACKUP],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
     }
 
     pub fn load_prefs(&self) -> FmPrefs {

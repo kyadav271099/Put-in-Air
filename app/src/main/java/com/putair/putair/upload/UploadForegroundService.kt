@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class ForegroundServiceProofState(
@@ -162,6 +163,7 @@ class UploadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isStartingOrRunning.set(true)
         ensureNotificationChannels(this)
         lastStartCommandElapsedMs = SystemClock.elapsedRealtime()
         promoteToForegroundImmediate()
@@ -181,6 +183,7 @@ class UploadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // CRITICAL Android 12–17 contract: satisfy startForegroundService() immediately
         // before any action checks or coroutine launches.
+        isStartingOrRunning.set(true)
         ensureNotificationChannels(this)
         lastStartCommandElapsedMs = SystemClock.elapsedRealtime()
         val summary = promoteToForegroundImmediate()
@@ -374,6 +377,7 @@ class UploadForegroundService : Service() {
         }
         sawActiveUpload = false
         lastSeenActiveFileTitle = ""
+        isStartingOrRunning.set(false)
         Log.i(UPLOAD_LOG_TAG, "fgs_stop")
         publishRuntimeProof()
         stopSelf()
@@ -590,6 +594,7 @@ class UploadForegroundService : Service() {
         stopWebViewKeepAliveLoop()
         releaseTransferLocks()
         isInForeground = false
+        isStartingOrRunning.set(false)
         _runtimeState.value = ForegroundServiceProofState()
         (application as? PutInAirApp)?.keepWebViewAliveForUpload(false)
         serviceScope.cancel()
@@ -607,6 +612,8 @@ class UploadForegroundService : Service() {
         private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 5_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L // Renewable 30-min WakeLock window
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L // Refresh every 10 min
+
+        private val isStartingOrRunning = AtomicBoolean(false)
 
         private val _runtimeState = MutableStateFlow(ForegroundServiceProofState())
         val runtimeState: StateFlow<ForegroundServiceProofState> = _runtimeState.asStateFlow()
@@ -646,6 +653,7 @@ class UploadForegroundService : Service() {
                 ContextCompat.startForegroundService(appCtx, intent)
                 true
             } catch (e: Throwable) {
+                isStartingOrRunning.set(false)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     e is ForegroundServiceStartNotAllowedException
                 ) {
@@ -658,8 +666,14 @@ class UploadForegroundService : Service() {
         }
 
         fun ensureRunning(context: Context) {
-            if (_runtimeState.value.serviceActive) return
-            start(context)
+            if (_runtimeState.value.serviceActive) {
+                isStartingOrRunning.set(true)
+                return
+            }
+            if (!isStartingOrRunning.compareAndSet(false, true)) return
+            if (!start(context)) {
+                isStartingOrRunning.set(false)
+            }
         }
 
         fun stop(context: Context) {

@@ -1699,6 +1699,9 @@ class WebViewHolder(private val appContext: Context) {
                     progress = 100,
                     title = view?.title
                 )
+                ioScope.launch {
+                    runCatching { CookieManager.getInstance().flush() }
+                }
                 val safeUrl = url ?: return
                 checkCaptchaClearanceCookies(safeUrl)
                 injectCosmeticsIfSiteEnabled(view, safeUrl)

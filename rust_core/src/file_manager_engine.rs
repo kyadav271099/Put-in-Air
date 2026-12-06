@@ -1,6 +1,6 @@
 use crate::file_manager_db::{
-    sanitize_sort_field, sanitize_view_layout, FileManagerDb, FmPrefs, FmTransferRecord,
-    FmWindowRecord,
+    sanitize_sort_field, sanitize_view_layout, FileManagerDb, FmAccountRecord, FmPrefs,
+    FmTransferRecord, FmWindowRecord,
 };
 use crate::history_db::HistoryDb;
 use crate::rclone_bridge::{
@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -76,8 +76,10 @@ pub struct FileManagerEngine {
     state: Arc<RwLock<FmInternalState>>,
     watcher_running: Arc<AtomicBool>,
     rclone_initialized: AtomicBool,
+    is_initialized: AtomicBool,
     active_count_atomic: AtomicU32,
     last_completed_name: RwLock<String>,
+    last_persisted_conf: RwLock<String>,
 }
 
 impl FileManagerEngine {
@@ -170,12 +172,9 @@ impl FileManagerEngine {
             .map(|w| w.window_id.clone())
             .unwrap_or_else(|| format!("fmw_{}", Uuid::new_v4()));
 
-        let initial_accounts = vec![RemoteAccount {
-            name: LOCAL_ACCOUNT_NAME.to_string(),
-            provider_type: LOCAL_PROVIDER_ID.to_string(),
-            root_path: DEFAULT_LOCAL_ROOT.to_string(),
-            sub_provider: String::new(),
-        }];
+        let saved_vault_accounts = db.list_accounts();
+        let initial_sections = account_records_to_sections(&saved_vault_accounts);
+        let initial_accounts = sections_to_remote_accounts(&initial_sections);
 
         let engine = Arc::new(Self {
             db,
@@ -196,8 +195,10 @@ impl FileManagerEngine {
             })),
             watcher_running: Arc::new(AtomicBool::new(false)),
             rclone_initialized: AtomicBool::new(false),
+            is_initialized: AtomicBool::new(false),
             active_count_atomic: AtomicU32::new(0),
             last_completed_name: RwLock::new(String::new()),
+            last_persisted_conf: RwLock::new(String::new()),
         });
 
         let _ = FM_SINGLETON.set(Arc::clone(&engine));
@@ -301,12 +302,48 @@ impl FileManagerEngine {
             let cfg_c = resolved_conf;
             let cache_c = resolved_cache;
             let proxy_c = effective_proxy;
+
+            // Step 1: Reconcile and restore `<filesDir>/rclone/rclone.conf` from SQLite WAL
+            // vault (`fm_accounts` + `fm_rclone_conf_backup`) BEFORE `librclone.so` initializes.
+            let db_for_restore = Arc::clone(&eng.db);
+            let cfg_for_restore = cfg_c.clone();
+            let restored_ini = tokio::task::spawn_blocking(move || {
+                restore_rclone_conf_before_init(&db_for_restore, &cfg_for_restore)
+            })
+            .await
+            .unwrap_or_default();
+            if !restored_ini.is_empty() {
+                *eng.last_persisted_conf.write() = restored_ini;
+            }
+
+            // Step 2: Load `librclone.so`, set HOME/XDG_CONFIG_HOME/RCLONE_CONFIG, and bind
+            // `config/setpath` to the exact persistent `rclone.conf` file.
+            let cfg_for_init = cfg_c.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                rclone_bridge::init_rclone(&cfg_c, &cache_c, proxy_c.as_deref())
+                rclone_bridge::init_rclone(&cfg_for_init, &cache_c, proxy_c.as_deref())
             })
             .await;
 
+            // Step 3: Load live schemas & merge rclone `config/dump` with SQLite WAL accounts.
             eng.refresh_catalog_async().await;
+
+            let cloud_names: Vec<String> = {
+                let st = eng.state.read();
+                st.accounts
+                    .iter()
+                    .filter(|a| a.provider_type != LOCAL_PROVIDER_ID)
+                    .map(|a| format!("{}:{}", a.provider_type, a.name))
+                    .collect()
+            };
+            log::info!(
+                "PutAirRclone: restored_accounts={} names=[{}]",
+                cloud_names.len(),
+                cloud_names.join(", ")
+            );
+
+            eng.is_initialized.store(true, AtomicOrdering::Release);
+            eng.emit_fm_state_event("fm_initialized");
+
             let active_id = eng.state.read().active_window_id.clone();
             eng.refresh_window_async(&active_id).await;
         });
@@ -347,43 +384,144 @@ impl FileManagerEngine {
         });
     }
 
-    pub async fn refresh_catalog_async(self: &Arc<Self>) {
-        let (_schema_count, accounts_res) = tokio::join!(
-            rclone_bridge::refresh_live_provider_schemas(),
-            rclone_bridge::list_remotes_with_types()
+    /// Persists the live rclone configuration to `<filesDir>/rclone/rclone.conf` via atomic
+    /// temp-file + `fsync` + `rename` + parent dir `fsync` AND mirrors every account into the
+    /// durable SQLite WAL `fm_accounts` vault + `fm_rclone_conf_backup`.
+    async fn persist_rclone_config_and_vault_async(&self, force_write: bool) {
+        let live_sections = match rclone_bridge::dump_config_sections().await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let vault_records = self.db.list_accounts();
+        let mut merged = account_records_to_sections(&vault_records);
+        for (name, kv) in live_sections {
+            merged.insert(name, kv);
+        }
+        if merged.is_empty() {
+            return;
+        }
+        let serialized = rclone_bridge::serialize_rclone_ini(&merged);
+        if !force_write && *self.last_persisted_conf.read() == serialized {
+            return;
+        }
+
+        let cfg_path = {
+            let p = rclone_bridge::get_config_path();
+            if p.is_empty() {
+                self.config_path.read().clone()
+            } else {
+                p
+            }
+        };
+        if !cfg_path.is_empty() {
+            let path_c = cfg_path.clone();
+            let ini_c = serialized.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                rclone_bridge::atomic_write_rclone_conf(&path_c, &ini_c)
+            })
+            .await;
+            if let Ok(Err(e)) = write_res {
+                log::warn!("PutAirRclone: atomic rclone.conf write failed: {}", e);
+            }
+        }
+
+        let records = sections_to_account_records(&merged);
+        let _ = self.db.upsert_accounts(&records);
+        let _ = self.db.save_rclone_conf_backup(&serialized);
+        *self.last_persisted_conf.write() = serialized;
+        log::info!(
+            "PutAirRclone: persisted_accounts={} path={}",
+            records.len(),
+            cfg_path
         );
+    }
+
+    pub async fn refresh_catalog_async(self: &Arc<Self>) {
+        let (_schema_count, dump_res) = tokio::join!(
+            rclone_bridge::refresh_live_provider_schemas(),
+            rclone_bridge::dump_config_sections()
+        );
+
+        let vault_records = self.db.list_accounts();
+        let mut merged_sections = account_records_to_sections(&vault_records);
+        let mut needs_rclone_resync = false;
+
+        if let Ok(live_sections) = dump_res {
+            let vault_had_extra = merged_sections
+                .keys()
+                .any(|k| !live_sections.contains_key(k));
+            for (name, kv) in &live_sections {
+                merged_sections.insert(name.clone(), kv.clone());
+            }
+            if !live_sections.is_empty() {
+                let live_records = sections_to_account_records(&live_sections);
+                let _ = self.db.upsert_accounts(&live_records);
+            }
+            if vault_had_extra && rclone_bridge::is_rclone_available() {
+                needs_rclone_resync = true;
+            }
+        }
+
+        // If the SQLite vault contained accounts not yet visible in librclone's live config,
+        // atomically rewrite `rclone.conf` and re-bind `config/setpath` so rclone loads them.
+        if needs_rclone_resync && !merged_sections.is_empty() {
+            let serialized = rclone_bridge::serialize_rclone_ini(&merged_sections);
+            let cfg_path = {
+                let p = rclone_bridge::get_config_path();
+                if p.is_empty() {
+                    self.config_path.read().clone()
+                } else {
+                    p
+                }
+            };
+            if !cfg_path.is_empty() {
+                let path_c = cfg_path.clone();
+                let ini_c = serialized.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    rclone_bridge::atomic_write_rclone_conf(&path_c, &ini_c)
+                })
+                .await;
+                let _ = rclone_bridge::set_config_path(&cfg_path).await;
+                let _ = rclone_bridge::dump_config_sections().await;
+            }
+            let _ = self.db.save_rclone_conf_backup(&serialized);
+            *self.last_persisted_conf.write() = serialized;
+        } else if !merged_sections.is_empty() {
+            let serialized = rclone_bridge::serialize_rclone_ini(&merged_sections);
+            if *self.last_persisted_conf.read() != serialized {
+                let _ = self.db.save_rclone_conf_backup(&serialized);
+                *self.last_persisted_conf.write() = serialized;
+            }
+        }
+
+        let final_accounts = sections_to_remote_accounts(&merged_sections);
 
         {
             let mut st = self.state.write();
-            if let Ok(accts) = accounts_res {
-                st.accounts = accts;
-                // Reconcile any window whose account no longer exists
-                let available_accts = st.accounts.clone();
-                for win in &mut st.windows {
-                    if win.provider_type == LOCAL_PROVIDER_ID {
-                        win.account_name = LOCAL_ACCOUNT_NAME.to_string();
-                        win.needs_account_setup = false;
-                        continue;
-                    }
-                    let acct_exists = available_accts.iter().any(|a| {
-                        Self::account_matches_provider(a, &win.provider_type)
-                            && a.name == win.account_name
-                    });
-                    if !acct_exists {
-                        if let Some(first) = available_accts
-                            .iter()
-                            .find(|a| Self::account_matches_provider(a, &win.provider_type))
-                        {
-                            win.account_name = first.name.clone();
-                            win.current_path.clear();
-                            win.needs_account_setup = false;
-                        } else {
-                            win.account_name.clear();
-                            win.needs_account_setup = true;
-                        }
-                    } else {
-                        win.needs_account_setup = false;
-                    }
+            st.accounts = final_accounts;
+            let available_accts = st.accounts.clone();
+            for win in &mut st.windows {
+                if win.provider_type == LOCAL_PROVIDER_ID {
+                    win.account_name = LOCAL_ACCOUNT_NAME.to_string();
+                    win.needs_account_setup = false;
+                    continue;
+                }
+                let acct_exists = available_accts.iter().any(|a| {
+                    Self::account_matches_provider(a, &win.provider_type)
+                        && a.name == win.account_name
+                });
+                if acct_exists {
+                    win.needs_account_setup = false;
+                } else if let Some(first) = available_accts
+                    .iter()
+                    .find(|a| Self::account_matches_provider(a, &win.provider_type))
+                {
+                    win.account_name = first.name.clone();
+                    win.current_path.clear();
+                    win.needs_account_setup = false;
+                } else {
+                    win.account_name.clear();
+                    win.needs_account_setup = true;
                 }
             }
         }
@@ -786,6 +924,7 @@ impl FileManagerEngine {
         window_id: Option<&str>,
     ) -> Result<Value, String> {
         rclone_bridge::create_remote(name, provider_type, params_json).await?;
+        self.persist_rclone_config_and_vault_async(true).await;
         self.refresh_catalog_async().await;
         let wid = window_id
             .filter(|s| !s.trim().is_empty())
@@ -795,7 +934,8 @@ impl FileManagerEngine {
     }
 
     /// Runs one step of rclone's `config/create` non-interactive state machine.
-    /// Automatically refreshes the provider/account catalog and selects the new remote when `done == true`.
+    /// Automatically persists to `rclone.conf` + SQLite WAL vault, refreshes the provider/account
+    /// catalog, and selects the new remote when `done == true`.
     pub async fn config_step(
         self: &Arc<Self>,
         account_name: &str,
@@ -816,6 +956,7 @@ impl FileManagerEngine {
         let is_done = step_val.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
         let is_ok = step_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if is_ok && is_done {
+            self.persist_rclone_config_and_vault_async(true).await;
             self.refresh_catalog_async().await;
             let active_wid = self.state.read().active_window_id.clone();
             let _ = self.select_account(&active_wid, account_name.trim());
@@ -829,12 +970,50 @@ impl FileManagerEngine {
         params_json: &str,
     ) -> Result<Value, String> {
         let res = rclone_bridge::update_remote(name, params_json).await?;
+        self.persist_rclone_config_and_vault_async(true).await;
         self.refresh_catalog_async().await;
         Ok(res)
     }
 
+    /// Explicit user logout/delete. This is the ONLY code path permitted to remove a cloud
+    /// account from `rclone.conf` and the SQLite WAL `fm_accounts` vault.
     pub async fn delete_account(self: &Arc<Self>, name: &str) -> Result<Value, String> {
-        let res = rclone_bridge::delete_remote(name).await?;
+        let trimmed_name = name.trim();
+        let res = rclone_bridge::delete_remote(trimmed_name).await?;
+        let _ = self.db.delete_account(trimmed_name);
+
+        let mut remaining = account_records_to_sections(&self.db.list_accounts());
+        if let Ok(live) = rclone_bridge::dump_config_sections().await {
+            for (k, v) in live {
+                if k != trimmed_name {
+                    remaining.insert(k, v);
+                }
+            }
+        }
+        remaining.remove(trimmed_name);
+
+        let serialized = rclone_bridge::serialize_rclone_ini(&remaining);
+        let cfg_path = {
+            let p = rclone_bridge::get_config_path();
+            if p.is_empty() {
+                self.config_path.read().clone()
+            } else {
+                p
+            }
+        };
+        if !cfg_path.is_empty() {
+            let path_c = cfg_path.clone();
+            let ini_c = serialized.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                rclone_bridge::atomic_write_rclone_conf(&path_c, &ini_c)
+            })
+            .await;
+            let _ = rclone_bridge::set_config_path(&cfg_path).await;
+        }
+        let _ = self.db.save_rclone_conf_backup(&serialized);
+        *self.last_persisted_conf.write() = serialized;
+
+        log::info!("PutAirRclone: deleted_account={}", trimmed_name);
         self.refresh_catalog_async().await;
         self.persist_windows_locked_safe();
         Ok(res)
@@ -844,13 +1023,25 @@ impl FileManagerEngine {
         self: &Arc<Self>,
         raw_conf_text: &str,
     ) -> Result<Vec<String>, String> {
+        let parsed_incoming = rclone_bridge::parse_rclone_ini(raw_conf_text)?;
         let imported = rclone_bridge::import_rclone_conf(raw_conf_text).await?;
+        let incoming_records = sections_to_account_records(&parsed_incoming);
+        let _ = self.db.upsert_accounts(&incoming_records);
+        self.persist_rclone_config_and_vault_async(true).await;
         self.refresh_catalog_async().await;
         Ok(imported)
     }
 
     pub async fn export_rclone_conf(&self) -> Result<String, String> {
-        rclone_bridge::export_rclone_conf().await
+        let exported = rclone_bridge::export_rclone_conf().await?;
+        if !exported.trim().is_empty() {
+            return Ok(exported);
+        }
+        if let Some(backup) = self.db.load_rclone_conf_backup() {
+            return Ok(backup);
+        }
+        let sections = account_records_to_sections(&self.db.list_accounts());
+        Ok(rclone_bridge::serialize_rclone_ini(&sections))
     }
 
     // -------------------------------------------------------------------------
@@ -1023,6 +1214,8 @@ impl FileManagerEngine {
         let quota_fut = rclone_bridge::about_quota(&remote_target, local_quota_path);
 
         let (list_res, quota_res) = tokio::join!(list_fut, quota_fut);
+        let cloud_rpc_succeeded =
+            provider_type != LOCAL_PROVIDER_ID && (list_res.is_ok() || quota_res.is_ok());
 
         {
             let mut st = self.state.write();
@@ -1053,6 +1246,15 @@ impl FileManagerEngine {
         }
 
         self.emit_fm_state_event("entries_loaded");
+
+        // Persist refreshed OAuth2 access/refresh tokens (Google Drive, OneDrive, Dropbox, etc.)
+        // asynchronously whenever rclone's live config changed after a successful cloud RPC.
+        if cloud_rpc_succeeded {
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.persist_rclone_config_and_vault_async(false).await;
+            });
+        }
     }
 
     pub fn set_search_query(
@@ -2106,6 +2308,7 @@ impl FileManagerEngine {
         let active_transfer_count = active_transfer_list.len() as u32;
 
         json!({
+            "initialized": self.is_initialized.load(AtomicOrdering::Acquire),
             "rcloneAvailable": rclone_bridge::is_rclone_available(),
             "providerCount": rclone_providers::cached_provider_count(),
             "activeProviderId": active_provider,
@@ -2376,4 +2579,142 @@ fn format_fm_eta(seconds: u64) -> String {
         format!("{}s", secs)
     }
 }
+
+// -----------------------------------------------------------------------------
+// Durable Account Vault & Pre-Init rclone.conf Reconciliation Helpers
+// -----------------------------------------------------------------------------
+
+fn sections_to_account_records(
+    sections: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<FmAccountRecord> {
+    let now = HistoryDb::now_ms();
+    let mut out = Vec::with_capacity(sections.len());
+    for (name, kv) in sections {
+        let clean_name = name.trim();
+        let raw_type = kv.get("type").map(|s| s.trim()).unwrap_or("");
+        if clean_name.is_empty() || raw_type.is_empty() || rclone_bridge::is_local_remote(clean_name) {
+            continue;
+        }
+        let provider_type = rclone_providers::normalize_rclone_type(raw_type);
+        let params_json = serde_json::to_string(kv).unwrap_or_else(|_| "{}".to_string());
+        out.push(FmAccountRecord {
+            account_name: clean_name.to_string(),
+            provider_type,
+            params_json,
+            updated_at_ms: now,
+        });
+    }
+    out
+}
+
+fn account_records_to_sections(
+    records: &[FmAccountRecord],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for rec in records {
+        let clean_name = rec.account_name.trim();
+        let clean_type = rec.provider_type.trim();
+        if clean_name.is_empty() || clean_type.is_empty() {
+            continue;
+        }
+        let mut kv: BTreeMap<String, String> =
+            serde_json::from_str(&rec.params_json).unwrap_or_default();
+        let has_type = kv.get("type").map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_type {
+            kv.insert("type".to_string(), clean_type.to_string());
+        }
+        sections.insert(clean_name.to_string(), kv);
+    }
+    sections
+}
+
+fn sections_to_remote_accounts(
+    sections: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<RemoteAccount> {
+    let mut accounts = vec![RemoteAccount {
+        name: LOCAL_ACCOUNT_NAME.to_string(),
+        provider_type: LOCAL_PROVIDER_ID.to_string(),
+        root_path: DEFAULT_LOCAL_ROOT.to_string(),
+        sub_provider: String::new(),
+    }];
+
+    let mut cloud_accounts = Vec::with_capacity(sections.len());
+    for (remote_name, kv) in sections {
+        let clean_name = remote_name.trim();
+        let raw_type = kv.get("type").map(|s| s.trim()).unwrap_or("");
+        if clean_name.is_empty() || raw_type.is_empty() || rclone_bridge::is_local_remote(clean_name) {
+            continue;
+        }
+        let ptype = rclone_providers::normalize_rclone_type(raw_type);
+        let sub_provider = kv
+            .get("provider")
+            .or_else(|| kv.get("vendor"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        cloud_accounts.push(RemoteAccount {
+            name: clean_name.to_string(),
+            provider_type: ptype,
+            root_path: String::new(),
+            sub_provider,
+        });
+    }
+    cloud_accounts.sort_by(|a, b| {
+        a.provider_type
+            .cmp(&b.provider_type)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    accounts.extend(cloud_accounts);
+    accounts
+}
+
+/// Runs synchronously on a blocking worker BEFORE `rclone_bridge::init_rclone`:
+/// ensures `<filesDir>/rclone/rclone.conf` exists and contains every account saved in the
+/// SQLite WAL vault (`fm_accounts` / `fm_rclone_conf_backup`), restoring atomically if missing
+/// or truncated.
+fn restore_rclone_conf_before_init(db: &FileManagerDb, conf_path: &str) -> String {
+    let disk_raw = std::fs::read_to_string(conf_path).unwrap_or_default();
+    let disk_sections = rclone_bridge::parse_rclone_ini(&disk_raw).unwrap_or_default();
+
+    let backup_raw = db.load_rclone_conf_backup().unwrap_or_default();
+    let backup_sections = rclone_bridge::parse_rclone_ini(&backup_raw).unwrap_or_default();
+
+    let vault_records = db.list_accounts();
+    let vault_sections = account_records_to_sections(&vault_records);
+
+    let mut merged = disk_sections.clone();
+    for (name, kv) in backup_sections {
+        merged.entry(name).or_insert(kv);
+    }
+    for (name, kv) in vault_sections {
+        merged.entry(name).or_insert(kv);
+    }
+
+    if merged.is_empty() {
+        return String::new();
+    }
+
+    let serialized = rclone_bridge::serialize_rclone_ini(&merged);
+    let disk_missing_or_incomplete = disk_raw.trim().is_empty() || merged.len() > disk_sections.len();
+
+    if disk_missing_or_incomplete {
+        if let Err(e) = rclone_bridge::atomic_write_rclone_conf(conf_path, &serialized) {
+            log::warn!("PutAirRclone: failed restoring rclone.conf before init: {}", e);
+        } else {
+            log::info!(
+                "PutAirRclone: restored rclone.conf before init path={} remotes={}",
+                conf_path,
+                merged.len()
+            );
+        }
+    }
+
+    if !disk_sections.is_empty() {
+        let records = sections_to_account_records(&merged);
+        let _ = db.upsert_accounts(&records);
+        let _ = db.save_rclone_conf_backup(&serialized);
+    }
+
+    serialized
+}
+
 

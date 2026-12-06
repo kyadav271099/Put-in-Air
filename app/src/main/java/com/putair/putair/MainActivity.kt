@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
+import android.webkit.CookieManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -118,6 +119,9 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         (application as? PutInAirApp)?.onActivityStopped(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
         ensureBackgroundUploadServiceIfActive(pulseWebViews = true, pulseDelayMs = 300L)
     }
 
