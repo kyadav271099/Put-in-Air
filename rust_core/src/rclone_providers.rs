@@ -1080,7 +1080,7 @@ pub fn normalize_rclone_type(raw: &str) -> String {
         "proton" | "proton_drive" => "protondrive".to_string(),
         "icloud" | "icloud_drive" => "iclouddrive".to_string(),
         "1fichier" => "fichier".to_string(),
-        other => other,
+        other => other.to_string(),
     }
 }
 

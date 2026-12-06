@@ -486,21 +486,29 @@ impl FileManagerEngine {
     }
 
     pub fn switch_window(self: &Arc<Self>, window_id: &str) -> bool {
-        let mut should_refresh = false;
         let wid = window_id.trim().to_string();
-        {
+        let should_refresh = {
             let mut st = self.state.write();
-            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+            let Some((needs_refresh, provider_type, account_name)) = st
+                .windows
+                .iter()
+                .find(|w| w.window_id == wid)
+                .map(|w| {
+                    (
+                        w.entries.is_empty() && !w.is_loading && !w.needs_account_setup,
+                        w.provider_type.clone(),
+                        w.account_name.clone(),
+                    )
+                })
+            else {
                 return false;
             };
             st.active_window_id = wid.clone();
-            if win.entries.is_empty() && !win.is_loading && !win.needs_account_setup {
-                should_refresh = true;
-            }
-            st.prefs.last_provider_type = win.provider_type.clone();
-            st.prefs.last_account_name = win.account_name.clone();
+            st.prefs.last_provider_type = provider_type;
+            st.prefs.last_account_name = account_name;
             let _ = self.db.save_prefs(&st.prefs);
-        }
+            needs_refresh
+        };
 
         self.emit_fm_state_event("window_switched");
 
@@ -527,8 +535,8 @@ impl FileManagerEngine {
             st.windows.remove(idx);
             if st.active_window_id == wid {
                 let next_idx = idx.min(st.windows.len().saturating_sub(1));
-                if let Some(next_win) = st.windows.get(next_idx) {
-                    st.active_window_id = next_win.window_id.clone();
+                if let Some(next_id) = st.windows.get(next_idx).map(|w| w.window_id.clone()) {
+                    st.active_window_id = next_id;
                 }
             }
         }
