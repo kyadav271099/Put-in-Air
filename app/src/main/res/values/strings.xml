@@ -173,12 +173,22 @@
     <!-- In-App OAuth Browser Overlay -->
     <string name="fm_oauth_signing_in_to">Signing in to %1$s…</string>
     <string name="fm_oauth_sign_in_button">Sign in with In-App Browser</string>
+    <string name="fm_oauth_sign_in_google">Sign in with Google</string>
     <string name="fm_oauth_use_system_browser">System Browser</string>
     <string name="fm_oauth_use_system_browser_cd">Open sign-in page in system browser</string>
     <string name="fm_oauth_cancel_cd">Cancel OAuth sign-in</string>
     <string name="fm_oauth_waiting_callback">Waiting for authorization…</string>
     <string name="fm_oauth_exchanging_token">Completing secure sign-in…</string>
+    <string name="fm_oauth_waiting_browser_title">Waiting for browser sign-in…</string>
+    <string name="fm_oauth_waiting_browser_body">Complete sign-in for %1$s in Chrome Custom Tabs. Your account connects and saves automatically as soon as you approve access.</string>
+    <string name="fm_oauth_reopen_browser">Reopen Browser</string>
+    <string name="fm_oauth_custom_client_saved">Saved custom Client ID active</string>
+    <string name="fm_oauth_gdrive_client_tip_title">Custom Google Client ID (Optional — Recommended for 2026)</string>
+    <string name="fm_oauth_gdrive_client_tip_body">Create a free Desktop OAuth 2.0 Client ID in Google Cloud Console (with Google Drive API enabled) for dedicated rate limits and zero shared-client warnings. Saved once and reused automatically.</string>
+    <string name="fm_oauth_gdrive_open_console">Open Google Cloud Console</string>
     <string name="fm_oauth_google_fallback_title">Browser check detected?</string>
-    <string name="fm_oauth_google_fallback_body">If this provider blocks embedded sign-in, continue in your system browser and return here to finish automatically.</string>
-    <string name="fm_oauth_google_fallback_action">Continue in System Browser</string>
+    <string name="fm_oauth_google_fallback_body">If this provider blocks embedded sign-in, continue in Chrome Custom Tabs and return here to finish automatically.</string>
+    <string name="fm_oauth_google_fallback_action">Continue in Browser</string>
+    <string name="notif_oauth_keepalive_title">Signing in to %1$s…</string>
+    <string name="notif_oauth_keepalive_text">Keeping local OAuth callback active while you authorize in browser.</string>
 </resources>

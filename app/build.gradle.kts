@@ -157,6 +157,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.navigation.compose)
   implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+  implementation(libs.androidx.browser)
   implementation(libs.androidx.webkit)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)

@@ -1,6 +1,7 @@
 package com.putair.putair.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -17,8 +18,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -38,18 +41,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,12 +67,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -74,71 +80,64 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
-import com.putair.putair.NativeBridge
 import com.putair.putair.R
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.putair.putair.upload.UploadForegroundService
+import java.util.Locale
 
 /**
  * Dedicated in-window OAuth2 Browser Overlay (zero `Dialog` / `ModalBottomSheet` windows).
  *
- * Features:
- * - Clean Chrome mobile User-Agent (strips `; wv` & `Version/x.y`), Chrome `UserAgentMetadata`,
- *   and empty `X-Requested-With` header allowlist to avoid `403: disallowed_useragent`.
- * - Full cookies + 3rd-party cookies + DOM storage + popup window support (`onCreateWindow`)
- *   for Google, Microsoft/OneDrive, Dropbox, Box, pCloud, Yandex, etc.
- * - Zero AdBlock interception; allows `http://127.0.0.1:53682/?code=...&state=...` redirect
- *   directly into rclone's local loopback listener.
- * - Polls `NativeBridge.fmGetOAuthStatusJson()` every 300ms on `Dispatchers.IO` and
- *   automatically flushes cookies, destroys the OAuth WebView, and hands off to the File Manager
- *   when Rust reports `"completed"`, `"needs_step"`, `"error"`, or `"cancelled"`.
- * - 1-tap **"System Browser"** fallback button (plus inline banner if a provider returns 403 /
- *   `disallowed_useragent`).
+ * - **Google OAuth (`drive`, `googlephotos`, `googlecloudstorage`, or `accounts.google.com`)**:
+ *   Immediately engages `UploadForegroundService.startForOAuthKeepAlive(...)` so Android 17 never
+ *   freezes `librclone.so`'s `127.0.0.1:53682` callback listener, launches **Chrome Custom Tabs**
+ *   (eliminating Google's `403: disallowed_useragent`), and displays a sleek Material 3 Expressive
+ *   `"Waiting for browser sign-in…"` card with 1-tap **"Reopen Browser"** and **"Cancel"**.
+ * - **All other OAuth providers (Dropbox, OneDrive, Box, pCloud, Yandex, etc.)**:
+ *   Uses the fast embedded Chrome-identity `WebView` with zero AdBlock interception, popup support,
+ *   and 1-tap Chrome Custom Tabs fallback if a provider ever blocks embedded login.
+ * - **Single Reactive Poller:** OAuth completion/step transitions are driven exclusively by
+ *   `FileManagerScreen`'s 250ms reactive poller + `ON_RESUME` check (no competing pollers).
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InAppOAuthBrowserOverlay(
     request: FmOAuthBrowserRequest,
-    onOAuthCompleted: (accountName: String, providerType: String) -> Unit,
-    onOAuthNeedsStep: (FmOAuthStatusUi) -> Unit,
-    onOAuthError: (String) -> Unit,
-    onCancelled: () -> Unit,
-    onSystemBrowserLaunched: () -> Unit,
+    statusMessage: String,
+    onCancel: () -> Unit,
+    onCustomTabLaunched: () -> Unit,
+    onError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
-    val currentOnCompleted by rememberUpdatedState(onOAuthCompleted)
-    val currentOnNeedsStep by rememberUpdatedState(onOAuthNeedsStep)
-    val currentOnError by rememberUpdatedState(onOAuthError)
-    val currentOnCancelled by rememberUpdatedState(onCancelled)
-    val currentOnSystemBrowserLaunched by rememberUpdatedState(onSystemBrowserLaunched)
+    val currentOnCancel by rememberUpdatedState(onCancel)
+    val currentOnCustomTabLaunched by rememberUpdatedState(onCustomTabLaunched)
+    val currentOnError by rememberUpdatedState(onError)
 
+    val preferCustomTabsInitial = remember(request.providerId, request.authUrl) {
+        shouldUseCustomTabsForOAuth(request.providerId, request.authUrl)
+    }
+    var useCustomTabsMode by remember(request.authUrl, request.authUrlSeq) {
+        mutableStateOf(preferCustomTabsInitial)
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var loadProgress by remember { mutableIntStateOf(10) }
-    var currentHostLabel by remember(request.authUrl) {
+    var loadProgress by remember(request.authUrl, request.authUrlSeq) { mutableIntStateOf(10) }
+    var currentHostLabel by remember(request.authUrl, request.authUrlSeq) {
         mutableStateOf(extractHostLabel(request.authUrl))
     }
-    var statusLabel by remember(request.authUrl) {
-        mutableStateOf(context.getString(R.string.fm_oauth_waiting_callback))
-    }
-    var showSystemBrowserBanner by remember(request.authUrl) { mutableStateOf(false) }
-    var handedOff by remember(request.authUrl) { mutableStateOf(false) }
-    var isCancelling by remember(request.authUrl) { mutableStateOf(false) }
+    var localStatusOverride by remember(request.authUrl, request.authUrlSeq) { mutableStateOf("") }
+    var showCustomTabBanner by remember(request.authUrl, request.authUrlSeq) { mutableStateOf(false) }
 
     fun destroyOAuthWebView() {
         val wv = webViewRef
@@ -157,32 +156,31 @@ fun InAppOAuthBrowserOverlay(
         }
     }
 
-    fun launchSystemBrowser() {
-        keyboardController?.hide()
-        focusManager.clearFocus()
-        runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(request.authUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            currentOnSystemBrowserLaunched()
-        }.onFailure {
-            currentOnError("Could not open system browser.")
-        }
-    }
-
-    fun cancelFlow() {
-        if (handedOff || isCancelling) return
-        isCancelling = true
-        handedOff = true
+    fun launchOAuthCustomTab() {
         keyboardController?.hide()
         focusManager.clearFocus()
         destroyOAuthWebView()
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                NativeBridge.fmCancelOAuthLogin()
-            }
-            currentOnCancelled()
+        useCustomTabsMode = true
+        UploadForegroundService.startForOAuthKeepAlive(context, request.providerDisplayName)
+        val launched = launchChromeCustomTabOrBrowser(context, request.authUrl)
+        if (launched) {
+            currentOnCustomTabLaunched()
+        } else {
+            UploadForegroundService.stopOAuthKeepAlive(context)
+            currentOnError("Could not open browser for sign-in.")
+        }
+    }
+
+    // Auto-launch Chrome Custom Tabs immediately for Google OAuth providers
+    LaunchedEffect(request.authUrl, request.authUrlSeq, preferCustomTabsInitial) {
+        if (preferCustomTabsInitial) {
+            launchOAuthCustomTab()
+        }
+    }
+
+    DisposableEffect(request.authUrl, request.authUrlSeq) {
+        onDispose {
+            destroyOAuthWebView()
         }
     }
 
@@ -193,70 +191,33 @@ fun InAppOAuthBrowserOverlay(
                 keyboardController?.hide()
                 focusManager.clearFocus()
             }
-            webViewRef?.canGoBack() == true -> {
+            !useCustomTabsMode && webViewRef?.canGoBack() == true -> {
                 webViewRef?.goBack()
             }
-            else -> cancelFlow()
-        }
-    }
-
-    // Poll Rust OAuth state machine every 300ms strictly while this overlay is open
-    LaunchedEffect(request.authUrl, request.accountName) {
-        while (isActive && !handedOff) {
-            val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetOAuthStatusJson() }
-            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
-            when (parsed.status) {
-                "exchanging_token" -> {
-                    statusLabel = context.getString(R.string.fm_oauth_exchanging_token)
-                }
-
-                "completed" -> {
-                    handedOff = true
-                    withContext(Dispatchers.IO) {
-                        runCatching { CookieManager.getInstance().flush() }
-                    }
-                    destroyOAuthWebView()
-                    currentOnCompleted(
-                        parsed.accountName.ifBlank { request.accountName },
-                        parsed.providerType.ifBlank { request.providerId }
-                    )
-                    return@LaunchedEffect
-                }
-
-                "needs_step" -> {
-                    handedOff = true
-                    withContext(Dispatchers.IO) {
-                        runCatching { CookieManager.getInstance().flush() }
-                    }
-                    destroyOAuthWebView()
-                    currentOnNeedsStep(parsed)
-                    return@LaunchedEffect
-                }
-
-                "error" -> {
-                    handedOff = true
-                    destroyOAuthWebView()
-                    currentOnError(parsed.error.ifBlank { "OAuth sign-in failed." })
-                    return@LaunchedEffect
-                }
-
-                "cancelled", "idle" -> {
-                    if (!isCancelling) {
-                        handedOff = true
-                        destroyOAuthWebView()
-                        currentOnCancelled()
-                    }
-                    return@LaunchedEffect
-                }
+            else -> {
+                destroyOAuthWebView()
+                currentOnCancel()
             }
-            delay(300L)
         }
     }
 
-    DisposableEffect(request.authUrl) {
-        onDispose {
-            destroyOAuthWebView()
-        }
+    val effectiveStatus = localStatusOverride.ifBlank {
+        statusMessage.ifBlank { stringResource(R.string.fm_oauth_waiting_callback) }
+    }
+
+    if (useCustomTabsMode) {
+        OAuthCustomTabsWaitingOverlay(
+            providerDisplayName = request.providerDisplayName,
+            accountName = request.accountName,
+            statusMessage = effectiveStatus,
+            onReopenBrowser = ::launchOAuthCustomTab,
+            onCancel = {
+                destroyOAuthWebView()
+                currentOnCancel()
+            },
+            modifier = modifier
+        )
+        return
     }
 
     Surface(
@@ -277,9 +238,12 @@ fun InAppOAuthBrowserOverlay(
             OAuthBrowserTopBar(
                 providerDisplayName = request.providerDisplayName,
                 hostLabel = currentHostLabel,
-                statusLabel = statusLabel,
-                onUseSystemBrowser = ::launchSystemBrowser,
-                onCancel = ::cancelFlow
+                statusLabel = effectiveStatus,
+                onUseSystemBrowser = ::launchOAuthCustomTab,
+                onCancel = {
+                    destroyOAuthWebView()
+                    currentOnCancel()
+                }
             )
 
             if (loadProgress in 1..99) {
@@ -296,9 +260,9 @@ fun InAppOAuthBrowserOverlay(
                 )
             }
 
-            AnimatedVisibility(visible = showSystemBrowserBanner) {
+            AnimatedVisibility(visible = showCustomTabBanner) {
                 OAuthSystemBrowserFallbackBanner(
-                    onContinueInSystemBrowser = ::launchSystemBrowser
+                    onContinueInSystemBrowser = ::launchOAuthCustomTab
                 )
             }
 
@@ -315,15 +279,146 @@ fun InAppOAuthBrowserOverlay(
                         onHostChanged = { host ->
                             if (host.isNotBlank()) currentHostLabel = host
                         },
-                        onDisallowedAgentDetected = { showSystemBrowserBanner = true },
+                        onDisallowedAgentDetected = { showCustomTabBanner = true },
                         onLoopbackReached = {
-                            statusLabel = ctx.getString(R.string.fm_oauth_exchanging_token)
+                            localStatusOverride = ctx.getString(R.string.fm_oauth_exchanging_token)
                         }
                     ).also { created ->
                         webViewRef = created
                     }
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun OAuthCustomTabsWaitingOverlay(
+    providerDisplayName: String,
+    accountName: String,
+    statusMessage: String,
+    onReopenBrowser: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(20.dp)
+            .testTag("fm_oauth_custom_tabs_waiting_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 420.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(24.dp))
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = colors.onPrimaryContainer,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.fm_oauth_waiting_browser_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+
+            Text(
+                text = stringResource(R.string.fm_oauth_waiting_browser_body, providerDisplayName),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+
+            if (accountName.isNotBlank()) {
+                Text(
+                    text = "$providerDisplayName • $accountName",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.primary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+            )
+
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(2.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("fm_oauth_cancel_button")
+                ) {
+                    Text(stringResource(R.string.action_cancel), maxLines = 1)
+                }
+
+                Button(
+                    onClick = onReopenBrowser,
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .height(48.dp)
+                        .testTag("fm_oauth_reopen_browser_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInBrowser,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.fm_oauth_reopen_browser),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -458,9 +553,39 @@ private fun OAuthSystemBrowserFallbackBanner(
     }
 }
 
+internal fun shouldUseCustomTabsForOAuth(providerId: String, authUrl: String): Boolean {
+    val base = providerId.substringBefore(':').lowercase(Locale.US).trim()
+    if (base == "drive" || base == "googlephotos" || base == "googlecloudstorage" || base == "gcs") {
+        return true
+    }
+    val host = extractHostLabel(authUrl).lowercase(Locale.US)
+    return host == "accounts.google.com" || host.endsWith(".accounts.google.com")
+}
+
+internal fun launchChromeCustomTabOrBrowser(context: Context, url: String): Boolean {
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+    val customTabOk = runCatching {
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .setUrlBarHidingEnabled(false)
+            .build()
+        customTabsIntent.launchUrl(context, uri)
+        true
+    }.getOrDefault(false)
+    if (customTabOk) return true
+
+    return runCatching {
+        val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(fallback)
+        true
+    }.getOrDefault(false)
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun createOAuthWebView(
-    context: android.content.Context,
+    context: Context,
     initialUrl: String,
     onProgress: (Int) -> Unit,
     onHostChanged: (String) -> Unit,
@@ -509,8 +634,6 @@ private fun createOAuthWebView(
             isUserGesture: Boolean,
             resultMsg: Message?
         ): Boolean {
-            // Route OAuth SSO / MFA popups directly into the main OAuth WebView so auth flows
-            // (Microsoft/Google/Apple/Dropbox popups) never drop silently.
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
             val tempChild = WebView(context)
             tempChild.settings.javaScriptEnabled = true
@@ -547,16 +670,13 @@ private fun createOAuthWebView(
             request: WebResourceRequest?
         ): Boolean {
             val uri = request?.url ?: return false
-            val scheme = uri.scheme?.lowercase().orEmpty()
-            // Always load http/https (including http://127.0.0.1:53682/?code=...&state=...) directly
-            // inside this WebView so rclone's local loopback listener captures the OAuth callback.
+            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
             if (scheme == "http" || scheme == "https") {
                 if (isLoopbackHost(uri.host)) {
                     onLoopbackReached()
                 }
                 return false
             }
-            // Allow external custom-scheme intents (e.g. authenticator / passkey / FIDO apps)
             return runCatching {
                 context.startActivity(
                     Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -568,10 +688,7 @@ private fun createOAuthWebView(
         override fun shouldInterceptRequest(
             view: WebView?,
             request: WebResourceRequest?
-        ): WebResourceResponse? {
-            // Zero AdBlock interception in the OAuth WebView
-            return null
-        }
+        ): WebResourceResponse? = null
 
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
@@ -602,7 +719,7 @@ private fun createOAuthWebView(
         ) {
             super.onReceivedHttpError(view, request, errorResponse)
             if (request?.isForMainFrame == true && errorResponse?.statusCode == 403) {
-                val host = request.url?.host.orEmpty().lowercase()
+                val host = request.url?.host.orEmpty().lowercase(Locale.US)
                 if (host.contains("google.com") || host.contains("accounts.")) {
                     onDisallowedAgentDetected()
                 }
@@ -616,7 +733,6 @@ private fun createOAuthWebView(
         ) {
             super.onReceivedError(view, request, error)
             if (request?.isForMainFrame == true && isLoopbackHost(request.url?.host)) {
-                // Loopback callback page may close immediately once rclone receives the token
                 onLoopbackReached()
             }
         }
@@ -686,7 +802,7 @@ private fun extractHostLabel(url: String): String =
     runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
 
 private fun isLoopbackHost(host: String?): Boolean {
-    val h = host?.lowercase()?.trim() ?: return false
+    val h = host?.lowercase(Locale.US)?.trim() ?: return false
     return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
 }
 
@@ -694,8 +810,8 @@ private fun isLoopbackUrl(url: String): Boolean =
     isLoopbackHost(extractHostLabel(url))
 
 private fun looksLikeDisallowedUserAgent(url: String, title: String?): Boolean {
-    val u = url.lowercase()
-    val t = title.orEmpty().lowercase()
+    val u = url.lowercase(Locale.US)
+    val t = title.orEmpty().lowercase(Locale.US)
     return u.contains("disallowed_useragent") ||
         t.contains("disallowed_useragent") ||
         (t.contains("403") && (u.contains("accounts.google.com") || t.contains("access blocked")))

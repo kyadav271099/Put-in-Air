@@ -191,8 +191,29 @@ class UploadForegroundService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                oauthKeepAliveUntilMs = 0L
+                oauthKeepAliveProvider = ""
                 stopForegroundAndCleanup(postCompletion = false, completedName = "")
                 return START_NOT_STICKY
+            }
+            ACTION_OAUTH_KEEPALIVE_START -> {
+                val provider = intent.getStringExtra(EXTRA_OAUTH_PROVIDER).orEmpty().ifBlank { "Cloud" }
+                oauthKeepAliveProvider = provider
+                oauthKeepAliveUntilMs = SystemClock.elapsedRealtime() + OAUTH_KEEPALIVE_MAX_MS
+                promoteToForegroundImmediate()
+                acquireTransferLocks(forceRenew = false)
+                startNotificationTickerLoop()
+            }
+            ACTION_OAUTH_KEEPALIVE_STOP -> {
+                oauthKeepAliveUntilMs = 0L
+                oauthKeepAliveProvider = ""
+                val app = application as? PutInAirApp
+                val pausedCaptcha = NativeBridge.uploads.value.any { it.status == "CAPTCHA_REQUIRED" }
+                if (!hasActiveTransferWork(app) && !pausedCaptcha) {
+                    stopForegroundAndCleanup(postCompletion = false, completedName = "")
+                    return START_NOT_STICKY
+                }
+                promoteToForegroundImmediate()
             }
             ACTION_PAUSE -> {
                 val id = intent.getStringExtra(EXTRA_UPLOAD_ID)
@@ -227,11 +248,22 @@ class UploadForegroundService : Service() {
 
     private fun promoteToForegroundImmediate(): NotificationSummary {
         val summary = NativeBridge.getNotificationSummary()
+        val hasUploads = summary.activeCount > 0 || NativeBridge.getActiveUploadCount() > 0
         if (summary.activeCount > 0) {
             sawActiveUpload = true
             lastSeenActiveFileTitle = summary.title
         }
-        val notification = buildProgressNotification(summary)
+        val useOAuthNotif = !hasUploads && isOAuthKeepAliveActive()
+        val notification = if (useOAuthNotif) {
+            buildOAuthKeepAliveNotification(oauthKeepAliveProvider)
+        } else {
+            buildProgressNotification(summary)
+        }
+        val renderedKey = if (useOAuthNotif) {
+            "oauth|${oauthKeepAliveProvider}"
+        } else {
+            summaryKey(summary)
+        }
         synchronized(notifyLock) {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -245,7 +277,7 @@ class UploadForegroundService : Service() {
                 fgsType
             )
             isInForeground = true
-            lastRenderedKey = summaryKey(summary)
+            lastRenderedKey = renderedKey
         }
         publishRuntimeProof()
         return summary
@@ -296,6 +328,9 @@ class UploadForegroundService : Service() {
                     acquireTransferLocks(forceRenew = false)
                     startWebViewKeepAliveLoop(app)
                     pushProgressNotification(summary)
+                } else if (isOAuthKeepAliveActive()) {
+                    acquireTransferLocks(forceRenew = false)
+                    pushOAuthKeepAliveNotification(oauthKeepAliveProvider)
                 } else {
                     val sinceStartMs = SystemClock.elapsedRealtime() - lastStartCommandElapsedMs
                     val pausedCaptcha = NativeBridge.uploads.value.any { it.status == "CAPTCHA_REQUIRED" }
@@ -316,6 +351,31 @@ class UploadForegroundService : Service() {
                     }
                 }
                 delay(NOTIFY_REFRESH_INTERVAL_MS)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun pushOAuthKeepAliveNotification(providerName: String) {
+        val nextKey = "oauth|$providerName"
+        val notification = buildOAuthKeepAliveNotification(providerName)
+        synchronized(notifyLock) {
+            if (!isInForeground) {
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, NOTIF_ID_PROGRESS, notification, fgsType)
+                isInForeground = true
+                lastRenderedKey = nextKey
+            } else if (nextKey != lastRenderedKey) {
+                if (canPostNotifications(this)) {
+                    runCatching {
+                        NotificationManagerCompat.from(this).notify(NOTIF_ID_PROGRESS, notification)
+                    }
+                }
+                lastRenderedKey = nextKey
             }
         }
     }
@@ -377,6 +437,8 @@ class UploadForegroundService : Service() {
         }
         sawActiveUpload = false
         lastSeenActiveFileTitle = ""
+        oauthKeepAliveUntilMs = 0L
+        oauthKeepAliveProvider = ""
         isStartingOrRunning.set(false)
         Log.i(UPLOAD_LOG_TAG, "fgs_stop")
         publishRuntimeProof()
@@ -526,6 +588,31 @@ class UploadForegroundService : Service() {
         return builder.build()
     }
 
+    private fun buildOAuthKeepAliveNotification(providerName: String): Notification {
+        val label = providerName.ifBlank { "Cloud" }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_UPLOADS)
+            .setSmallIcon(R.drawable.ic_notification_upload)
+            .setContentTitle(getString(R.string.notif_oauth_keepalive_title, label))
+            .setContentText(getString(R.string.notif_oauth_keepalive_text))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(contentPi)
+            .setProgress(0, 0, true)
+            .build()
+    }
+
     private fun acquireTransferLocks(forceRenew: Boolean = false) {
         val nowElapsed = SystemClock.elapsedRealtime()
         synchronized(resourceLock) {
@@ -612,8 +699,20 @@ class UploadForegroundService : Service() {
         private const val WEBVIEW_KEEPALIVE_INTERVAL_MS = 5_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L // Renewable 30-min WakeLock window
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L // Refresh every 10 min
+        private const val OAUTH_KEEPALIVE_MAX_MS = 3 * 60 * 1000L // 3-min max Custom Tabs OAuth window
 
         private val isStartingOrRunning = AtomicBoolean(false)
+
+        @Volatile
+        private var oauthKeepAliveUntilMs: Long = 0L
+
+        @Volatile
+        private var oauthKeepAliveProvider: String = ""
+
+        private fun isOAuthKeepAliveActive(): Boolean {
+            val until = oauthKeepAliveUntilMs
+            return until > 0L && SystemClock.elapsedRealtime() < until
+        }
 
         private val _runtimeState = MutableStateFlow(ForegroundServiceProofState())
         val runtimeState: StateFlow<ForegroundServiceProofState> = _runtimeState.asStateFlow()
@@ -630,10 +729,13 @@ class UploadForegroundService : Service() {
         const val ACTION_PAUSE = "com.putair.putair.upload.ACTION_PAUSE"
         const val ACTION_RESUME = "com.putair.putair.upload.ACTION_RESUME"
         const val ACTION_CANCEL = "com.putair.putair.upload.ACTION_CANCEL"
+        const val ACTION_OAUTH_KEEPALIVE_START = "com.putair.putair.upload.ACTION_OAUTH_KEEPALIVE_START"
+        const val ACTION_OAUTH_KEEPALIVE_STOP = "com.putair.putair.upload.ACTION_OAUTH_KEEPALIVE_STOP"
 
         const val EXTRA_UPLOAD_ID = "extra_upload_id"
         const val EXTRA_CAPTCHA_URL = "extra_captcha_url"
         const val EXTRA_CAPTCHA_UPLOAD_ID = "extra_captcha_upload_id"
+        const val EXTRA_OAUTH_PROVIDER = "extra_oauth_provider"
 
         fun canPostNotifications(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -665,6 +767,44 @@ class UploadForegroundService : Service() {
             }
         }
 
+        /**
+         * Keeps the process & `librclone.so` loopback socket (`127.0.0.1:53682`) alive while
+         * Chrome Custom Tabs is open for Google/OAuth2 authorization (auto-expires after 3 min).
+         */
+        fun startForOAuthKeepAlive(context: Context, providerName: String): Boolean {
+            val appCtx = context.applicationContext
+            ensureNotificationChannels(appCtx)
+            oauthKeepAliveProvider = providerName.ifBlank { "Cloud" }
+            oauthKeepAliveUntilMs = SystemClock.elapsedRealtime() + OAUTH_KEEPALIVE_MAX_MS
+            val intent = Intent(appCtx, UploadForegroundService::class.java).apply {
+                action = ACTION_OAUTH_KEEPALIVE_START
+                putExtra(EXTRA_OAUTH_PROVIDER, oauthKeepAliveProvider)
+            }
+            return try {
+                isStartingOrRunning.set(true)
+                ContextCompat.startForegroundService(appCtx, intent)
+                true
+            } catch (e: Throwable) {
+                Log.w(TAG, "Unable to start OAuth keep-alive FGS: ${e.message}")
+                false
+            }
+        }
+
+        fun stopOAuthKeepAlive(context: Context) {
+            val wasActive = oauthKeepAliveUntilMs > 0L
+            oauthKeepAliveUntilMs = 0L
+            oauthKeepAliveProvider = ""
+            if (!wasActive) return
+            if (!isStartingOrRunning.get() && !_runtimeState.value.serviceActive) return
+            val appCtx = context.applicationContext
+            runCatching {
+                val intent = Intent(appCtx, UploadForegroundService::class.java).apply {
+                    action = ACTION_OAUTH_KEEPALIVE_STOP
+                }
+                appCtx.startService(intent)
+            }
+        }
+
         fun ensureRunning(context: Context) {
             if (_runtimeState.value.serviceActive) {
                 isStartingOrRunning.set(true)
@@ -677,6 +817,8 @@ class UploadForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            oauthKeepAliveUntilMs = 0L
+            oauthKeepAliveProvider = ""
             val appCtx = context.applicationContext
             runCatching {
                 appCtx.stopService(Intent(appCtx, UploadForegroundService::class.java))

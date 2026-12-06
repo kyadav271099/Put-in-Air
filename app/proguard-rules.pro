@@ -75,10 +75,11 @@
 }
 
 # -----------------------------------------------------------------------------
-# 4. AndroidX WebKit (ProxyController, DocumentStartScript, WebViewCompat)
+# 4. AndroidX WebKit & Browser Custom Tabs
 # -----------------------------------------------------------------------------
 -keep class androidx.webkit.** { *; }
 -keep class org.chromium.support_lib_boundary.** { *; }
+-keep class androidx.browser.customtabs.** { *; }
 
 # -----------------------------------------------------------------------------
 # 5. Clean R8 Full-Mode Suppression for Optional Third-Party JVM References

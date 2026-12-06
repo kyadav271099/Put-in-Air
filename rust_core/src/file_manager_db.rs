@@ -46,6 +46,15 @@ pub struct FmAccountRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FmProviderOAuthClient {
+    pub provider_type: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FmWindowRecord {
     pub window_id: String,
     pub tab_order: i32,
@@ -121,6 +130,13 @@ impl FileManagerDb {
             CREATE TABLE IF NOT EXISTS fm_kv (
                 key TEXT PRIMARY KEY NOT NULL,
                 value TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS fm_provider_oauth_clients (
+                provider_type TEXT PRIMARY KEY NOT NULL,
+                client_id TEXT NOT NULL,
+                client_secret TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             );
 
@@ -295,6 +311,73 @@ impl FileManagerDb {
         )
         .ok()
         .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Persists the user's custom OAuth `client_id` and `client_secret` for a provider
+    /// (e.g. `"drive"`, `"dropbox"`, `"onedrive"`) so future accounts of that provider
+    /// reuse them automatically across restarts.
+    pub fn save_provider_oauth_client(
+        &self,
+        provider_type: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> rusqlite::Result<()> {
+        let clean_provider = provider_type
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let clean_id = client_id.trim();
+        let clean_secret = client_secret.trim();
+        if clean_provider.is_empty() || clean_id.is_empty() {
+            return Ok(());
+        }
+        let now = HistoryDb::now_ms();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO fm_provider_oauth_clients (provider_type, client_id, client_secret, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider_type) DO UPDATE SET
+                client_id = excluded.client_id,
+                client_secret = excluded.client_secret,
+                updated_at_ms = excluded.updated_at_ms",
+            params![clean_provider, clean_id, clean_secret, now],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    /// Loads any saved custom OAuth `client_id` / `client_secret` for the given provider.
+    pub fn load_provider_oauth_client(&self, provider_type: &str) -> Option<FmProviderOAuthClient> {
+        let clean_provider = provider_type
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if clean_provider.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT provider_type, client_id, client_secret, updated_at_ms
+             FROM fm_provider_oauth_clients
+             WHERE provider_type = ?1",
+            params![clean_provider],
+            |row| {
+                Ok(FmProviderOAuthClient {
+                    provider_type: row.get(0)?,
+                    client_id: row.get(1)?,
+                    client_secret: row.get(2)?,
+                    updated_at_ms: row.get(3)?,
+                })
+            },
+        )
+        .ok()
+        .filter(|rec| !rec.client_id.trim().is_empty())
     }
 
     pub fn load_prefs(&self) -> FmPrefs {

@@ -1966,30 +1966,30 @@ object NativeBridge {
         paramsJson: String = "{}"
     ): String {
         if (!isNativeLoaded) {
-            return "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"Native library not loaded\",\"nextState\":\"\",\"nextOption\":null}"
+            return "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native library not loaded\",\"nextState\":\"\",\"nextOption\":null}"
         }
         return runCatching {
             putair_fm_start_oauth_login(windowId, accountName, providerType, paramsJson)
         }.getOrDefault(
-            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
         )
     }
 
     fun fmGetOAuthStatusJson(): String {
         if (!isNativeLoaded) {
-            return "{\"ok\":true,\"status\":\"idle\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"\",\"nextState\":\"\",\"nextOption\":null}"
+            return "{\"ok\":true,\"status\":\"idle\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"\",\"nextState\":\"\",\"nextOption\":null}"
         }
         return runCatching { putair_fm_get_oauth_status_json() }.getOrDefault(
-            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
         )
     }
 
     fun fmContinueOAuthStep(result: String): String {
         if (!isNativeLoaded) {
-            return "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"Native library not loaded\",\"nextState\":\"\",\"nextOption\":null}"
+            return "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native library not loaded\",\"nextState\":\"\",\"nextOption\":null}"
         }
         return runCatching { putair_fm_continue_oauth_step(result) }.getOrDefault(
-            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
         )
     }
 

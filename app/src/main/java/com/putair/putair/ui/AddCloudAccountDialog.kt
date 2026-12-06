@@ -140,8 +140,6 @@ private data class AccountSetupFormState(
     val activeConfigStep: FmConfigStepResultUi? = null,
     val stepAnswer: String = "",
     val stepAnswerPasswordVisible: Boolean = false,
-    val isStartingOAuth: Boolean = false,
-    val oauthStatusText: String = "",
     val oauthPostStep: FmOAuthStatusUi? = null,
     val oauthPostStepAnswer: String = "",
     val oauthPostStepPasswordVisible: Boolean = false,
@@ -154,6 +152,13 @@ private data class AccountSetupFormState(
         get() = schema?.requiresOAuth == true ||
             schema?.authKind == "oauth2" ||
             schema?.authType == "oauth"
+
+    val isGoogleDrive: Boolean
+        get() = schema?.rcloneType.equals("drive", ignoreCase = true)
+
+    val hasCustomClientId: Boolean
+        get() = fieldValues["client_id"].orEmpty().isNotBlank() ||
+            schema?.savedClientId.orEmpty().isNotBlank()
 }
 
 @Stable
@@ -249,19 +254,23 @@ private class AccountSetupController(
     }
 
     fun syncExternalOAuthStep(step: FmOAuthStatusUi?) {
-        if (step == null) return
+        if (step == null) {
+            _state.update { cur ->
+                if (cur.oauthPostStep == null) cur
+                else cur.copy(oauthPostStep = null, oauthPostStepAnswer = "")
+            }
+            return
+        }
         _state.update { cur ->
             val defaultChoice = step.nextOption?.defaultValue?.takeIf { it.isNotBlank() }
                 ?: step.nextOption?.examples?.firstOrNull()?.value.orEmpty()
             cur.copy(
-                isStartingOAuth = false,
                 isBusy = false,
-                oauthStatusText = "",
                 oauthPostStep = step,
                 oauthPostStepAnswer = defaultChoice,
                 oauthPostStepPasswordVisible = false,
                 inlineError = null,
-                inlineSuccess = "Authorization received. Complete this final step to finish connecting."
+                inlineSuccess = "Complete this step to finish connecting."
             )
         }
     }
@@ -270,10 +279,20 @@ private class AccountSetupController(
         if (error.isNullOrBlank()) return
         _state.update {
             it.copy(
-                isStartingOAuth = false,
                 isBusy = false,
-                oauthStatusText = "",
                 inlineError = error,
+                inlineSuccess = null
+            )
+        }
+    }
+
+    fun clearOAuthPostStepUi() {
+        _state.update {
+            it.copy(
+                isBusy = false,
+                oauthPostStep = null,
+                oauthPostStepAnswer = "",
+                inlineError = null,
                 inlineSuccess = null
             )
         }
@@ -296,9 +315,7 @@ private class AccountSetupController(
                     inlineError = null,
                     inlineSuccess = null,
                     activeConfigStep = null,
-                    stepAnswer = "",
-                    isStartingOAuth = false,
-                    oauthStatusText = ""
+                    stepAnswer = ""
                 )
             }
             val parsed = withContext(Dispatchers.IO) {
@@ -309,6 +326,15 @@ private class AccountSetupController(
             parsed?.fields?.items?.forEach { field ->
                 if (field.defaultValue.isNotEmpty()) {
                     defaults[field.name] = field.defaultValue
+                }
+            }
+            // Pre-populate persisted per-provider custom OAuth Client ID & Secret from SQLite WAL
+            if (parsed != null) {
+                if (parsed.savedClientId.isNotBlank()) {
+                    defaults["client_id"] = parsed.savedClientId
+                }
+                if (parsed.savedClientSecret.isNotBlank()) {
+                    defaults["client_secret"] = parsed.savedClientSecret
                 }
             }
             _state.update { cur ->
@@ -330,10 +356,18 @@ private class AccountSetupController(
         }
     }
 
-    fun startInAppOAuthLogin(
-        activeWindowId: String,
-        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
-        onAccountAdded: (providerType: String, accountName: String) -> Unit
+    /**
+     * Validates account name and prepares OAuth start payload (delegating non-blocking
+     * execution + reactive polling to `FileManagerController`).
+     */
+    fun triggerOAuthStart(
+        onStartOAuthLogin: (
+            accountName: String,
+            providerType: String,
+            displayName: String,
+            subProvider: String,
+            paramsJson: String
+        ) -> Unit
     ) {
         val cur = _state.value
         val currentSchema = cur.schema ?: return
@@ -347,219 +381,23 @@ private class AccountSetupController(
         } else {
             currentSchema.rcloneType
         }
-        // Pass any optional advanced/custom client_id/client_secret parameters (excluding manual token)
         val filteredValues = cur.fieldValues.entries.filterKeys { it != "token" }
         val paramsJson = buildParamsJson(filteredValues, currentSchema)
-
-        scope.launch {
-            _state.update {
-                it.copy(
-                    isStartingOAuth = true,
-                    oauthStatusText = "Starting secure sign-in…",
-                    oauthPostStep = null,
-                    oauthPostStepAnswer = "",
-                    inlineError = null,
-                    inlineSuccess = null
-                )
-            }
-
-            val initial = withContext(Dispatchers.IO) {
-                val raw = NativeBridge.fmStartOAuthLogin(
-                    windowId = activeWindowId,
-                    accountName = cleanName,
-                    providerType = effectiveProviderType,
-                    paramsJson = paramsJson
-                )
-                withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
-            }
-
-            if (handleOAuthPollResult(
-                    status = initial,
-                    cleanName = cleanName,
-                    effectiveProviderType = effectiveProviderType,
-                    schema = currentSchema,
-                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
-                    onAccountAdded = onAccountAdded
-                )
-            ) {
-                return@launch
-            }
-
-            // Poll Rust every 150ms (up to 15s) until rclone's local loopback authUrl is ready
-            for (attempt in 0 until 100) {
-                delay(150L)
-                val poll = withContext(Dispatchers.IO) {
-                    val raw = NativeBridge.fmGetOAuthStatusJson()
-                    withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
-                }
-                if (handleOAuthPollResult(
-                        status = poll,
-                        cleanName = cleanName,
-                        effectiveProviderType = effectiveProviderType,
-                        schema = currentSchema,
-                        onLaunchOAuthBrowser = onLaunchOAuthBrowser,
-                        onAccountAdded = onAccountAdded
-                    )
-                ) {
-                    return@launch
-                }
-            }
-
-            withContext(Dispatchers.IO) { NativeBridge.fmCancelOAuthLogin() }
-            _state.update {
-                it.copy(
-                    isStartingOAuth = false,
-                    oauthStatusText = "",
-                    inlineError = "Timed out starting browser sign-in. Please retry or use rclone.conf."
-                )
-            }
+        _state.update {
+            it.copy(
+                oauthPostStep = null,
+                oauthPostStepAnswer = "",
+                inlineError = null,
+                inlineSuccess = null
+            )
         }
-    }
-
-    private fun handleOAuthPollResult(
-        status: FmOAuthStatusUi,
-        cleanName: String,
-        effectiveProviderType: String,
-        schema: FmProviderSchemaUi,
-        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
-        onAccountAdded: (providerType: String, accountName: String) -> Unit
-    ): Boolean {
-        return when {
-            status.status == "waiting_for_browser" && status.authUrl.isNotBlank() -> {
-                _state.update { it.copy(isStartingOAuth = false, oauthStatusText = "") }
-                onLaunchOAuthBrowser(
-                    FmOAuthBrowserRequest(
-                        authUrl = status.authUrl,
-                        accountName = status.accountName.ifBlank { cleanName },
-                        providerId = status.providerType.ifBlank { effectiveProviderType },
-                        providerDisplayName = schema.displayName,
-                        subProvider = schema.subProvider
-                    )
-                )
-                true
-            }
-
-            status.status == "completed" -> {
-                _state.update {
-                    it.copy(
-                        isStartingOAuth = false,
-                        oauthStatusText = "",
-                        oauthPostStep = null,
-                        oauthPostStepAnswer = ""
-                    )
-                }
-                onAccountAdded(
-                    status.providerType.ifBlank { effectiveProviderType },
-                    status.accountName.ifBlank { cleanName }
-                )
-                true
-            }
-
-            status.status == "needs_step" -> {
-                syncExternalOAuthStep(status)
-                true
-            }
-
-            status.status == "error" -> {
-                _state.update {
-                    it.copy(
-                        isStartingOAuth = false,
-                        oauthStatusText = "",
-                        inlineError = status.error.ifBlank { "OAuth sign-in could not start." }
-                    )
-                }
-                true
-            }
-
-            status.status == "cancelled" -> {
-                _state.update { it.copy(isStartingOAuth = false, oauthStatusText = "") }
-                true
-            }
-
-            else -> false
-        }
-    }
-
-    fun continueOAuthPostStep(
-        onAccountAdded: (providerType: String, accountName: String) -> Unit,
-        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
-        onClearPendingOAuthStep: () -> Unit
-    ) {
-        val cur = _state.value
-        val schema = cur.schema
-        val answer = cur.oauthPostStepAnswer.trim()
-        scope.launch {
-            _state.update { it.copy(isBusy = true, inlineError = null, inlineSuccess = null) }
-            val next = withContext(Dispatchers.IO) {
-                val raw = NativeBridge.fmContinueOAuthStep(answer)
-                withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
-            }
-            when (next.status) {
-                "completed" -> {
-                    onClearPendingOAuthStep()
-                    _state.update {
-                        it.copy(
-                            isBusy = false,
-                            oauthPostStep = null,
-                            oauthPostStepAnswer = ""
-                        )
-                    }
-                    val resolvedType = next.providerType.ifBlank {
-                        schema?.let { s ->
-                            if (s.subProvider.isNotBlank()) "${s.rcloneType}:${s.subProvider}" else s.rcloneType
-                        } ?: cur.selectedProviderId
-                    }
-                    val resolvedName = next.accountName.ifBlank { cur.accountName.trim() }
-                    onAccountAdded(resolvedType, resolvedName)
-                }
-
-                "needs_step" -> {
-                    syncExternalOAuthStep(next)
-                }
-
-                "waiting_for_browser" -> {
-                    _state.update { it.copy(isBusy = false, oauthPostStep = null) }
-                    if (next.authUrl.isNotBlank()) {
-                        onLaunchOAuthBrowser(
-                            FmOAuthBrowserRequest(
-                                authUrl = next.authUrl,
-                                accountName = next.accountName.ifBlank { cur.accountName.trim() },
-                                providerId = next.providerType.ifBlank { cur.selectedProviderId },
-                                providerDisplayName = schema?.displayName ?: cur.selectedProviderId,
-                                subProvider = schema?.subProvider.orEmpty()
-                            )
-                        )
-                    }
-                }
-
-                else -> {
-                    _state.update {
-                        it.copy(
-                            isBusy = false,
-                            inlineError = next.error.ifBlank { "Could not complete OAuth setup step." }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun cancelOAuthPostStep(onClearPendingOAuthStep: () -> Unit) {
-        scope.launch {
-            withContext(Dispatchers.IO) { NativeBridge.fmCancelOAuthLogin() }
-            onClearPendingOAuthStep()
-            _state.update {
-                it.copy(
-                    isBusy = false,
-                    isStartingOAuth = false,
-                    oauthStatusText = "",
-                    oauthPostStep = null,
-                    oauthPostStepAnswer = "",
-                    inlineError = null,
-                    inlineSuccess = null
-                )
-            }
-        }
+        onStartOAuthLogin(
+            cleanName,
+            effectiveProviderType,
+            currentSchema.displayName,
+            currentSchema.subProvider,
+            paramsJson
+        )
     }
 
     fun submitConfigStep(
@@ -772,12 +610,20 @@ fun AddCloudAccountDialog(
     initialProviderId: String,
     initialSubProvider: String = "",
     initialTab: AddAccountTab = AddAccountTab.CONFIGURE,
-    activeWindowId: String = "",
     existingAccountNames: StableSet<String> = StableSet(),
+    oauthBusy: Boolean = false,
+    oauthStatusMessage: String = "",
     pendingOAuthStep: FmOAuthStatusUi? = null,
     oauthErrorNotice: String? = null,
-    onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit = {},
-    onClearPendingOAuthStep: () -> Unit = {},
+    onStartOAuthLogin: (
+        accountName: String,
+        providerType: String,
+        displayName: String,
+        subProvider: String,
+        paramsJson: String
+    ) -> Unit = { _, _, _, _, _ -> },
+    onContinueOAuthStep: (answer: String) -> Unit = {},
+    onCancelOAuthLogin: () -> Unit = {},
     onOpenUrlInBrowser: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onAccountAdded: (providerType: String, accountName: String) -> Unit,
@@ -814,9 +660,7 @@ fun AddCloudAccountDialog(
     val form by controller.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(pendingOAuthStep) {
-        if (pendingOAuthStep != null) {
-            controller.syncExternalOAuthStep(pendingOAuthStep)
-        }
+        controller.syncExternalOAuthStep(pendingOAuthStep)
     }
 
     LaunchedEffect(oauthErrorNotice) {
@@ -833,7 +677,12 @@ fun AddCloudAccountDialog(
                 focusManager.clearFocus()
             }
             form.showProviderPicker -> controller.setShowProviderPicker(false)
-            else -> onDismiss()
+            else -> {
+                if (oauthBusy || form.oauthPostStep != null) {
+                    onCancelOAuthLogin()
+                }
+                onDismiss()
+            }
         }
     }
 
@@ -853,13 +702,14 @@ fun AddCloudAccountDialog(
         if (uri != null) controller.saveConfToUri(context, uri, onMessage)
     }
 
-    val hideImeAndDismiss = remember(keyboardController, focusManager, onDismiss, controller, onClearPendingOAuthStep) {
+    val hideImeAndDismiss = remember(keyboardController, focusManager, onDismiss, controller, onCancelOAuthLogin, oauthBusy) {
         {
             keyboardController?.hide()
             focusManager.clearFocus()
             val cur = controller.state.value
-            if (cur.isStartingOAuth || cur.oauthPostStep != null) {
-                controller.cancelOAuthPostStep(onClearPendingOAuthStep)
+            if (oauthBusy || cur.oauthPostStep != null) {
+                onCancelOAuthLogin()
+                controller.clearOAuthPostStepUi()
             }
             onDismiss()
         }
@@ -907,9 +757,11 @@ fun AddCloudAccountDialog(
                         AccountConfigureSection(
                             form = form,
                             controller = controller,
-                            activeWindowId = activeWindowId,
-                            onLaunchOAuthBrowser = onLaunchOAuthBrowser,
-                            onClearPendingOAuthStep = onClearPendingOAuthStep,
+                            oauthBusy = oauthBusy,
+                            oauthStatusMessage = oauthStatusMessage,
+                            onStartOAuthLogin = onStartOAuthLogin,
+                            onContinueOAuthStep = onContinueOAuthStep,
+                            onCancelOAuthLogin = onCancelOAuthLogin,
                             onOpenUrlInBrowser = onOpenUrlInBrowser,
                             onAccountAdded = onAccountAdded
                         )
@@ -1025,9 +877,17 @@ private fun AccountSetupHeader(
 private fun AccountConfigureSection(
     form: AccountSetupFormState,
     controller: AccountSetupController,
-    activeWindowId: String,
-    onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
-    onClearPendingOAuthStep: () -> Unit,
+    oauthBusy: Boolean,
+    oauthStatusMessage: String,
+    onStartOAuthLogin: (
+        accountName: String,
+        providerType: String,
+        displayName: String,
+        subProvider: String,
+        paramsJson: String
+    ) -> Unit,
+    onContinueOAuthStep: (answer: String) -> Unit,
+    onCancelOAuthLogin: () -> Unit,
     onOpenUrlInBrowser: ((String) -> Unit)?,
     onAccountAdded: (String, String) -> Unit
 ) {
@@ -1085,25 +945,25 @@ private fun AccountConfigureSection(
         )
     }
 
-    // Post-OAuth interactive selection card (e.g. OneDrive drive/SharePoint selection)
+    // Post-OAuth / interactive OAuth selection card (e.g. OneDrive drive/SharePoint selection)
     form.oauthPostStep?.let { postStep ->
         OAuthPostStepCard(
             status = postStep,
             answer = form.oauthPostStepAnswer,
             passwordVisible = form.oauthPostStepPasswordVisible,
-            isBusy = form.isBusy,
+            isBusy = oauthBusy || form.isBusy,
+            statusText = oauthStatusMessage,
             onAnswerChange = controller::setOAuthPostStepAnswer,
             onTogglePassword = controller::toggleOAuthPostStepPasswordVisible,
             onContinue = {
                 keyboardController?.hide()
                 focusManager.clearFocus()
-                controller.continueOAuthPostStep(
-                    onAccountAdded = onAccountAdded,
-                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
-                    onClearPendingOAuthStep = onClearPendingOAuthStep
-                )
+                onContinueOAuthStep(form.oauthPostStepAnswer.trim())
             },
-            onCancel = { controller.cancelOAuthPostStep(onClearPendingOAuthStep) }
+            onCancel = {
+                onCancelOAuthLogin()
+                controller.clearOAuthPostStepUi()
+            }
         )
     }
 
@@ -1137,17 +997,17 @@ private fun AccountConfigureSection(
     if (isOAuth && activeSchema != null && form.oauthPostStep == null) {
         OAuthPrimarySignInCard(
             providerName = activeSchema.displayName,
-            isStarting = form.isStartingOAuth,
-            statusText = form.oauthStatusText,
-            enabled = !form.isBusy && !form.isStartingOAuth,
+            isGoogleProvider = form.isGoogleDrive ||
+                activeSchema.rcloneType.equals("googlephotos", ignoreCase = true) ||
+                activeSchema.rcloneType.equals("googlecloudstorage", ignoreCase = true),
+            hasCustomClientId = form.hasCustomClientId,
+            isStarting = oauthBusy,
+            statusText = oauthStatusMessage,
+            enabled = !form.isBusy && !oauthBusy,
             onSignIn = {
                 keyboardController?.hide()
                 focusManager.clearFocus()
-                controller.startInAppOAuthLogin(
-                    activeWindowId = activeWindowId,
-                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
-                    onAccountAdded = onAccountAdded
-                )
+                controller.triggerOAuthStart(onStartOAuthLogin)
             }
         )
     }
@@ -1191,16 +1051,30 @@ private fun AccountConfigureSection(
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = when {
+                    form.isGoogleDrive && form.showAdvanced -> "Hide Custom Client ID & Secret"
+                    form.isGoogleDrive -> "Custom Client ID & Secret (Optional — Recommended for 2026)"
                     isOAuth && form.showAdvanced -> "Hide Advanced / Custom Client ID & Secret"
                     isOAuth -> "Advanced / Custom Client ID & Secret (${advancedFields.size})"
                     form.showAdvanced -> "Hide Advanced Options (${advancedFields.size})"
                     else -> "Advanced Options (${advancedFields.size})"
-                }
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
         AnimatedVisibility(visible = form.showAdvanced) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (form.isGoogleDrive) {
+                    GoogleDriveCustomClientTipCard(
+                        onOpenConsole = {
+                            val consoleUrl = "https://console.cloud.google.com/apis/credentials"
+                            if (!launchChromeCustomTabOrBrowser(context, consoleUrl)) {
+                                onOpenUrlInBrowser?.invoke(consoleUrl)
+                            }
+                        }
+                    )
+                }
                 advancedFields.items.forEach { field ->
                     DynamicOptionField(
                         field = field,
@@ -1257,7 +1131,19 @@ private fun AccountConfigureSection(
         }
     }
 
-    InlineStatusBanners(error = form.inlineError, success = form.inlineSuccess)
+    InlineStatusBanners(
+        error = form.inlineError,
+        success = form.inlineSuccess,
+        onRetry = if (isOAuth && !form.inlineError.isNullOrBlank() && !oauthBusy && activeSchema != null) {
+            {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+                controller.triggerOAuthStart(onStartOAuthLogin)
+            }
+        } else {
+            null
+        }
+    )
 
     if (!isOAuth && form.activeConfigStep == null) {
         Button(
@@ -1610,6 +1496,8 @@ private fun OAuthStepCard(
 @Composable
 private fun OAuthPrimarySignInCard(
     providerName: String,
+    isGoogleProvider: Boolean,
+    hasCustomClientId: Boolean,
     isStarting: Boolean,
     statusText: String,
     enabled: Boolean,
@@ -1640,12 +1528,29 @@ private fun OAuthPrimarySignInCard(
                 text = "Sign in to $providerName",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = colors.onSurface
+                color = colors.onSurface,
+                modifier = Modifier.weight(1f)
             )
+            if (hasCustomClientId) {
+                Text(
+                    text = stringResource(R.string.fm_oauth_custom_client_saved),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onTertiaryContainer,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.tertiaryContainer)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
         }
 
         Text(
-            text = "Authorize directly in the built-in browser. Your account connects and saves automatically with zero copy-paste.",
+            text = if (isGoogleProvider) {
+                "Sign in securely via Chrome Custom Tabs. Your account connects and persists automatically with zero copy-paste."
+            } else {
+                "Authorize directly in the built-in browser. Your account connects and saves automatically with zero copy-paste."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant
         )
@@ -1673,8 +1578,59 @@ private fun OAuthPrimarySignInCard(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.fm_oauth_sign_in_button), maxLines = 1)
+                Text(
+                    text = if (isGoogleProvider) {
+                        stringResource(R.string.fm_oauth_sign_in_google)
+                    } else {
+                        stringResource(R.string.fm_oauth_sign_in_button)
+                    },
+                    maxLines = 1
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun GoogleDriveCustomClientTipCard(
+    onOpenConsole: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.secondaryContainer.copy(alpha = 0.4f))
+            .border(1.dp, colors.secondary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(12.dp)
+            .testTag("fm_gdrive_custom_client_tip"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.fm_oauth_gdrive_client_tip_title),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.onSurface
+        )
+        Text(
+            text = stringResource(R.string.fm_oauth_gdrive_client_tip_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant
+        )
+        OutlinedButton(
+            onClick = onOpenConsole,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("fm_gdrive_open_console_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.OpenInBrowser,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(R.string.fm_oauth_gdrive_open_console), maxLines = 1)
         }
     }
 }
@@ -1685,6 +1641,7 @@ private fun OAuthPostStepCard(
     answer: String,
     passwordVisible: Boolean,
     isBusy: Boolean,
+    statusText: String,
     onAnswerChange: (String) -> Unit,
     onTogglePassword: () -> Unit,
     onContinue: () -> Unit,
@@ -1695,6 +1652,10 @@ private fun OAuthPostStepCard(
     val promptText = opt?.help?.takeIf { it.isNotBlank() }
         ?: opt?.name?.takeIf { it.isNotBlank() }
         ?: "Select an option to finish connecting ${status.accountName}."
+    val isPreOAuthStep = remember(status.nextState) {
+        val st = status.nextState.lowercase()
+        st.contains("warning") || st.contains("oauth") || st.contains("client_id")
+    }
 
     Column(
         modifier = Modifier
@@ -1718,7 +1679,7 @@ private fun OAuthPostStepCard(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Select Drive / Final Step",
+                    text = if (isPreOAuthStep) "Confirm Setup Step" else "Select Drive / Final Step",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -1826,8 +1787,10 @@ private fun OAuthPostStepCard(
                     color = colors.onPrimary
                 )
                 Spacer(modifier = Modifier.width(8.dp))
+                Text(statusText.ifBlank { "Continuing…" }, maxLines = 1)
+            } else {
+                Text(if (isPreOAuthStep) "Continue to Browser" else "Finish & Connect")
             }
-            Text("Finish & Connect")
         }
     }
 }
@@ -2299,21 +2262,37 @@ private fun SearchableProviderPickerOverlay(
 @Composable
 private fun InlineStatusBanners(
     error: String?,
-    success: String?
+    success: String?,
+    onRetry: (() -> Unit)? = null
 ) {
     if (!error.isNullOrBlank()) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.errorContainer)
-                .padding(10.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = error,
                 color = MaterialTheme.colorScheme.onErrorContainer,
-                style = MaterialTheme.typography.bodySmall
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
             )
+            if (onRetry != null) {
+                TextButton(
+                    onClick = onRetry,
+                    modifier = Modifier.testTag("fm_oauth_retry_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_retry),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
     }
     if (!success.isNullOrBlank()) {

@@ -165,12 +165,12 @@ fun FileManagerScreen(
         }
     }
 
-    // Re-check All Files Access and external/system-browser OAuth completion on resume
-    DisposableEffect(lifecycleOwner, controller) {
+    // Re-check All Files Access and Chrome Custom Tabs / external OAuth completion on resume
+    DisposableEffect(lifecycleOwner, controller, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 controller.syncAllFilesAccessOnResume()
-                controller.checkOAuthStatusOnResume()
+                controller.checkOAuthStatusOnResume(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -180,6 +180,15 @@ fun FileManagerScreen(
     // Hydrate snapshot from Rust whenever native finishes fmInit or emits fm_state_changed
     LaunchedEffect(fmStateVersion, fmReady, controller) {
         controller.hydrateFromNative()
+    }
+
+    // Single reactive 250ms OAuth status poller strictly while an OAuth flow is active
+    val oauthActive = uiState.oauthActive
+    LaunchedEffect(oauthActive, controller, context) {
+        while (oauthActive) {
+            delay(250L)
+            controller.pollOAuthStatusOnce(context)
+        }
     }
 
     // Poll Rust every 500ms STRICTLY while active transfers are running (zero idle polling)
@@ -1633,12 +1642,27 @@ private fun FmOverlaysHost(
                 initialProviderId = ov.providerId,
                 initialSubProvider = ov.subProvider,
                 initialTab = ov.tab,
-                activeWindowId = uiState.activeWindowId,
                 existingAccountNames = existingAccountNames,
+                oauthBusy = uiState.oauthBusy,
+                oauthStatusMessage = uiState.oauthStatusMessage,
                 pendingOAuthStep = uiState.pendingOAuthStep,
                 oauthErrorNotice = uiState.oauthErrorNotice,
-                onLaunchOAuthBrowser = controller::openOAuthBrowser,
-                onClearPendingOAuthStep = controller::clearPendingOAuthStep,
+                onStartOAuthLogin = { accountName, providerType, displayName, subProvider, paramsJson ->
+                    controller.startOAuthLogin(
+                        context = context,
+                        accountName = accountName,
+                        providerType = providerType,
+                        providerDisplayName = displayName,
+                        subProvider = subProvider,
+                        paramsJson = paramsJson
+                    )
+                },
+                onContinueOAuthStep = { answer ->
+                    controller.continueOAuthStep(context, answer)
+                },
+                onCancelOAuthLogin = {
+                    controller.cancelOAuthLogin(context)
+                },
                 onOpenUrlInBrowser = onOpenUrlInBrowser,
                 onDismiss = controller::closeOverlay,
                 onAccountAdded = controller::onAccountConnected,
@@ -1689,15 +1713,14 @@ private fun FmOverlaysHost(
         }
     }
 
-    // Dedicated in-window OAuth browser overlay sits above AddCloudAccountDialog with zero extra Android windows
+    // Dedicated in-window OAuth browser / Chrome Custom Tabs waiting overlay
     uiState.activeOAuthBrowser?.let { oauthReq ->
         InAppOAuthBrowserOverlay(
             request = oauthReq,
-            onOAuthCompleted = controller::onOAuthCompleted,
-            onOAuthNeedsStep = controller::onOAuthNeedsStep,
-            onOAuthError = controller::onOAuthFailed,
-            onCancelled = controller::closeOAuthBrowser,
-            onSystemBrowserLaunched = controller::markExternalOAuthBrowserLaunched,
+            statusMessage = uiState.oauthStatusMessage,
+            onCancel = { controller.cancelOAuthLogin(context) },
+            onCustomTabLaunched = controller::markExternalOAuthBrowserLaunched,
+            onError = { err -> controller.onOAuthFailed(context, err) },
             modifier = Modifier.fillMaxSize()
         )
     }

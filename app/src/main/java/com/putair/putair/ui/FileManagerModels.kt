@@ -23,10 +23,12 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VideoFile
+import android.webkit.CookieManager
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.putair.putair.NativeBridge
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +46,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -256,6 +259,8 @@ data class FmProviderSchemaUi(
     val requiresOAuth: Boolean = false,
     val rcloneReady: Boolean,
     val fromLiveSchema: Boolean,
+    val savedClientId: String = "",
+    val savedClientSecret: String = "",
     val subProviders: StableList<FmSubProviderOptionUi> = StableList(),
     val fields: StableList<FmSchemaFieldUi> = StableList()
 )
@@ -291,6 +296,7 @@ data class FmOAuthStatusUi(
     val accountName: String = "",
     val providerType: String = "",
     val authUrl: String = "",
+    val authUrlSeq: Long = 0L,
     val error: String = "",
     val nextState: String = "",
     val nextOption: FmConfigStepOptionUi? = null
@@ -299,6 +305,7 @@ data class FmOAuthStatusUi(
 @Immutable
 data class FmOAuthBrowserRequest(
     val authUrl: String,
+    val authUrlSeq: Long = 0L,
     val accountName: String,
     val providerId: String,
     val providerDisplayName: String,
@@ -422,6 +429,14 @@ data class FmScreenUiState(
     val searchExpanded: Boolean = false,
     val searchInput: String = "",
     val overlay: FmOverlayState = FmOverlayState.None,
+    val oauthActive: Boolean = false,
+    val oauthBusy: Boolean = false,
+    val oauthStatusMessage: String = "",
+    val lastOpenedAuthUrlSeq: Long = 0L,
+    val activeOAuthAccountName: String = "",
+    val activeOAuthProviderId: String = "",
+    val activeOAuthDisplayName: String = "",
+    val activeOAuthSubProvider: String = "",
     val activeOAuthBrowser: FmOAuthBrowserRequest? = null,
     val pendingOAuthStep: FmOAuthStatusUi? = null,
     val oauthErrorNotice: String? = null,
@@ -472,6 +487,7 @@ class FileManagerController(
     private val scope: CoroutineScope
 ) {
     private val msgIdCounter = AtomicLong(1L)
+    private val oauthPollInFlight = AtomicBoolean(false)
     private var searchDebounceJob: Job? = null
     private var lastSyncedWindowId: String = ""
     @Volatile
@@ -505,21 +521,106 @@ class FileManagerController(
         }
     }
 
-    fun openOAuthBrowser(request: FmOAuthBrowserRequest) {
+    /**
+     * Starts non-blocking Rust OAuth login and enables the single reactive 250ms poller.
+     */
+    fun startOAuthLogin(
+        context: Context,
+        accountName: String,
+        providerType: String,
+        providerDisplayName: String,
+        subProvider: String,
+        paramsJson: String
+    ) {
+        val winId = _uiState.value.activeWindowId
         externalOAuthInProgress = false
         _uiState.update {
             it.copy(
-                activeOAuthBrowser = request,
+                oauthActive = true,
+                oauthBusy = true,
+                oauthStatusMessage = "Starting secure sign-in…",
+                lastOpenedAuthUrlSeq = 0L,
+                activeOAuthAccountName = accountName,
+                activeOAuthProviderId = providerType,
+                activeOAuthDisplayName = providerDisplayName.ifBlank { providerType },
+                activeOAuthSubProvider = subProvider,
+                activeOAuthBrowser = null,
                 pendingOAuthStep = null,
                 oauthErrorNotice = null
             )
         }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmStartOAuthLogin(
+                    windowId = winId,
+                    accountName = accountName,
+                    providerType = providerType,
+                    paramsJson = paramsJson
+                )
+            }
+            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            applyOAuthStatus(context, parsed)
+        }
     }
 
-    fun closeOAuthBrowser() {
+    /**
+     * Submits an interactive OAuth step answer (non-blocking in Rust) and re-engages
+     * the single reactive poller so any subsequent authUrl, step, or completion fires immediately.
+     */
+    fun continueOAuthStep(context: Context, answer: String) {
         externalOAuthInProgress = false
         _uiState.update {
-            if (it.activeOAuthBrowser == null) it else it.copy(activeOAuthBrowser = null)
+            it.copy(
+                oauthActive = true,
+                oauthBusy = true,
+                oauthStatusMessage = "Continuing sign-in…",
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmContinueOAuthStep(answer) }
+            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            applyOAuthStatus(context, parsed)
+        }
+    }
+
+    /**
+     * Cancels any active OAuth session cleanly and releases OAuth keep-alive FGS.
+     */
+    fun cancelOAuthLogin(context: Context) {
+        externalOAuthInProgress = false
+        UploadForegroundService.stopOAuthKeepAlive(context)
+        _uiState.update {
+            it.copy(
+                oauthActive = false,
+                oauthBusy = false,
+                oauthStatusMessage = "",
+                lastOpenedAuthUrlSeq = 0L,
+                activeOAuthBrowser = null,
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            NativeBridge.fmCancelOAuthLogin()
+        }
+    }
+
+    /**
+     * Single-flight poll tick driven by `FileManagerScreen`'s reactive `LaunchedEffect(uiState.oauthActive)`
+     * and `ON_RESUME`. Never blocks the main thread.
+     */
+    fun pollOAuthStatusOnce(context: Context) {
+        if (!oauthPollInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetOAuthStatusJson() }
+                val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+                applyOAuthStatus(context, parsed)
+            } finally {
+                oauthPollInFlight.set(false)
+            }
         }
     }
 
@@ -537,65 +638,15 @@ class FileManagerController(
         }
     }
 
-    fun onOAuthCompleted(accountName: String, providerType: String) {
+    fun onOAuthFailed(context: Context, error: String) {
         externalOAuthInProgress = false
-        val winId = _uiState.value.activeWindowId
-        val fallbackProvider = _uiState.value.activeOAuthBrowser?.providerId.orEmpty()
-        val resolvedProvider = providerType.ifBlank { fallbackProvider }
-        val resolvedAccount = accountName.ifBlank {
-            _uiState.value.activeOAuthBrowser?.accountName.orEmpty()
-        }
-        _uiState.update {
-            it.copy(
-                overlay = FmOverlayState.None,
-                activeOAuthBrowser = null,
-                pendingOAuthStep = null,
-                oauthErrorNotice = null
-            )
-        }
-        if (resolvedAccount.isNotBlank()) {
-            showMessage("Connected $resolvedAccount")
-        } else {
-            showMessage("Cloud account connected")
-        }
-        if (winId.isNotBlank() && resolvedProvider.isNotBlank() && resolvedAccount.isNotBlank()) {
-            dispatchSnapshot {
-                NativeBridge.fmSelectProvider(winId, resolvedProvider)
-                NativeBridge.fmSelectAccount(winId, resolvedAccount)
-            }
-        } else {
-            hydrateFromNative()
-        }
-    }
-
-    fun onOAuthNeedsStep(status: FmOAuthStatusUi) {
-        externalOAuthInProgress = false
-        _uiState.update { cur ->
-            val nextOverlay = if (cur.overlay is FmOverlayState.AddAccount) {
-                cur.overlay
-            } else {
-                FmOverlayState.AddAccount(
-                    tab = AddAccountTab.CONFIGURE,
-                    providerId = status.providerType.ifBlank {
-                        cur.activeOAuthBrowser?.providerId ?: cur.activeProviderType
-                    },
-                    subProvider = cur.activeOAuthBrowser?.subProvider.orEmpty()
-                )
-            }
-            cur.copy(
-                overlay = nextOverlay,
-                activeOAuthBrowser = null,
-                pendingOAuthStep = status,
-                oauthErrorNotice = null
-            )
-        }
-    }
-
-    fun onOAuthFailed(error: String) {
-        externalOAuthInProgress = false
+        UploadForegroundService.stopOAuthKeepAlive(context)
         val cleanErr = error.ifBlank { "OAuth sign-in failed." }
         _uiState.update {
             it.copy(
+                oauthActive = false,
+                oauthBusy = false,
+                oauthStatusMessage = "",
                 activeOAuthBrowser = null,
                 pendingOAuthStep = null,
                 oauthErrorNotice = cleanErr
@@ -604,26 +655,170 @@ class FileManagerController(
         showMessage(cleanErr)
     }
 
-    fun checkOAuthStatusOnResume() {
+    private fun applyOAuthStatus(context: Context, parsed: FmOAuthStatusUi) {
         val cur = _uiState.value
-        val shouldCheck = externalOAuthInProgress ||
-            cur.activeOAuthBrowser != null ||
-            cur.overlay is FmOverlayState.AddAccount
-        if (!shouldCheck) return
-        scope.launch {
-            val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetOAuthStatusJson() }
-            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
-            when (parsed.status) {
-                "completed" -> onOAuthCompleted(parsed.accountName, parsed.providerType)
-                "needs_step" -> onOAuthNeedsStep(parsed)
-                "error" -> if (externalOAuthInProgress || _uiState.value.activeOAuthBrowser != null) {
-                    onOAuthFailed(parsed.error)
+        when (parsed.status) {
+            "starting" -> {
+                if (cur.oauthActive) {
+                    _uiState.update {
+                        it.copy(
+                            oauthBusy = true,
+                            oauthStatusMessage = it.oauthStatusMessage.ifBlank { "Starting secure sign-in…" }
+                        )
+                    }
                 }
-                "cancelled", "idle" -> {
+            }
+
+            "waiting_for_browser" -> {
+                if (parsed.authUrl.isNotBlank()) {
+                    val isNewUrl = parsed.authUrlSeq != cur.lastOpenedAuthUrlSeq ||
+                        cur.activeOAuthBrowser?.authUrl != parsed.authUrl
+                    if (isNewUrl) {
+                        val resolvedProvider = parsed.providerType.ifBlank { cur.activeOAuthProviderId }
+                        val resolvedAccount = parsed.accountName.ifBlank { cur.activeOAuthAccountName }
+                        val resolvedDisplay = cur.activeOAuthDisplayName.ifBlank { resolvedProvider }
+                        val req = FmOAuthBrowserRequest(
+                            authUrl = parsed.authUrl,
+                            authUrlSeq = parsed.authUrlSeq,
+                            accountName = resolvedAccount,
+                            providerId = resolvedProvider,
+                            providerDisplayName = resolvedDisplay,
+                            subProvider = cur.activeOAuthSubProvider
+                        )
+                        _uiState.update {
+                            it.copy(
+                                oauthActive = true,
+                                oauthBusy = false,
+                                oauthStatusMessage = "Waiting for browser authorization…",
+                                lastOpenedAuthUrlSeq = parsed.authUrlSeq,
+                                activeOAuthBrowser = req,
+                                pendingOAuthStep = null,
+                                oauthErrorNotice = null
+                            )
+                        }
+                    } else if (cur.oauthBusy) {
+                        _uiState.update {
+                            it.copy(
+                                oauthBusy = false,
+                                oauthStatusMessage = "Waiting for browser authorization…"
+                            )
+                        }
+                    }
+                }
+            }
+
+            "exchanging_token" -> {
+                _uiState.update {
+                    it.copy(
+                        oauthActive = true,
+                        oauthBusy = true,
+                        oauthStatusMessage = "Completing secure sign-in…"
+                    )
+                }
+            }
+
+            "completed" -> {
+                externalOAuthInProgress = false
+                UploadForegroundService.stopOAuthKeepAlive(context)
+                scope.launch(Dispatchers.IO) {
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+                val winId = cur.activeWindowId
+                val resolvedProvider = parsed.providerType
+                    .ifBlank { cur.activeOAuthBrowser?.providerId.orEmpty() }
+                    .ifBlank { cur.activeOAuthProviderId }
+                val resolvedAccount = parsed.accountName
+                    .ifBlank { cur.activeOAuthBrowser?.accountName.orEmpty() }
+                    .ifBlank { cur.activeOAuthAccountName }
+
+                _uiState.update {
+                    it.copy(
+                        overlay = FmOverlayState.None,
+                        oauthActive = false,
+                        oauthBusy = false,
+                        oauthStatusMessage = "",
+                        lastOpenedAuthUrlSeq = 0L,
+                        activeOAuthBrowser = null,
+                        pendingOAuthStep = null,
+                        oauthErrorNotice = null
+                    )
+                }
+                if (resolvedAccount.isNotBlank()) {
+                    showMessage("Connected $resolvedAccount")
+                } else {
+                    showMessage("Cloud account connected")
+                }
+                if (winId.isNotBlank() && resolvedProvider.isNotBlank() && resolvedAccount.isNotBlank()) {
+                    dispatchSnapshot {
+                        NativeBridge.fmSelectProvider(winId, resolvedProvider)
+                        NativeBridge.fmSelectAccount(winId, resolvedAccount)
+                    }
+                } else {
+                    hydrateFromNative()
+                }
+            }
+
+            "needs_step" -> {
+                externalOAuthInProgress = false
+                UploadForegroundService.stopOAuthKeepAlive(context)
+                scope.launch(Dispatchers.IO) {
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+                _uiState.update { state ->
+                    val nextOverlay = if (state.overlay is FmOverlayState.AddAccount) {
+                        state.overlay
+                    } else {
+                        FmOverlayState.AddAccount(
+                            tab = AddAccountTab.CONFIGURE,
+                            providerId = parsed.providerType
+                                .ifBlank { state.activeOAuthBrowser?.providerId.orEmpty() }
+                                .ifBlank { state.activeOAuthProviderId.ifBlank { state.activeProviderType } },
+                            subProvider = state.activeOAuthBrowser?.subProvider
+                                ?: state.activeOAuthSubProvider
+                        )
+                    }
+                    state.copy(
+                        overlay = nextOverlay,
+                        oauthActive = false,
+                        oauthBusy = false,
+                        oauthStatusMessage = "",
+                        activeOAuthBrowser = null,
+                        pendingOAuthStep = parsed,
+                        oauthErrorNotice = null
+                    )
+                }
+            }
+
+            "error" -> {
+                if (cur.oauthActive || externalOAuthInProgress || cur.activeOAuthBrowser != null) {
+                    onOAuthFailed(context, parsed.error)
+                }
+            }
+
+            "cancelled", "idle" -> {
+                if (cur.oauthActive || externalOAuthInProgress || cur.activeOAuthBrowser != null) {
                     externalOAuthInProgress = false
+                    UploadForegroundService.stopOAuthKeepAlive(context)
+                    _uiState.update {
+                        it.copy(
+                            oauthActive = false,
+                            oauthBusy = false,
+                            oauthStatusMessage = "",
+                            activeOAuthBrowser = null
+                        )
+                    }
                 }
             }
         }
+    }
+
+    fun checkOAuthStatusOnResume(context: Context) {
+        val cur = _uiState.value
+        val shouldCheck = cur.oauthActive ||
+            externalOAuthInProgress ||
+            cur.activeOAuthBrowser != null
+        if (!shouldCheck) return
+        pollOAuthStatusOnce(context)
     }
 
     fun hydrateFromNative() {
@@ -1409,6 +1604,8 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
             requiresOAuth = requiresOAuth,
             rcloneReady = obj.optBoolean("rcloneReady", true),
             fromLiveSchema = obj.optBoolean("fromLiveSchema", false),
+            savedClientId = obj.optString("savedClientId", ""),
+            savedClientSecret = obj.optString("savedClientSecret", ""),
             subProviders = subProviders.toStableList(),
             fields = fields.toStableList()
         )
@@ -1483,6 +1680,7 @@ fun parseFmOAuthStatus(rawJson: String): FmOAuthStatusUi {
             accountName = obj.optString("accountName", ""),
             providerType = obj.optString("providerType", ""),
             authUrl = obj.optString("authUrl", ""),
+            authUrlSeq = obj.optLong("authUrlSeq", 0L),
             error = obj.optString("error", ""),
             nextState = obj.optString("nextState", ""),
             nextOption = parseConfigStepOption(obj.optJSONObject("nextOption"))

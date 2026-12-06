@@ -1454,7 +1454,7 @@ pub unsafe extern "C" fn putair_fm_start_oauth_login(
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr(
-                r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","error":"Core not initialized","nextState":"","nextOption":null}"#
+                r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"Core not initialized","nextState":"","nextOption":null}"#
                     .to_string(),
             );
         };
@@ -1469,7 +1469,7 @@ pub unsafe extern "C" fn putair_fm_start_oauth_login(
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
-            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","error":"panic in putair_fm_start_oauth_login","nextState":"","nextOption":null}"#
+            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"panic in putair_fm_start_oauth_login","nextState":"","nextOption":null}"#
                 .to_string(),
         )
     })
@@ -1480,7 +1480,7 @@ pub unsafe extern "C" fn putair_fm_get_oauth_status_json() -> *mut c_char {
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr(
-                r#"{"ok":true,"status":"idle","accountName":"","providerType":"","authUrl":"","error":"","nextState":"","nextOption":null}"#
+                r#"{"ok":true,"status":"idle","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"","nextState":"","nextOption":null}"#
                     .to_string(),
             );
         };
@@ -1488,7 +1488,7 @@ pub unsafe extern "C" fn putair_fm_get_oauth_status_json() -> *mut c_char {
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
-            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","error":"panic in putair_fm_get_oauth_status_json","nextState":"","nextOption":null}"#
+            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"panic in putair_fm_get_oauth_status_json","nextState":"","nextOption":null}"#
                 .to_string(),
         )
     })
@@ -1499,19 +1499,17 @@ pub unsafe extern "C" fn putair_fm_continue_oauth_step(result: *const c_char) ->
     catch_unwind(|| {
         let Some(core) = PutAirCore::get() else {
             return string_to_cstr(
-                r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","error":"Core not initialized","nextState":"","nextOption":null}"#
+                r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"Core not initialized","nextState":"","nextOption":null}"#
                     .to_string(),
             );
         };
         let res_in = cstr_to_string(result);
-        let out = core
-            .runtime
-            .block_on(core.file_manager.continue_oauth_step(&res_in));
+        let out = core.file_manager.continue_oauth_step(&res_in);
         string_to_cstr(out.to_string())
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
-            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","error":"panic in putair_fm_continue_oauth_step","nextState":"","nextOption":null}"#
+            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"panic in putair_fm_continue_oauth_step","nextState":"","nextOption":null}"#
                 .to_string(),
         )
     })
