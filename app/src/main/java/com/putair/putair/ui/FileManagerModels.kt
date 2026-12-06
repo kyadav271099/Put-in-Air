@@ -23,7 +23,6 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VideoFile
-import android.webkit.CookieManager
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -431,6 +430,7 @@ data class FmScreenUiState(
     val searchInput: String = "",
     val overlay: FmOverlayState = FmOverlayState.None,
     val oauthActive: Boolean = false,
+    val oauthStatus: String = "idle",
     val oauthBusy: Boolean = false,
     val oauthStatusMessage: String = "",
     val lastOpenedAuthUrlSeq: Long = 0L,
@@ -535,6 +535,7 @@ class FileManagerController(
         _uiState.update {
             it.copy(
                 oauthActive = true,
+                oauthStatus = "starting",
                 oauthBusy = true,
                 oauthStatusMessage = "Starting secure sign-in…",
                 lastOpenedAuthUrlSeq = 0L,
@@ -569,6 +570,7 @@ class FileManagerController(
         _uiState.update {
             it.copy(
                 oauthActive = true,
+                oauthStatus = "starting",
                 oauthBusy = true,
                 oauthStatusMessage = "Continuing sign-in…",
                 pendingOAuthStep = null,
@@ -589,6 +591,7 @@ class FileManagerController(
         _uiState.update {
             it.copy(
                 oauthActive = false,
+                oauthStatus = "cancelled",
                 oauthBusy = false,
                 oauthStatusMessage = "",
                 lastOpenedAuthUrlSeq = 0L,
@@ -634,6 +637,7 @@ class FileManagerController(
         _uiState.update {
             it.copy(
                 oauthActive = false,
+                oauthStatus = "error",
                 oauthBusy = false,
                 oauthStatusMessage = "",
                 activeOAuthBrowser = null,
@@ -651,6 +655,7 @@ class FileManagerController(
                 if (cur.oauthActive) {
                     _uiState.update {
                         it.copy(
+                            oauthStatus = "starting",
                             oauthBusy = true,
                             oauthStatusMessage = it.oauthStatusMessage.ifBlank { "Starting secure sign-in…" }
                         )
@@ -677,6 +682,7 @@ class FileManagerController(
                         _uiState.update {
                             it.copy(
                                 oauthActive = true,
+                                oauthStatus = "waiting_for_browser",
                                 oauthBusy = false,
                                 oauthStatusMessage = "Waiting for browser authorization…",
                                 lastOpenedAuthUrlSeq = parsed.authUrlSeq,
@@ -688,6 +694,7 @@ class FileManagerController(
                     } else if (cur.oauthBusy) {
                         _uiState.update {
                             it.copy(
+                                oauthStatus = "waiting_for_browser",
                                 oauthBusy = false,
                                 oauthStatusMessage = "Waiting for browser authorization…"
                             )
@@ -700,6 +707,7 @@ class FileManagerController(
                 _uiState.update {
                     it.copy(
                         oauthActive = true,
+                        oauthStatus = "exchanging_token",
                         oauthBusy = true,
                         oauthStatusMessage = "Completing secure sign-in…"
                     )
@@ -707,9 +715,6 @@ class FileManagerController(
             }
 
             "completed" -> {
-                scope.launch(Dispatchers.IO) {
-                    runCatching { CookieManager.getInstance().flush() }
-                }
                 val winId = cur.activeWindowId
                 val resolvedProvider = parsed.providerType
                     .ifBlank { cur.activeOAuthBrowser?.providerId.orEmpty() }
@@ -722,6 +727,7 @@ class FileManagerController(
                     it.copy(
                         overlay = FmOverlayState.None,
                         oauthActive = false,
+                        oauthStatus = "completed",
                         oauthBusy = false,
                         oauthStatusMessage = "",
                         lastOpenedAuthUrlSeq = 0L,
@@ -746,9 +752,6 @@ class FileManagerController(
             }
 
             "needs_step" -> {
-                scope.launch(Dispatchers.IO) {
-                    runCatching { CookieManager.getInstance().flush() }
-                }
                 _uiState.update { state ->
                     val nextOverlay = if (state.overlay is FmOverlayState.AddAccount) {
                         state.overlay
@@ -765,6 +768,7 @@ class FileManagerController(
                     state.copy(
                         overlay = nextOverlay,
                         oauthActive = false,
+                        oauthStatus = "needs_step",
                         oauthBusy = false,
                         oauthStatusMessage = "",
                         activeOAuthBrowser = null,
@@ -785,6 +789,7 @@ class FileManagerController(
                     _uiState.update {
                         it.copy(
                             oauthActive = false,
+                            oauthStatus = parsed.status,
                             oauthBusy = false,
                             oauthStatusMessage = "",
                             activeOAuthBrowser = null

@@ -75,9 +75,13 @@
 }
 
 # -----------------------------------------------------------------------------
-# 4. AndroidX WebKit
+# 4. AndroidX WebKit (Multi-Profile Ephemeral OAuth, ProxyController, Metadata)
 # -----------------------------------------------------------------------------
 -keep class androidx.webkit.** { *; }
+-keep class androidx.webkit.Profile { *; }
+-keep class androidx.webkit.ProfileStore { *; }
+-keep class androidx.webkit.WebViewCompat { *; }
+-keep class androidx.webkit.WebViewFeature { *; }
 -keep class org.chromium.support_lib_boundary.** { *; }
 
 # -----------------------------------------------------------------------------

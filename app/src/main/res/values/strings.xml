@@ -172,6 +172,7 @@
 
     <!-- In-App OAuth Browser Overlay -->
     <string name="fm_oauth_provider_sign_in_title">%1$s Sign-In</string>
+    <string name="fm_oauth_incognito_badge">Incognito OAuth</string>
     <string name="fm_oauth_signing_in_to">Signing in to %1$s…</string>
     <string name="fm_oauth_sign_in_button">Sign in with In-App Browser</string>
     <string name="fm_oauth_sign_in_google">Sign in with Google</string>

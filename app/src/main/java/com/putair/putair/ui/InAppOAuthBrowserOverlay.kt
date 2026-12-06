@@ -5,10 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -50,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,31 +69,42 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.Profile
+import androidx.webkit.ProfileStore
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.putair.putair.R
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val OAUTH_PROFILE_PREFIX = "putair_oauth_"
 
 /**
- * Dedicated in-window OAuth2 Browser Overlay (zero `Dialog` / `ModalBottomSheet` windows,
- * zero Chrome Custom Tabs, zero external browser redirects).
+ * Strictly Isolated Incognito / Ephemeral In-App OAuth2 Browser Overlay
+ * (zero `Dialog` / `ModalBottomSheet` windows, zero Chrome Custom Tabs, zero external redirects).
  *
- * Strictly routes 100% of rclone OAuth2 providers—including Google Drive, Google Photos,
- * Google Cloud Storage, Dropbox, OneDrive, Box, pCloud, Yandex, Koofr, etc.—through an
- * embedded, hardened Chrome-identity WebView:
- * - Strips `; wv` and `Version/...` tokens from the default Chromium UA and sets modern
- *   `UserAgentMetadata` + clears `X-Requested-With` via `WebSettingsCompat`.
- * - Allows `http://127.0.0.1:53682/...` and `http://localhost:53682/...` loopback redirects
- *   directly in-place with zero AdBlock interception.
- * - Handles OAuth popups (`onCreateWindow`) in-place inside the same WebView.
- * - Driven exclusively by `FileManagerScreen`'s single reactive 250ms poller on `Dispatchers.IO`.
+ * - Every OAuth session binds a brand-new `putair_oauth_<uuid>` WebView [Profile] via
+ *   `WebViewFeature.MULTI_PROFILE` BEFORE touching cookies, storage, or calling `loadUrl(...)`.
+ * - NEVER calls `CookieManager.getInstance()` or `WebStorage.getInstance()`, so the main Browser
+ *   tab's `DEFAULT` profile keeps all user logins, sessions, and cookies 100% untouched.
+ * - Isolates OAuth popup windows (`onCreateWindow`) into the exact same ephemeral profile.
+ * - Disables Autofill (`IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS`) to eliminate
+ *   `cr_AutofillHintsService` NPEs and prevent cross-account credential leakage.
+ * - Immediately wipes cookies/storage, destroys all OAuth WebViews, and deletes the ephemeral
+ *   profile directory via `ProfileStore.getInstance().deleteProfile(...)` on completion, error,
+ *   cancellation, or disposal.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InAppOAuthBrowserOverlay(
     request: FmOAuthBrowserRequest,
+    oauthStatus: String,
     statusMessage: String,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
@@ -103,49 +116,45 @@ fun InAppOAuthBrowserOverlay(
 
     val currentOnCancel by rememberUpdatedState(onCancel)
 
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var loadProgress by remember(request.authUrl, request.authUrlSeq) { mutableIntStateOf(10) }
-    var canGoBack by remember(request.authUrl, request.authUrlSeq) { mutableStateOf(false) }
-    var currentHostLabel by remember(request.authUrl, request.authUrlSeq) {
+    val oauthProfileName = remember(request.authUrl, request.authUrlSeq) {
+        "$OAUTH_PROFILE_PREFIX${UUID.randomUUID().toString().replace("-", "").take(12)}"
+    }
+    val sessionHandle = remember(oauthProfileName) {
+        EphemeralOAuthSessionHandle(profileName = oauthProfileName)
+    }
+
+    var loadProgress by remember(oauthProfileName) { mutableIntStateOf(10) }
+    var canGoBack by remember(oauthProfileName) { mutableStateOf(false) }
+    var currentHostLabel by remember(oauthProfileName) {
         mutableStateOf(extractHostLabel(request.authUrl))
     }
-    var localStatusOverride by remember(request.authUrl, request.authUrlSeq) { mutableStateOf("") }
+    var localStatusOverride by remember(oauthProfileName) { mutableStateOf("") }
 
-    fun destroyOAuthWebView() {
-        val wv = webViewRef
-        webViewRef = null
-        if (wv != null) {
-            runCatching {
-                wv.stopLoading()
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.webChromeClient = null
-                wv.webViewClient = WebViewClient()
-                wv.loadUrl("about:blank")
-                wv.clearHistory()
-                wv.removeAllViews()
-                wv.destroy()
-            }
+    // Immediately wipe & destroy the ephemeral profile on terminal OAuth states
+    LaunchedEffect(oauthStatus, sessionHandle) {
+        if (oauthStatus == "completed" || oauthStatus == "cancelled" || oauthStatus == "error") {
+            sessionHandle.teardownAndDeleteProfile()
         }
     }
 
-    DisposableEffect(request.authUrl, request.authUrlSeq) {
+    DisposableEffect(sessionHandle) {
         onDispose {
-            destroyOAuthWebView()
+            sessionHandle.teardownAndDeleteProfile()
         }
     }
 
-    // IME-first Back handling -> WebView history -> clean OAuth cancel
+    // IME-first Back handling -> WebView history -> clean ephemeral teardown & OAuth cancel
     BackHandler(enabled = true) {
         when {
             imeVisible -> {
                 keyboardController?.hide()
                 focusManager.clearFocus()
             }
-            webViewRef?.canGoBack() == true -> {
-                webViewRef?.goBack()
+            sessionHandle.mainWebView?.canGoBack() == true -> {
+                sessionHandle.mainWebView?.goBack()
             }
             else -> {
-                destroyOAuthWebView()
+                sessionHandle.teardownAndDeleteProfile()
                 currentOnCancel()
             }
         }
@@ -175,12 +184,12 @@ fun InAppOAuthBrowserOverlay(
                 hostLabel = currentHostLabel,
                 statusLabel = effectiveStatus,
                 canGoBack = canGoBack,
-                onGoBack = { webViewRef?.takeIf { it.canGoBack() }?.goBack() },
-                onReload = { webViewRef?.reload() },
+                onGoBack = { sessionHandle.mainWebView?.takeIf { it.canGoBack() }?.goBack() },
+                onReload = { sessionHandle.mainWebView?.reload() },
                 onCancel = {
                     keyboardController?.hide()
                     focusManager.clearFocus()
-                    destroyOAuthWebView()
+                    sessionHandle.teardownAndDeleteProfile()
                     currentOnCancel()
                 }
             )
@@ -205,9 +214,10 @@ fun InAppOAuthBrowserOverlay(
                     .weight(1f)
                     .testTag("fm_oauth_webview"),
                 factory = { ctx ->
-                    createOAuthWebView(
+                    createIsolatedOAuthWebView(
                         context = ctx,
                         initialUrl = request.authUrl,
+                        sessionHandle = sessionHandle,
                         onProgress = { progress -> loadProgress = progress },
                         onNavigationChanged = { host, backAvailable ->
                             if (host.isNotBlank()) currentHostLabel = host
@@ -216,11 +226,103 @@ fun InAppOAuthBrowserOverlay(
                         onLoopbackReached = {
                             localStatusOverride = ctx.getString(R.string.fm_oauth_exchanging_token)
                         }
-                    ).also { created ->
-                        webViewRef = created
-                    }
+                    )
                 }
             )
+        }
+    }
+}
+
+/**
+ * Holds references to the isolated OAuth [Profile], main OAuth [WebView], and any popup
+ * child [WebView]s so teardown is 100% deterministic, idempotent, and frees all WebViews
+ * bound to [profileName] BEFORE invoking `ProfileStore.getInstance().deleteProfile(profileName)`.
+ */
+private class EphemeralOAuthSessionHandle(
+    val profileName: String
+) {
+    private val tornDown = AtomicBoolean(false)
+
+    @Volatile
+    var mainWebView: WebView? = null
+
+    @Volatile
+    var boundProfile: Profile? = null
+
+    val childWebViews = CopyOnWriteArrayList<WebView>()
+
+    fun registerChild(child: WebView) {
+        if (tornDown.get()) {
+            destroySingleWebView(child)
+        } else {
+            childWebViews.add(child)
+        }
+    }
+
+    fun destroyChild(child: WebView?) {
+        if (child == null) return
+        childWebViews.remove(child)
+        destroySingleWebView(child)
+    }
+
+    fun teardownAndDeleteProfile() {
+        if (!tornDown.compareAndSet(false, true)) return
+
+        // 1. Destroy every popup child WebView bound to this ephemeral profile first
+        val children = ArrayList(childWebViews)
+        childWebViews.clear()
+        children.forEach { destroySingleWebView(it) }
+
+        // 2. Stop active loads/JS/media on main OAuth WebView
+        val mainWv = mainWebView
+        mainWebView = null
+        if (mainWv != null) {
+            runCatching {
+                mainWv.stopLoading()
+                mainWv.loadUrl("about:blank")
+                mainWv.onPause()
+            }
+        }
+
+        // 3. Wipe isolated profile cookies and WebStorage ONLY (never touch DEFAULT profile)
+        val profile = boundProfile
+        boundProfile = null
+        if (profile != null) {
+            runCatching { profile.cookieManager.removeAllCookies(null) }
+            runCatching { profile.webStorage.deleteAllData() }
+        }
+
+        // 4. Fully detach, clear, and destroy the main OAuth WebView
+        if (mainWv != null) {
+            destroySingleWebView(mainWv)
+        }
+
+        // 5. Permanently delete the ephemeral profile directory from disk right after teardown
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            val mainHandler = Handler(Looper.getMainLooper())
+            val deleteTask = Runnable {
+                runCatching {
+                    ProfileStore.getInstance().deleteProfile(profileName)
+                }
+            }
+            mainHandler.post(deleteTask)
+            // Safety retry in case Chromium finalizes native WebView handles on the next frame
+            mainHandler.postDelayed(deleteTask, 250L)
+        }
+    }
+
+    private fun destroySingleWebView(wv: WebView) {
+        runCatching {
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.onPause()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.webChromeClient = null
+            wv.webViewClient = WebViewClient()
+            wv.clearHistory()
+            wv.clearCache(true)
+            wv.removeAllViews()
+            wv.destroy()
         }
     }
 }
@@ -248,13 +350,13 @@ private fun OAuthBrowserTopBar(
             modifier = Modifier
                 .size(34.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(colors.primaryContainer),
+                .background(colors.tertiaryContainer),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Rounded.Lock,
                 contentDescription = null,
-                tint = colors.onPrimaryContainer,
+                tint = colors.onTertiaryContainer,
                 modifier = Modifier.size(17.dp)
             )
         }
@@ -262,15 +364,45 @@ private fun OAuthBrowserTopBar(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 4.dp)
+                .padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
         ) {
-            Text(
-                text = stringResource(R.string.fm_oauth_provider_sign_in_title, providerDisplayName),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.fm_oauth_provider_sign_in_title, providerDisplayName),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.tertiaryContainer)
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                        .testTag("fm_oauth_incognito_badge"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = colors.onTertiaryContainer,
+                        modifier = Modifier.size(10.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.fm_oauth_incognito_badge),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onTertiaryContainer,
+                        maxLines = 1
+                    )
+                }
+            }
             Text(
                 text = if (hostLabel.isNotBlank()) "$hostLabel • $statusLabel" else statusLabel,
                 style = MaterialTheme.typography.labelSmall,
@@ -322,14 +454,34 @@ private fun OAuthBrowserTopBar(
     }
 }
 
+/**
+ * Sweeps any orphaned `putair_oauth_*` profiles left behind by a previous process kill/crash
+ * without ever touching the `DEFAULT` profile used by the main Browser tab.
+ */
+private fun sweepOrphanedOAuthProfiles() {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+    runCatching {
+        val store = ProfileStore.getInstance()
+        store.allProfileNames
+            .filter { it.startsWith(OAUTH_PROFILE_PREFIX) }
+            .forEach { staleName ->
+                runCatching { store.deleteProfile(staleName) }
+            }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
-private fun createOAuthWebView(
+private fun createIsolatedOAuthWebView(
     context: Context,
     initialUrl: String,
+    sessionHandle: EphemeralOAuthSessionHandle,
     onProgress: (Int) -> Unit,
     onNavigationChanged: (host: String, canGoBack: Boolean) -> Unit,
     onLoopbackReached: () -> Unit
 ): WebView {
+    // Sweep any leftover ephemeral OAuth profiles before binding this session's fresh profile
+    sweepOrphanedOAuthProfiles()
+
     val webView = WebView(context)
     webView.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -338,28 +490,27 @@ private fun createOAuthWebView(
     webView.visibility = View.VISIBLE
     webView.isFocusable = true
     webView.isFocusableInTouchMode = true
+    // Prevent cr_AutofillHintsService NPE and stop autofill from mixing credentials across accounts
+    webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
 
-    val settings = webView.settings
-    settings.javaScriptEnabled = true
-    settings.domStorageEnabled = true
-    @Suppress("DEPRECATION")
-    settings.databaseEnabled = true
-    settings.javaScriptCanOpenWindowsAutomatically = true
-    settings.setSupportMultipleWindows(true)
-    settings.useWideViewPort = true
-    settings.loadWithOverviewMode = true
-    settings.builtInZoomControls = true
-    settings.displayZoomControls = false
-    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-    settings.allowFileAccess = false
-    settings.allowContentAccess = false
-    settings.cacheMode = WebSettings.LOAD_DEFAULT
+    // Bind isolated ephemeral profile BEFORE configuring cookies, storage, or calling loadUrl()
+    var oauthProfile: Profile? = null
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+        runCatching {
+            WebViewCompat.setProfile(webView, sessionHandle.profileName)
+            oauthProfile = WebViewCompat.getProfile(webView)
+        }
+    }
+    sessionHandle.boundProfile = oauthProfile
+    sessionHandle.mainWebView = webView
 
-    applyCleanChromeOAuthIdentity(context, settings)
+    // Configure cookies STRICTLY on the isolated OAuth profile (never CookieManager.getInstance())
+    oauthProfile?.cookieManager?.let { cm ->
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+    }
 
-    val cookieManager = CookieManager.getInstance()
-    cookieManager.setAcceptCookie(true)
-    cookieManager.setAcceptThirdPartyCookies(webView, true)
+    configureIncognitoOAuthSettings(context, webView.settings)
 
     webView.webChromeClient = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -373,10 +524,22 @@ private fun createOAuthWebView(
             resultMsg: Message?
         ): Boolean {
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-            val tempChild = WebView(context)
-            tempChild.settings.javaScriptEnabled = true
-            applyCleanChromeOAuthIdentity(context, tempChild.settings)
-            tempChild.webViewClient = object : WebViewClient() {
+            val popupWebView = WebView(context)
+            popupWebView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+
+            // Bind popup child WebView to the EXACT SAME isolated OAuth profile before transport attach
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                runCatching {
+                    WebViewCompat.setProfile(popupWebView, sessionHandle.profileName)
+                    val childProfile = WebViewCompat.getProfile(popupWebView)
+                    childProfile.cookieManager.setAcceptCookie(true)
+                    childProfile.cookieManager.setAcceptThirdPartyCookies(popupWebView, true)
+                }
+            }
+            configureIncognitoOAuthSettings(context, popupWebView.settings)
+            sessionHandle.registerChild(popupWebView)
+
+            popupWebView.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     child: WebView?,
                     req: WebResourceRequest?
@@ -385,7 +548,7 @@ private fun createOAuthWebView(
                     if (target.startsWith("http://") || target.startsWith("https://")) {
                         webView.loadUrl(target)
                     }
-                    runCatching { child?.destroy() }
+                    sessionHandle.destroyChild(child)
                     return true
                 }
 
@@ -394,10 +557,10 @@ private fun createOAuthWebView(
                     if (target.startsWith("http://") || target.startsWith("https://")) {
                         webView.loadUrl(target)
                     }
-                    runCatching { child?.destroy() }
+                    sessionHandle.destroyChild(child)
                 }
             }
-            transport.webView = tempChild
+            transport.webView = popupWebView
             resultMsg.sendToTarget()
             return true
         }
@@ -416,7 +579,7 @@ private fun createOAuthWebView(
                 }
                 return false
             }
-            // Strictly stay inside the in-app OAuth browser; never bounce to external browsers.
+            // Strictly stay inside the isolated in-app OAuth browser; never leave the app.
             return true
         }
 
@@ -458,6 +621,28 @@ private fun createOAuthWebView(
 
     webView.loadUrl(initialUrl)
     return webView
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun configureIncognitoOAuthSettings(context: Context, settings: WebSettings) {
+    settings.javaScriptEnabled = true
+    settings.domStorageEnabled = true
+    @Suppress("DEPRECATION")
+    settings.databaseEnabled = true
+    @Suppress("DEPRECATION")
+    settings.saveFormData = false
+    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+    settings.javaScriptCanOpenWindowsAutomatically = true
+    settings.setSupportMultipleWindows(true)
+    settings.useWideViewPort = true
+    settings.loadWithOverviewMode = true
+    settings.builtInZoomControls = true
+    settings.displayZoomControls = false
+    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+
+    applyCleanChromeOAuthIdentity(context, settings)
 }
 
 private fun applyCleanChromeOAuthIdentity(context: Context, settings: WebSettings) {

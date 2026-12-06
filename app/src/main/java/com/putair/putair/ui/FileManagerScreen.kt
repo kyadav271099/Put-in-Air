@@ -1713,10 +1713,11 @@ private fun FmOverlaysHost(
         }
     }
 
-    // Dedicated in-window OAuth WebView overlay (100% in-app for all cloud providers)
+    // Dedicated in-window isolated Incognito OAuth WebView overlay (100% in-app for all cloud providers)
     uiState.activeOAuthBrowser?.let { oauthReq ->
         InAppOAuthBrowserOverlay(
             request = oauthReq,
+            oauthStatus = uiState.oauthStatus,
             statusMessage = uiState.oauthStatusMessage,
             onCancel = { controller.cancelOAuthLogin(context) },
             modifier = Modifier.fillMaxSize()

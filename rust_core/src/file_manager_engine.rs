@@ -78,6 +78,8 @@ pub struct OAuthLoginSession {
     pub error: String,
     pub next_state: String,
     pub next_option: Option<Value>,
+    #[serde(skip)]
+    pub created_in_current_oauth: Option<String>,
 }
 
 impl Default for OAuthLoginSession {
@@ -94,6 +96,7 @@ impl Default for OAuthLoginSession {
             error: String::new(),
             next_state: String::new(),
             next_option: None,
+            created_in_current_oauth: None,
         }
     }
 }
@@ -1149,6 +1152,39 @@ impl FileManagerEngine {
             });
         }
 
+        // Guard against accidentally overwriting an already-persisted cloud account
+        let mut existing_lower: std::collections::HashSet<String> = self
+            .db
+            .list_accounts()
+            .into_iter()
+            .map(|a| a.account_name.to_ascii_lowercase())
+            .collect();
+        {
+            let st = self.state.read();
+            for acct in &st.accounts {
+                if acct.provider_type != LOCAL_PROVIDER_ID {
+                    existing_lower.insert(acct.name.to_ascii_lowercase());
+                }
+            }
+        }
+        if existing_lower.contains(&clean_account.to_ascii_lowercase()) {
+            let suggested = suggest_next_account_name(&clean_account, &existing_lower);
+            return json!({
+                "ok": false,
+                "status": "error",
+                "accountName": clean_account,
+                "providerType": provider_type.trim(),
+                "authUrl": "",
+                "authUrlSeq": 0,
+                "error": format!(
+                    "Account '{}' already exists. Pick a new name like '{}'.",
+                    clean_account, suggested
+                ),
+                "nextState": "",
+                "nextOption": Value::Null
+            });
+        }
+
         let effective_provider = if sub_provider.is_empty() {
             rclone_type.clone()
         } else {
@@ -1177,6 +1213,7 @@ impl FileManagerEngine {
                 error: String::new(),
                 next_state: String::new(),
                 next_option: None,
+                created_in_current_oauth: Some(clean_account.clone()),
             };
             sess.to_status_value()
         };
@@ -1233,13 +1270,15 @@ impl FileManagerEngine {
                 Err(err_msg) => {
                     rpc_done.store(true, AtomicOrdering::Release);
                     if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
-                        {
+                        let stub = {
                             let mut sess = eng.oauth_session.write();
                             sess.status = "error".to_string();
                             sess.error = err_msg;
                             sess.next_state.clear();
                             sess.next_option = None;
-                        }
+                            sess.created_in_current_oauth.take()
+                        };
+                        eng.cleanup_incomplete_oauth_stub(stub).await;
                         eng.emit_fm_state_event("oauth_error");
                     }
                 }
@@ -1349,13 +1388,15 @@ impl FileManagerEngine {
                 Err(err_msg) => {
                     rpc_done.store(true, AtomicOrdering::Release);
                     if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
-                        {
+                        let stub = {
                             let mut sess = eng.oauth_session.write();
                             sess.status = "error".to_string();
                             sess.error = err_msg;
                             sess.next_state.clear();
                             sess.next_option = None;
-                        }
+                            sess.created_in_current_oauth.take()
+                        };
+                        eng.cleanup_incomplete_oauth_stub(stub).await;
                         eng.emit_fm_state_event("oauth_error");
                     }
                 }
@@ -1367,46 +1408,74 @@ impl FileManagerEngine {
 
     /// Cancels any active OAuth2 login session cleanly: bumps the session generation, stops
     /// rclone's local OAuth loopback server via `config/oauthstop`, and deletes any half-created
-    /// remote that has no saved token and did not already exist in the persistent account vault.
+    /// remote stub that has no saved token and did not already exist in the persistent account vault.
     pub fn cancel_oauth_login(self: &Arc<Self>) -> bool {
         self.oauth_generation.fetch_add(1, AtomicOrdering::AcqRel);
 
-        let pending_account = {
+        let pending_stub = {
             let mut sess = self.oauth_session.write();
-            let acct = if matches!(
+            let active = matches!(
                 sess.status.as_str(),
                 "starting" | "waiting_for_browser" | "exchanging_token" | "needs_step"
-            ) {
-                sess.account_name.clone()
-            } else {
-                String::new()
-            };
+            );
+            let stub = sess.created_in_current_oauth.take().or_else(|| {
+                if active && !sess.account_name.is_empty() {
+                    Some(sess.account_name.clone())
+                } else {
+                    None
+                }
+            });
             sess.status = "cancelled".to_string();
             sess.auth_url.clear();
             sess.error.clear();
             sess.next_state.clear();
             sess.next_option = None;
-            acct
+            stub
         };
 
         self.emit_fm_state_event("oauth_cancelled");
 
         let eng = Arc::clone(self);
         self.runtime.spawn(async move {
-            let _ = rclone_bridge::oauth_stop().await;
-            if !pending_account.is_empty() {
-                let already_in_vault = eng
-                    .db
-                    .list_accounts()
-                    .iter()
-                    .any(|a| a.account_name == pending_account);
-                if !already_in_vault && !rclone_bridge::remote_has_token(&pending_account).await {
-                    let _ = rclone_bridge::delete_remote(&pending_account).await;
-                }
-            }
+            eng.cleanup_incomplete_oauth_stub(pending_stub).await;
         });
 
         true
+    }
+
+    /// Stops any active loopback listener and deletes a half-created untokened remote stub
+    /// from rclone's live config without ever modifying previously persisted vault accounts.
+    async fn cleanup_incomplete_oauth_stub(self: &Arc<Self>, candidate: Option<String>) {
+        let _ = rclone_bridge::oauth_stop().await;
+        let Some(pending_account) = candidate.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+
+        let already_in_vault = self
+            .db
+            .list_accounts()
+            .iter()
+            .any(|a| a.account_name.eq_ignore_ascii_case(&pending_account));
+        if already_in_vault {
+            return;
+        }
+
+        if let Ok(sections) = rclone_bridge::dump_config_sections().await {
+            if let Some(kv) = sections.get(&pending_account) {
+                let has_token = kv
+                    .get("token")
+                    .map(|tok| !tok.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_token {
+                    let _ = rclone_bridge::delete_remote(&pending_account).await;
+                    log::info!(
+                        "PutAirRclone: pruned_incomplete_oauth_stub account={}",
+                        pending_account
+                    );
+                }
+            }
+        }
     }
 
     fn spawn_oauth_url_poller(
@@ -1421,11 +1490,13 @@ impl FileManagerEngine {
         let eng = Arc::clone(self);
         self.runtime.spawn(async move {
             let mut last_published_url = initial_seen_url;
+            let mut timed_out = true;
             // Poll up to 3 minutes (1200 * 150ms) until the rclone config loop completes or cancels
             for _ in 0..1200 {
                 if rpc_done.load(AtomicOrdering::Acquire)
                     || eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen
                 {
+                    timed_out = false;
                     break;
                 }
                 if let Ok(st) = rclone_bridge::oauth_status().await {
@@ -1436,6 +1507,7 @@ impl FileManagerEngine {
                         if rpc_done.load(AtomicOrdering::Acquire)
                             || eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen
                         {
+                            timed_out = false;
                             break;
                         }
                         let next_seq = eng
@@ -1472,6 +1544,24 @@ impl FileManagerEngine {
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+
+            if timed_out
+                && !rpc_done.load(AtomicOrdering::Acquire)
+                && eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen
+            {
+                eng.oauth_generation.fetch_add(1, AtomicOrdering::AcqRel);
+                let stub = {
+                    let mut sess = eng.oauth_session.write();
+                    sess.status = "error".to_string();
+                    sess.error = "OAuth sign-in timed out. Please try again.".to_string();
+                    sess.auth_url.clear();
+                    sess.next_state.clear();
+                    sess.next_option = None;
+                    sess.created_in_current_oauth.take()
+                };
+                eng.cleanup_incomplete_oauth_stub(stub).await;
+                eng.emit_fm_state_event("oauth_error");
             }
         });
     }
@@ -1514,21 +1604,28 @@ impl FileManagerEngine {
             if !step.error.is_empty() {
                 rpc_done.store(true, AtomicOrdering::Release);
                 if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
-                    let mut sess = self.oauth_session.write();
-                    if step.next_state.is_empty() {
-                        sess.status = "error".to_string();
-                        sess.error = step.error.clone();
-                        sess.next_state.clear();
-                        sess.next_option = None;
-                    } else {
-                        sess.status = "needs_step".to_string();
-                        sess.error = step.error.clone();
-                        sess.next_state = step.next_state.clone();
-                        sess.next_option = if step.option.is_null() {
-                            None
+                    let fatal_stub = {
+                        let mut sess = self.oauth_session.write();
+                        if step.next_state.is_empty() {
+                            sess.status = "error".to_string();
+                            sess.error = step.error.clone();
+                            sess.next_state.clear();
+                            sess.next_option = None;
+                            sess.created_in_current_oauth.take()
                         } else {
-                            Some(step.option.clone())
-                        };
+                            sess.status = "needs_step".to_string();
+                            sess.error = step.error.clone();
+                            sess.next_state = step.next_state.clone();
+                            sess.next_option = if step.option.is_null() {
+                                None
+                            } else {
+                                Some(step.option.clone())
+                            };
+                            None
+                        }
+                    };
+                    if fatal_stub.is_some() {
+                        self.cleanup_incomplete_oauth_stub(fatal_stub).await;
                     }
                 }
                 self.emit_fm_state_event("oauth_error");
@@ -1555,6 +1652,7 @@ impl FileManagerEngine {
                         sess.error.clear();
                         sess.next_state.clear();
                         sess.next_option = None;
+                        sess.created_in_current_oauth = None;
                     }
                     log::info!(
                         "PutAirRclone: oauth_completed account={} provider={}",
@@ -1578,13 +1676,15 @@ impl FileManagerEngine {
                     Err(err_msg) => {
                         rpc_done.store(true, AtomicOrdering::Release);
                         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
-                            {
+                            let stub = {
                                 let mut sess = self.oauth_session.write();
                                 sess.status = "error".to_string();
                                 sess.error = err_msg;
                                 sess.next_state.clear();
                                 sess.next_option = None;
-                            }
+                                sess.created_in_current_oauth.take()
+                            };
+                            self.cleanup_incomplete_oauth_stub(stub).await;
                             self.emit_fm_state_event("oauth_error");
                         }
                         return;
@@ -1614,13 +1714,15 @@ impl FileManagerEngine {
         // Guard against unbounded auto-step loops
         rpc_done.store(true, AtomicOrdering::Release);
         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
-            {
+            let stub = {
                 let mut sess = self.oauth_session.write();
                 sess.status = "error".to_string();
                 sess.error = "OAuth configuration exceeded maximum automatic steps".to_string();
                 sess.next_state.clear();
                 sess.next_option = None;
-            }
+                sess.created_in_current_oauth.take()
+            };
+            self.cleanup_incomplete_oauth_stub(stub).await;
             self.emit_fm_state_event("oauth_error");
         }
     }
@@ -3462,6 +3564,29 @@ fn sanitize_oauth_account_name(raw: &str) -> String {
     } else {
         cleaned.to_string()
     }
+}
+
+fn suggest_next_account_name(
+    requested: &str,
+    existing_lower: &std::collections::HashSet<String>,
+) -> String {
+    let base = match requested.rsplit_once('_') {
+        Some((stem, suffix))
+            if !stem.is_empty()
+                && !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            stem
+        }
+        _ => requested,
+    };
+    for idx in 2u32..1000u32 {
+        let candidate = format!("{}_{}", base, idx);
+        if !existing_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{}_new", base)
 }
 
 /// Resolves safe, unambiguous rclone OAuth2 and post-OAuth prompts automatically in Rust.
