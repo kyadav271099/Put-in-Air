@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  RCLONE_VERSION: "v1.69.1"
+  RCLONE_VERSION: "v1.76.0"
 
 jobs:
   build-android-apk:
@@ -45,7 +45,7 @@ jobs:
       - name: Set up Go for librclone.so native cross-compilation
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache: false
 
       - name: Cache Go modules and compiled 16 KB-aligned librclone.so
@@ -57,7 +57,7 @@ jobs:
             ~/.cache/go-build
             app/src/main/jniLibs/arm64-v8a/librclone.so
             app/src/main/jniLibs/armeabi-v7a/librclone.so
-          key: ${{ runner.os }}-rclone-${{ env.RCLONE_VERSION }}-ndk27.2.12479018-api29-16kb-v1
+          key: ${{ runner.os }}-rclone-${{ env.RCLONE_VERSION }}-ndk27.2.12479018-api29-16kb-v2
           restore-keys: |
             ${{ runner.os }}-rclone-${{ env.RCLONE_VERSION }}-
 

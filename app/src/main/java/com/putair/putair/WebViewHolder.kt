@@ -909,6 +909,7 @@ class WebViewHolder(private val appContext: Context) {
                 .addProxyRule("http://127.0.0.1:8118")
                 .addBypassRule("127.0.0.1")
                 .addBypassRule("localhost")
+                .addBypassRule("[::1]")
                 .build()
             controller.setProxyOverride(cfg, { it.run() }, {})
         } else {
@@ -1735,6 +1736,10 @@ class WebViewHolder(private val appContext: Context) {
             ): WebResourceResponse? {
                 if (request == null || request.isForMainFrame) {
                     return super.shouldInterceptRequest(view, request)
+                }
+                val reqHost = request.url?.host?.lowercase().orEmpty()
+                if (reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1" || reqHost == "[::1]") {
+                    return null
                 }
                 val url = request.url?.toString() ?: return null
 

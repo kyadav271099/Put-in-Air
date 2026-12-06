@@ -165,11 +165,12 @@ fun FileManagerScreen(
         }
     }
 
-    // Re-check All Files Access when returning from Android Settings
+    // Re-check All Files Access and external/system-browser OAuth completion on resume
     DisposableEffect(lifecycleOwner, controller) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 controller.syncAllFilesAccessOnResume()
+                controller.checkOAuthStatusOnResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -200,7 +201,11 @@ fun FileManagerScreen(
 
     // Back handling: Multi-select -> Search -> Navigate back inside active window
     val handleBack = uiState.isMultiSelect || uiState.searchExpanded || uiState.canGoBackInWindow
-    BackHandler(enabled = handleBack && uiState.overlay is FmOverlayState.None) {
+    BackHandler(
+        enabled = handleBack &&
+            uiState.overlay is FmOverlayState.None &&
+            uiState.activeOAuthBrowser == null
+    ) {
         when {
             uiState.isMultiSelect -> controller.clearSelection()
             uiState.searchExpanded -> controller.closeSearchBar()
@@ -1621,10 +1626,19 @@ private fun FmOverlaysHost(
         }
 
         is FmOverlayState.AddAccount -> {
+            val existingAccountNames = remember(uiState.snapshot.allAccounts) {
+                uiState.snapshot.allAccounts.items.mapTo(HashSet()) { it.name }.toStableSet()
+            }
             AddCloudAccountDialog(
                 initialProviderId = ov.providerId,
                 initialSubProvider = ov.subProvider,
                 initialTab = ov.tab,
+                activeWindowId = uiState.activeWindowId,
+                existingAccountNames = existingAccountNames,
+                pendingOAuthStep = uiState.pendingOAuthStep,
+                oauthErrorNotice = uiState.oauthErrorNotice,
+                onLaunchOAuthBrowser = controller::openOAuthBrowser,
+                onClearPendingOAuthStep = controller::clearPendingOAuthStep,
                 onOpenUrlInBrowser = onOpenUrlInBrowser,
                 onDismiss = controller::closeOverlay,
                 onAccountAdded = controller::onAccountConnected,
@@ -1673,6 +1687,19 @@ private fun FmOverlaysHost(
                 onDismiss = controller::closeOverlay
             )
         }
+    }
+
+    // Dedicated in-window OAuth browser overlay sits above AddCloudAccountDialog with zero extra Android windows
+    uiState.activeOAuthBrowser?.let { oauthReq ->
+        InAppOAuthBrowserOverlay(
+            request = oauthReq,
+            onOAuthCompleted = controller::onOAuthCompleted,
+            onOAuthNeedsStep = controller::onOAuthNeedsStep,
+            onOAuthError = controller::onOAuthFailed,
+            onCancelled = controller::closeOAuthBrowser,
+            onSystemBrowserLaunched = controller::markExternalOAuthBrowserLaunched,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
 

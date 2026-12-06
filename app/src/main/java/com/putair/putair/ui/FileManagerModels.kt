@@ -253,6 +253,7 @@ data class FmProviderSchemaUi(
     val categoryLabel: String,
     val authKind: String,
     val authType: String,
+    val requiresOAuth: Boolean = false,
     val rcloneReady: Boolean,
     val fromLiveSchema: Boolean,
     val subProviders: StableList<FmSubProviderOptionUi> = StableList(),
@@ -280,6 +281,27 @@ data class FmConfigStepResultUi(
     val accountName: String = "",
     val providerType: String = "",
     val rcloneType: String = "",
+    val subProvider: String = ""
+)
+
+@Immutable
+data class FmOAuthStatusUi(
+    val ok: Boolean = false,
+    val status: String = "idle",
+    val accountName: String = "",
+    val providerType: String = "",
+    val authUrl: String = "",
+    val error: String = "",
+    val nextState: String = "",
+    val nextOption: FmConfigStepOptionUi? = null
+)
+
+@Immutable
+data class FmOAuthBrowserRequest(
+    val authUrl: String,
+    val accountName: String,
+    val providerId: String,
+    val providerDisplayName: String,
     val subProvider: String = ""
 )
 
@@ -400,6 +422,9 @@ data class FmScreenUiState(
     val searchExpanded: Boolean = false,
     val searchInput: String = "",
     val overlay: FmOverlayState = FmOverlayState.None,
+    val activeOAuthBrowser: FmOAuthBrowserRequest? = null,
+    val pendingOAuthStep: FmOAuthStatusUi? = null,
+    val oauthErrorNotice: String? = null,
     val confirmDialog: FmConfirmDialogState = FmConfirmDialogState.None,
     val isRefreshing: Boolean = false,
     val message: FmTransientMessage? = null
@@ -432,6 +457,7 @@ data class FmScreenUiState(
         }
     val shouldPollTransfers: Boolean
         get() = snapshot.activeTransfers.isNotEmpty &&
+            activeOAuthBrowser == null &&
             overlay !is FmOverlayState.ProviderCatalog &&
             overlay !is FmOverlayState.AddAccount
 }
@@ -448,6 +474,8 @@ class FileManagerController(
     private val msgIdCounter = AtomicLong(1L)
     private var searchDebounceJob: Job? = null
     private var lastSyncedWindowId: String = ""
+    @Volatile
+    private var externalOAuthInProgress: Boolean = false
 
     private val _uiState = MutableStateFlow(
         FmScreenUiState(hasLocalAllFilesAccess = FileManagerStorageGlue.hasAllFilesAccess())
@@ -477,6 +505,127 @@ class FileManagerController(
         }
     }
 
+    fun openOAuthBrowser(request: FmOAuthBrowserRequest) {
+        externalOAuthInProgress = false
+        _uiState.update {
+            it.copy(
+                activeOAuthBrowser = request,
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
+    }
+
+    fun closeOAuthBrowser() {
+        externalOAuthInProgress = false
+        _uiState.update {
+            if (it.activeOAuthBrowser == null) it else it.copy(activeOAuthBrowser = null)
+        }
+    }
+
+    fun markExternalOAuthBrowserLaunched() {
+        externalOAuthInProgress = true
+    }
+
+    fun clearPendingOAuthStep() {
+        _uiState.update {
+            if (it.pendingOAuthStep == null && it.oauthErrorNotice == null) {
+                it
+            } else {
+                it.copy(pendingOAuthStep = null, oauthErrorNotice = null)
+            }
+        }
+    }
+
+    fun onOAuthCompleted(accountName: String, providerType: String) {
+        externalOAuthInProgress = false
+        val winId = _uiState.value.activeWindowId
+        val fallbackProvider = _uiState.value.activeOAuthBrowser?.providerId.orEmpty()
+        val resolvedProvider = providerType.ifBlank { fallbackProvider }
+        val resolvedAccount = accountName.ifBlank {
+            _uiState.value.activeOAuthBrowser?.accountName.orEmpty()
+        }
+        _uiState.update {
+            it.copy(
+                overlay = FmOverlayState.None,
+                activeOAuthBrowser = null,
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
+        if (resolvedAccount.isNotBlank()) {
+            showMessage("Connected $resolvedAccount")
+        } else {
+            showMessage("Cloud account connected")
+        }
+        if (winId.isNotBlank() && resolvedProvider.isNotBlank() && resolvedAccount.isNotBlank()) {
+            dispatchSnapshot {
+                NativeBridge.fmSelectProvider(winId, resolvedProvider)
+                NativeBridge.fmSelectAccount(winId, resolvedAccount)
+            }
+        } else {
+            hydrateFromNative()
+        }
+    }
+
+    fun onOAuthNeedsStep(status: FmOAuthStatusUi) {
+        externalOAuthInProgress = false
+        _uiState.update { cur ->
+            val nextOverlay = if (cur.overlay is FmOverlayState.AddAccount) {
+                cur.overlay
+            } else {
+                FmOverlayState.AddAccount(
+                    tab = AddAccountTab.CONFIGURE,
+                    providerId = status.providerType.ifBlank {
+                        cur.activeOAuthBrowser?.providerId ?: cur.activeProviderType
+                    },
+                    subProvider = cur.activeOAuthBrowser?.subProvider.orEmpty()
+                )
+            }
+            cur.copy(
+                overlay = nextOverlay,
+                activeOAuthBrowser = null,
+                pendingOAuthStep = status,
+                oauthErrorNotice = null
+            )
+        }
+    }
+
+    fun onOAuthFailed(error: String) {
+        externalOAuthInProgress = false
+        val cleanErr = error.ifBlank { "OAuth sign-in failed." }
+        _uiState.update {
+            it.copy(
+                activeOAuthBrowser = null,
+                pendingOAuthStep = null,
+                oauthErrorNotice = cleanErr
+            )
+        }
+        showMessage(cleanErr)
+    }
+
+    fun checkOAuthStatusOnResume() {
+        val cur = _uiState.value
+        val shouldCheck = externalOAuthInProgress ||
+            cur.activeOAuthBrowser != null ||
+            cur.overlay is FmOverlayState.AddAccount
+        if (!shouldCheck) return
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetOAuthStatusJson() }
+            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            when (parsed.status) {
+                "completed" -> onOAuthCompleted(parsed.accountName, parsed.providerType)
+                "needs_step" -> onOAuthNeedsStep(parsed)
+                "error" -> if (externalOAuthInProgress || _uiState.value.activeOAuthBrowser != null) {
+                    onOAuthFailed(parsed.error)
+                }
+                "cancelled", "idle" -> {
+                    externalOAuthInProgress = false
+                }
+            }
+        }
+    }
+
     fun hydrateFromNative() {
         dispatchSnapshot { NativeBridge.fmGetStateJson() }
     }
@@ -497,7 +646,14 @@ class FileManagerController(
 
     fun onAccountConnected(providerType: String, accountName: String) {
         val winId = _uiState.value.activeWindowId
-        closeOverlay()
+        _uiState.update {
+            it.copy(
+                overlay = FmOverlayState.None,
+                activeOAuthBrowser = null,
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
         showMessage("Connected $accountName")
         if (winId.isNotBlank()) {
             dispatchSnapshot {
@@ -651,7 +807,18 @@ class FileManagerController(
 
     fun closeOverlay() {
         _uiState.update { cur ->
-            if (cur.overlay is FmOverlayState.None) cur else cur.copy(overlay = FmOverlayState.None)
+            if (cur.overlay is FmOverlayState.None &&
+                cur.pendingOAuthStep == null &&
+                cur.oauthErrorNotice == null
+            ) {
+                cur
+            } else {
+                cur.copy(
+                    overlay = FmOverlayState.None,
+                    pendingOAuthStep = null,
+                    oauthErrorNotice = null
+                )
+            }
         }
     }
 
@@ -1223,6 +1390,12 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
             }
         }
 
+        val authKind = obj.optString("authKind", "credentials")
+        val authType = obj.optString("authType", "credentials")
+        val requiresOAuth = obj.optBoolean(
+            "requiresOAuth",
+            authKind.equals("oauth2", ignoreCase = true) || authType.equals("oauth", ignoreCase = true)
+        )
         FmProviderSchemaUi(
             providerId = providerId.ifBlank { rcloneType },
             rcloneType = rcloneType,
@@ -1231,14 +1404,41 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
             description = obj.optString("description", ""),
             category = obj.optString("category", ""),
             categoryLabel = obj.optString("categoryLabel", ""),
-            authKind = obj.optString("authKind", "credentials"),
-            authType = obj.optString("authType", "credentials"),
+            authKind = authKind,
+            authType = authType,
+            requiresOAuth = requiresOAuth,
             rcloneReady = obj.optBoolean("rcloneReady", true),
             fromLiveSchema = obj.optBoolean("fromLiveSchema", false),
             subProviders = subProviders.toStableList(),
             fields = fields.toStableList()
         )
     }.getOrNull()
+}
+
+private fun parseConfigStepOption(optObj: JSONObject?): FmConfigStepOptionUi? {
+    if (optObj == null) return null
+    val exArr = optObj.optJSONArray("examples")
+    val examples = ArrayList<FmSchemaFieldExampleUi>(exArr?.length() ?: 0)
+    if (exArr != null) {
+        for (i in 0 until exArr.length()) {
+            val ex = exArr.optJSONObject(i) ?: continue
+            examples.add(
+                FmSchemaFieldExampleUi(
+                    value = ex.optString("value", ""),
+                    help = ex.optString("help", "")
+                )
+            )
+        }
+    }
+    return FmConfigStepOptionUi(
+        name = optObj.optString("name", ""),
+        help = optObj.optString("help", ""),
+        defaultValue = optObj.optString("defaultValue", ""),
+        isRequired = optObj.optBoolean("isRequired", false),
+        isPassword = optObj.optBoolean("isPassword", false),
+        exclusive = optObj.optBoolean("exclusive", false),
+        examples = examples.toStableList()
+    )
 }
 
 /**
@@ -1250,33 +1450,7 @@ fun parseFmConfigStepResult(rawJson: String): FmConfigStepResultUi {
     }
     return runCatching {
         val obj = JSONObject(rawJson)
-        val optObj = obj.optJSONObject("option")
-        val option = if (optObj != null) {
-            val exArr = optObj.optJSONArray("examples")
-            val examples = ArrayList<FmSchemaFieldExampleUi>(exArr?.length() ?: 0)
-            if (exArr != null) {
-                for (i in 0 until exArr.length()) {
-                    val ex = exArr.optJSONObject(i) ?: continue
-                    examples.add(
-                        FmSchemaFieldExampleUi(
-                            value = ex.optString("value", ""),
-                            help = ex.optString("help", "")
-                        )
-                    )
-                }
-            }
-            FmConfigStepOptionUi(
-                name = optObj.optString("name", ""),
-                help = optObj.optString("help", ""),
-                defaultValue = optObj.optString("defaultValue", ""),
-                isRequired = optObj.optBoolean("isRequired", false),
-                isPassword = optObj.optBoolean("isPassword", false),
-                exclusive = optObj.optBoolean("exclusive", false),
-                examples = examples.toStableList()
-            )
-        } else {
-            null
-        }
+        val option = parseConfigStepOption(obj.optJSONObject("option"))
         FmConfigStepResultUi(
             ok = obj.optBoolean("ok", false),
             done = obj.optBoolean("done", false),
@@ -1290,6 +1464,31 @@ fun parseFmConfigStepResult(rawJson: String): FmConfigStepResultUi {
         )
     }.getOrElse {
         FmConfigStepResultUi(ok = false, done = false, error = "Invalid response from native engine")
+    }
+}
+
+/**
+ * Pure deserialization of Rust `putair_fm_start_oauth_login(...)`,
+ * `putair_fm_get_oauth_status_json()`, and `putair_fm_continue_oauth_step(...)`.
+ */
+fun parseFmOAuthStatus(rawJson: String): FmOAuthStatusUi {
+    if (rawJson.isBlank()) {
+        return FmOAuthStatusUi(ok = false, status = "idle")
+    }
+    return runCatching {
+        val obj = JSONObject(rawJson)
+        FmOAuthStatusUi(
+            ok = obj.optBoolean("ok", false),
+            status = obj.optString("status", "idle"),
+            accountName = obj.optString("accountName", ""),
+            providerType = obj.optString("providerType", ""),
+            authUrl = obj.optString("authUrl", ""),
+            error = obj.optString("error", ""),
+            nextState = obj.optString("nextState", ""),
+            nextOption = parseConfigStepOption(obj.optJSONObject("nextOption"))
+        )
+    }.getOrElse {
+        FmOAuthStatusUi(ok = false, status = "error", error = "Invalid OAuth status payload")
     }
 }
 

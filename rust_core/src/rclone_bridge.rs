@@ -671,6 +671,222 @@ pub async fn update_remote(name: &str, params_json: &str) -> Result<Value, Strin
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthServerStatus {
+    pub status: String,
+    pub auth_url: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigStepResult {
+    pub next_state: String,
+    pub error: String,
+    pub option: Value,
+    pub raw_option_name: String,
+    pub raw_default: String,
+    pub raw_examples: Vec<(String, String)>,
+}
+
+fn normalize_rclone_option(raw_opt: &Value) -> (Value, String, String, Vec<(String, String)>) {
+    if let Some(obj) = raw_opt.as_object() {
+        let opt_name = obj
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let default_str = obj
+            .get("DefaultStr")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut raw_examples = Vec::new();
+        let examples: Vec<Value> = obj
+            .get("Examples")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|ex| {
+                        let val = ex
+                            .get("Value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let help = ex
+                            .get("Help")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        raw_examples.push((val.clone(), help.clone()));
+                        json!({
+                            "value": val,
+                            "help": help
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let normalized = json!({
+            "name": opt_name,
+            "help": obj.get("Help").and_then(|v| v.as_str()).unwrap_or(""),
+            "defaultValue": default_str,
+            "isRequired": obj.get("Required").and_then(|v| v.as_bool()).unwrap_or(false),
+            "isPassword": obj.get("IsPassword").and_then(|v| v.as_bool()).unwrap_or(false),
+            "exclusive": obj.get("Exclusive").and_then(|v| v.as_bool()).unwrap_or(false),
+            "examples": examples
+        });
+        (normalized, opt_name, default_str, raw_examples)
+    } else {
+        (Value::Null, String::new(), String::new(), Vec::new())
+    }
+}
+
+fn parse_config_step_response(resp: &Value) -> ConfigStepResult {
+    let next_state = resp
+        .get("State")
+        .or_else(|| resp.get("state"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let error = resp
+        .get("Error")
+        .or_else(|| resp.get("error"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let raw_opt = resp
+        .get("Option")
+        .or_else(|| resp.get("option"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let (option, raw_option_name, raw_default, raw_examples) = normalize_rclone_option(&raw_opt);
+    ConfigStepResult {
+        next_state,
+        error,
+        option,
+        raw_option_name,
+        raw_default,
+        raw_examples,
+    }
+}
+
+/// Stops any active or stale rclone local OAuth2 loopback server cleanly (`config/oauthstop`).
+pub async fn oauth_stop() -> Result<(), String> {
+    if !is_rclone_available() {
+        return Ok(());
+    }
+    match rpc("config/oauthstop", json!({})).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let low = e.to_ascii_lowercase();
+            if low.contains("not running") || low.contains("stopped") || low.contains("no oauth") {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Queries rclone's local OAuth2 loopback listener status and live auth URL (`config/oauthstatus`).
+pub async fn oauth_status() -> Result<OAuthServerStatus, String> {
+    if !is_rclone_available() {
+        return Ok(OAuthServerStatus::default());
+    }
+    let resp = rpc("config/oauthstatus", json!({})).await?;
+    let status = resp
+        .get("status")
+        .or_else(|| resp.get("Status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let auth_url = resp
+        .get("authUrl")
+        .or_else(|| resp.get("auth_url"))
+        .or_else(|| resp.get("AuthUrl"))
+        .or_else(|| resp.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(OAuthServerStatus { status, auth_url })
+}
+
+/// Starts a non-interactive `config/create` call for OAuth2 remote setup.
+pub async fn config_create_oauth(
+    account_name: &str,
+    provider_type: &str,
+    params_json: &str,
+) -> Result<(String, String, ConfigStepResult), String> {
+    let trimmed_name = account_name.trim();
+    if trimmed_name.is_empty() || is_local_remote(trimmed_name) {
+        return Err("Valid cloud account name is required".to_string());
+    }
+    let (rclone_type, sub_provider, params_val) = prepare_remote_params(provider_type, params_json)?;
+    let resp = rpc(
+        "config/create",
+        json!({
+            "name": trimmed_name,
+            "type": rclone_type,
+            "parameters": params_val,
+            "opt": {
+                "obscure": true,
+                "nonInteractive": true
+            }
+        }),
+    )
+    .await?;
+    Ok((rclone_type, sub_provider, parse_config_step_response(&resp)))
+}
+
+/// Advances an in-progress non-interactive OAuth2/config state machine step via `config/update`.
+pub async fn config_update_oauth(
+    account_name: &str,
+    state: &str,
+    result: &str,
+) -> Result<ConfigStepResult, String> {
+    let trimmed_name = account_name.trim();
+    if trimmed_name.is_empty() || is_local_remote(trimmed_name) {
+        return Err("Valid cloud account name is required".to_string());
+    }
+    let resp = rpc(
+        "config/update",
+        json!({
+            "name": trimmed_name,
+            "parameters": {},
+            "opt": {
+                "obscure": true,
+                "nonInteractive": true,
+                "continue": true,
+                "state": state.trim(),
+                "result": result
+            }
+        }),
+    )
+    .await?;
+    Ok(parse_config_step_response(&resp))
+}
+
+/// Checks whether a remote in rclone's live config currently holds a non-empty OAuth `token`.
+pub async fn remote_has_token(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || !is_rclone_available() {
+        return false;
+    }
+    let Ok(sections) = dump_config_sections().await else {
+        return false;
+    };
+    sections
+        .get(trimmed)
+        .and_then(|kv| kv.get("token"))
+        .map(|tok| !tok.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Executes one step of rclone's interactive/non-interactive `config/create` (or `config/update`)
 /// state machine (`nonInteractive: true`, `obscure: true`, optional `state` + `result`).
 /// Supports OAuth2, OneDrive drive-ID selection, Proton Drive 2FA, S3 sub-providers, WebDAV,
@@ -730,61 +946,14 @@ pub async fn config_step(
 
     match rpc("config/create", rpc_payload).await {
         Ok(resp) => {
-            let next_state = resp
-                .get("State")
-                .or_else(|| resp.get("state"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let err_str = resp
-                .get("Error")
-                .or_else(|| resp.get("error"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let raw_opt = resp
-                .get("Option")
-                .or_else(|| resp.get("option"))
-                .cloned()
-                .unwrap_or(Value::Null);
-
-            let normalized_opt = if let Some(obj) = raw_opt.as_object() {
-                let examples: Vec<Value> = obj
-                    .get("Examples")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|ex| {
-                                json!({
-                                    "value": ex.get("Value").and_then(|v| v.as_str()).unwrap_or(""),
-                                    "help": ex.get("Help").and_then(|v| v.as_str()).unwrap_or("")
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                json!({
-                    "name": obj.get("Name").and_then(|v| v.as_str()).unwrap_or(""),
-                    "help": obj.get("Help").and_then(|v| v.as_str()).unwrap_or(""),
-                    "defaultValue": obj.get("DefaultStr").and_then(|v| v.as_str()).unwrap_or(""),
-                    "isRequired": obj.get("Required").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "isPassword": obj.get("IsPassword").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "exclusive": obj.get("Exclusive").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "examples": examples
-                })
-            } else {
-                Value::Null
-            };
-
-            let done = next_state.is_empty() && err_str.is_empty();
+            let parsed = parse_config_step_response(&resp);
+            let done = parsed.next_state.is_empty() && parsed.error.is_empty();
             json!({
-                "ok": err_str.is_empty(),
+                "ok": parsed.error.is_empty(),
                 "done": done,
-                "state": next_state,
-                "error": err_str,
-                "option": normalized_opt,
+                "state": parsed.next_state,
+                "error": parsed.error,
+                "option": parsed.option,
                 "accountName": trimmed_name,
                 "providerType": provider_type.trim(),
                 "rcloneType": rclone_type,

@@ -1344,6 +1344,94 @@ Java_com_putair_putair_NativeBridge_putair_1fm_1config_1step(
     }
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1start_1oauth_1login(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring accountName,
+    jstring providerType,
+    jstring paramsJson
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string acct = jstringToStdString(env, accountName);
+        const std::string ptype = jstringToStdString(env, providerType);
+        const std::string params = jstringToStdString(env, paramsJson);
+        char* res = putair_fm_start_oauth_login(
+            wid.c_str(),
+            acct.c_str(),
+            ptype.c_str(),
+            params.c_str()
+        );
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"JNI error\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    } catch (...) {
+        LOGE("Exception in putair_fm_start_oauth_login");
+        return env->NewStringUTF(
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"JNI exception\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1oauth_1status_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = putair_fm_get_oauth_status_json();
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"ok\":true,\"status\":\"idle\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_oauth_status_json");
+        return env->NewStringUTF(
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"JNI exception\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1continue_1oauth_1step(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring result
+) {
+    try {
+        const std::string resIn = jstringToStdString(env, result);
+        char* res = putair_fm_continue_oauth_step(resIn.c_str());
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"JNI error\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    } catch (...) {
+        LOGE("Exception in putair_fm_continue_oauth_step");
+        return env->NewStringUTF(
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"error\":\"JNI exception\",\"nextState\":\"\",\"nextOption\":null}"
+        );
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1cancel_1oauth_1login(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return putair_fm_cancel_oauth_login() ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOGE("Exception in putair_fm_cancel_oauth_login");
+        return JNI_FALSE;
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_com_putair_putair_NativeBridge_putair_1shutdown(
     JNIEnv* /*env*/,

@@ -375,6 +375,11 @@ PUTAIR_EXPORT bool putair_rclone_init(
         }
 
         configureProxyEnv(proxy_url);
+        // Always bypass Tor/SOCKS5 proxies for rclone's local OAuth2 loopback listener
+        // (127.0.0.1:53682) and prevent Go from trying to spawn xdg-open on Android.
+        ::setenv("NO_PROXY", "127.0.0.1,localhost,::1", 1);
+        ::setenv("no_proxy", "127.0.0.1,localhost,::1", 1);
+        ::setenv("RCLONE_AUTH_NO_OPEN_BROWSER", "true", 1);
 
         if (!loadLibrarySymbolsLocked()) {
             g_rcloneAvailable.store(false, std::memory_order_release);

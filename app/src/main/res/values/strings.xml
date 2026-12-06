@@ -169,4 +169,16 @@
     <string name="fm_providers_close_cd">Close cloud providers list</string>
     <string name="fm_providers_add_another_cd">Add another account for %1$s</string>
     <string name="fm_providers_connect_chip">+ Connect</string>
+
+    <!-- In-App OAuth Browser Overlay -->
+    <string name="fm_oauth_signing_in_to">Signing in to %1$s…</string>
+    <string name="fm_oauth_sign_in_button">Sign in with In-App Browser</string>
+    <string name="fm_oauth_use_system_browser">System Browser</string>
+    <string name="fm_oauth_use_system_browser_cd">Open sign-in page in system browser</string>
+    <string name="fm_oauth_cancel_cd">Cancel OAuth sign-in</string>
+    <string name="fm_oauth_waiting_callback">Waiting for authorization…</string>
+    <string name="fm_oauth_exchanging_token">Completing secure sign-in…</string>
+    <string name="fm_oauth_google_fallback_title">Browser check detected?</string>
+    <string name="fm_oauth_google_fallback_body">If this provider blocks embedded sign-in, continue in your system browser and return here to finish automatically.</string>
+    <string name="fm_oauth_google_fallback_action">Continue in System Browser</string>
 </resources>

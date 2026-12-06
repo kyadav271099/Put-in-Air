@@ -2033,6 +2033,8 @@ pub fn get_provider_schema_json(
         })
         .unwrap_or_default();
 
+    let requires_oauth = provider_requires_oauth(&rclone_type, &auth_kind, &fields);
+
     json!({
         "providerId": if effective_sub.is_empty() { rclone_type.clone() } else { format!("{}:{}", rclone_type, effective_sub) },
         "rcloneType": rclone_type,
@@ -2043,12 +2045,66 @@ pub fn get_provider_schema_json(
         "categoryLabel": category_display_label(classify_category(&rclone_type)),
         "authKind": auth_kind,
         "authType": map_auth_kind_to_legacy_type(&auth_kind),
+        "requiresOAuth": requires_oauth,
         "rcloneReady": rclone_type == LOCAL_PROVIDER_ID || rclone_available,
         "fromLiveSchema": from_live,
         "subProviders": sub_providers,
         "fields": fields
     })
     .to_string()
+}
+
+/// Returns `true` for every rclone backend that uses OAuth2 interactive browser authentication
+/// (covering Google Drive, Dropbox, OneDrive, Box, pCloud, Koofr, Yandex, Mail.ru, Google Photos,
+/// Google Cloud Storage, Zoho, Jottacloud, Put.io, HiDrive, Huawei Drive, ShareFile, Drime,
+/// Infomaniak kDrive, Premiumize.me, plus any live `config/providers` backend exposing an OAuth
+/// `token` or `config_is_local` option).
+pub fn provider_requires_oauth(
+    rclone_type: &str,
+    auth_kind: &str,
+    fields: &[ProviderSchemaField],
+) -> bool {
+    let id = normalize_rclone_type(rclone_type);
+    if id == LOCAL_PROVIDER_ID {
+        return false;
+    }
+    if auth_kind.eq_ignore_ascii_case("oauth2") {
+        return true;
+    }
+    if matches!(
+        id.as_str(),
+        "drive"
+            | "dropbox"
+            | "onedrive"
+            | "box"
+            | "pcloud"
+            | "yandex"
+            | "koofr"
+            | "mailru"
+            | "googlephotos"
+            | "googlecloudstorage"
+            | "zoho"
+            | "jottacloud"
+            | "putio"
+            | "hidrive"
+            | "huaweidrive"
+            | "sharefile"
+            | "drime"
+            | "kdrive"
+            | "premiumizeme"
+            | "sugarsync"
+            | "amazonclouddrive"
+    ) {
+        return true;
+    }
+    fields.iter().any(|f| {
+        if f.name.eq_ignore_ascii_case("token") {
+            let h = f.help.to_ascii_lowercase();
+            h.contains("oauth") || h.contains("json blob") || h.contains("access token")
+        } else {
+            f.name.eq_ignore_ascii_case("config_is_local")
+        }
+    })
 }
 
 /// Builds the full backward-compatible `Vec<ProviderInfo>` consumed by `fmGetStateJson()`,

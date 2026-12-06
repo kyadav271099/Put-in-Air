@@ -1,13 +1,9 @@
 package com.putair.putair.ui
 
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -97,6 +92,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -105,9 +101,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.putair.putair.NativeBridge
+import com.putair.putair.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,19 +135,25 @@ private data class AccountSetupFormState(
     val fieldValues: StableMap<String, String> = StableMap(),
     val passwordVisible: StableSet<String> = StableSet(),
     val showAdvanced: Boolean = false,
+    val showManualToken: Boolean = false,
     val showProviderPicker: Boolean = false,
     val activeConfigStep: FmConfigStepResultUi? = null,
     val stepAnswer: String = "",
     val stepAnswerPasswordVisible: Boolean = false,
-    val showOAuthHelper: Boolean = false,
-    val oauthUrlInput: String = "",
+    val isStartingOAuth: Boolean = false,
+    val oauthStatusText: String = "",
+    val oauthPostStep: FmOAuthStatusUi? = null,
+    val oauthPostStepAnswer: String = "",
+    val oauthPostStepPasswordVisible: Boolean = false,
     val confText: String = "",
     val isBusy: Boolean = false,
     val inlineError: String? = null,
     val inlineSuccess: String? = null
 ) {
     val isOAuthProvider: Boolean
-        get() = schema?.authKind == "oauth2" || schema?.authType == "oauth"
+        get() = schema?.requiresOAuth == true ||
+            schema?.authKind == "oauth2" ||
+            schema?.authType == "oauth"
 }
 
 @Stable
@@ -159,14 +161,15 @@ private class AccountSetupController(
     private val scope: CoroutineScope,
     initialProviderId: String,
     initialSubProvider: String,
-    initialTab: AddAccountTab
+    initialTab: AddAccountTab,
+    private val existingAccountNames: Set<String>
 ) {
     private val _state = MutableStateFlow(
         AccountSetupFormState(
             activeTab = initialTab,
             selectedProviderId = initialProviderId,
             selectedSubProvider = initialSubProvider,
-            accountName = defaultAccountNameFor(initialProviderId, initialSubProvider)
+            accountName = defaultAccountNameFor(initialProviderId, initialSubProvider, existingAccountNames)
         )
     )
     val state: StateFlow<AccountSetupFormState> = _state.asStateFlow()
@@ -181,6 +184,8 @@ private class AccountSetupController(
                 selectedProviderId = rcloneType,
                 selectedSubProvider = subProvider,
                 showProviderPicker = false,
+                oauthPostStep = null,
+                oauthPostStepAnswer = "",
                 accountNameEditedByUser = if (resetAccountName) false else it.accountNameEditedByUser
             )
         }
@@ -213,6 +218,10 @@ private class AccountSetupController(
         _state.update { it.copy(showAdvanced = !it.showAdvanced) }
     }
 
+    fun toggleManualToken() {
+        _state.update { it.copy(showManualToken = !it.showManualToken) }
+    }
+
     fun setShowProviderPicker(show: Boolean) {
         _state.update { it.copy(showProviderPicker = show) }
     }
@@ -231,36 +240,42 @@ private class AccountSetupController(
         }
     }
 
-    fun openOAuthHelper(url: String = "") {
-        _state.update {
-            it.copy(
-                oauthUrlInput = if (url.isNotBlank()) url else it.oauthUrlInput,
-                showOAuthHelper = true
+    fun setOAuthPostStepAnswer(value: String) {
+        _state.update { it.copy(oauthPostStepAnswer = value) }
+    }
+
+    fun toggleOAuthPostStepPasswordVisible() {
+        _state.update { it.copy(oauthPostStepPasswordVisible = !it.oauthPostStepPasswordVisible) }
+    }
+
+    fun syncExternalOAuthStep(step: FmOAuthStatusUi?) {
+        if (step == null) return
+        _state.update { cur ->
+            val defaultChoice = step.nextOption?.defaultValue?.takeIf { it.isNotBlank() }
+                ?: step.nextOption?.examples?.firstOrNull()?.value.orEmpty()
+            cur.copy(
+                isStartingOAuth = false,
+                isBusy = false,
+                oauthStatusText = "",
+                oauthPostStep = step,
+                oauthPostStepAnswer = defaultChoice,
+                oauthPostStepPasswordVisible = false,
+                inlineError = null,
+                inlineSuccess = "Authorization received. Complete this final step to finish connecting."
             )
         }
     }
 
-    fun closeOAuthHelper() {
-        _state.update { it.copy(showOAuthHelper = false) }
-    }
-
-    fun onCapturedOAuthCallback(captured: String) {
-        _state.update { cur ->
-            if (cur.activeConfigStep != null) {
-                cur.copy(
-                    stepAnswer = captured,
-                    showOAuthHelper = false,
-                    inlineSuccess = "Captured OAuth callback. Tap Continue Setup."
-                )
-            } else {
-                val next = HashMap(cur.fieldValues.entries)
-                next["token"] = captured
-                cur.copy(
-                    fieldValues = next.toStableMap(),
-                    showOAuthHelper = false,
-                    inlineSuccess = "Captured OAuth callback into token field."
-                )
-            }
+    fun syncExternalOAuthError(error: String?) {
+        if (error.isNullOrBlank()) return
+        _state.update {
+            it.copy(
+                isStartingOAuth = false,
+                isBusy = false,
+                oauthStatusText = "",
+                inlineError = error,
+                inlineSuccess = null
+            )
         }
     }
 
@@ -281,7 +296,9 @@ private class AccountSetupController(
                     inlineError = null,
                     inlineSuccess = null,
                     activeConfigStep = null,
-                    stepAnswer = ""
+                    stepAnswer = "",
+                    isStartingOAuth = false,
+                    oauthStatusText = ""
                 )
             }
             val parsed = withContext(Dispatchers.IO) {
@@ -296,7 +313,7 @@ private class AccountSetupController(
             }
             _state.update { cur ->
                 val nextName = if (!cur.accountNameEditedByUser && parsed != null) {
-                    defaultAccountNameFor(parsed.rcloneType, parsed.subProvider)
+                    defaultAccountNameFor(parsed.rcloneType, parsed.subProvider, existingAccountNames)
                 } else {
                     cur.accountName
                 }
@@ -306,7 +323,240 @@ private class AccountSetupController(
                     fieldValues = defaults.toStableMap(),
                     passwordVisible = StableSet(),
                     showAdvanced = false,
+                    showManualToken = false,
                     accountName = nextName
+                )
+            }
+        }
+    }
+
+    fun startInAppOAuthLogin(
+        activeWindowId: String,
+        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
+        onAccountAdded: (providerType: String, accountName: String) -> Unit
+    ) {
+        val cur = _state.value
+        val currentSchema = cur.schema ?: return
+        val cleanName = cur.accountName.trim()
+        if (cleanName.isBlank()) {
+            _state.update { it.copy(inlineError = "Account name is required.") }
+            return
+        }
+        val effectiveProviderType = if (currentSchema.subProvider.isNotBlank()) {
+            "${currentSchema.rcloneType}:${currentSchema.subProvider}"
+        } else {
+            currentSchema.rcloneType
+        }
+        // Pass any optional advanced/custom client_id/client_secret parameters (excluding manual token)
+        val filteredValues = cur.fieldValues.entries.filterKeys { it != "token" }
+        val paramsJson = buildParamsJson(filteredValues, currentSchema)
+
+        scope.launch {
+            _state.update {
+                it.copy(
+                    isStartingOAuth = true,
+                    oauthStatusText = "Starting secure sign-in…",
+                    oauthPostStep = null,
+                    oauthPostStepAnswer = "",
+                    inlineError = null,
+                    inlineSuccess = null
+                )
+            }
+
+            val initial = withContext(Dispatchers.IO) {
+                val raw = NativeBridge.fmStartOAuthLogin(
+                    windowId = activeWindowId,
+                    accountName = cleanName,
+                    providerType = effectiveProviderType,
+                    paramsJson = paramsJson
+                )
+                withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            }
+
+            if (handleOAuthPollResult(
+                    status = initial,
+                    cleanName = cleanName,
+                    effectiveProviderType = effectiveProviderType,
+                    schema = currentSchema,
+                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
+                    onAccountAdded = onAccountAdded
+                )
+            ) {
+                return@launch
+            }
+
+            // Poll Rust every 150ms (up to 15s) until rclone's local loopback authUrl is ready
+            for (attempt in 0 until 100) {
+                delay(150L)
+                val poll = withContext(Dispatchers.IO) {
+                    val raw = NativeBridge.fmGetOAuthStatusJson()
+                    withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+                }
+                if (handleOAuthPollResult(
+                        status = poll,
+                        cleanName = cleanName,
+                        effectiveProviderType = effectiveProviderType,
+                        schema = currentSchema,
+                        onLaunchOAuthBrowser = onLaunchOAuthBrowser,
+                        onAccountAdded = onAccountAdded
+                    )
+                ) {
+                    return@launch
+                }
+            }
+
+            withContext(Dispatchers.IO) { NativeBridge.fmCancelOAuthLogin() }
+            _state.update {
+                it.copy(
+                    isStartingOAuth = false,
+                    oauthStatusText = "",
+                    inlineError = "Timed out starting browser sign-in. Please retry or use rclone.conf."
+                )
+            }
+        }
+    }
+
+    private fun handleOAuthPollResult(
+        status: FmOAuthStatusUi,
+        cleanName: String,
+        effectiveProviderType: String,
+        schema: FmProviderSchemaUi,
+        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
+        onAccountAdded: (providerType: String, accountName: String) -> Unit
+    ): Boolean {
+        return when {
+            status.status == "waiting_for_browser" && status.authUrl.isNotBlank() -> {
+                _state.update { it.copy(isStartingOAuth = false, oauthStatusText = "") }
+                onLaunchOAuthBrowser(
+                    FmOAuthBrowserRequest(
+                        authUrl = status.authUrl,
+                        accountName = status.accountName.ifBlank { cleanName },
+                        providerId = status.providerType.ifBlank { effectiveProviderType },
+                        providerDisplayName = schema.displayName,
+                        subProvider = schema.subProvider
+                    )
+                )
+                true
+            }
+
+            status.status == "completed" -> {
+                _state.update {
+                    it.copy(
+                        isStartingOAuth = false,
+                        oauthStatusText = "",
+                        oauthPostStep = null,
+                        oauthPostStepAnswer = ""
+                    )
+                }
+                onAccountAdded(
+                    status.providerType.ifBlank { effectiveProviderType },
+                    status.accountName.ifBlank { cleanName }
+                )
+                true
+            }
+
+            status.status == "needs_step" -> {
+                syncExternalOAuthStep(status)
+                true
+            }
+
+            status.status == "error" -> {
+                _state.update {
+                    it.copy(
+                        isStartingOAuth = false,
+                        oauthStatusText = "",
+                        inlineError = status.error.ifBlank { "OAuth sign-in could not start." }
+                    )
+                }
+                true
+            }
+
+            status.status == "cancelled" -> {
+                _state.update { it.copy(isStartingOAuth = false, oauthStatusText = "") }
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    fun continueOAuthPostStep(
+        onAccountAdded: (providerType: String, accountName: String) -> Unit,
+        onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
+        onClearPendingOAuthStep: () -> Unit
+    ) {
+        val cur = _state.value
+        val schema = cur.schema
+        val answer = cur.oauthPostStepAnswer.trim()
+        scope.launch {
+            _state.update { it.copy(isBusy = true, inlineError = null, inlineSuccess = null) }
+            val next = withContext(Dispatchers.IO) {
+                val raw = NativeBridge.fmContinueOAuthStep(answer)
+                withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            }
+            when (next.status) {
+                "completed" -> {
+                    onClearPendingOAuthStep()
+                    _state.update {
+                        it.copy(
+                            isBusy = false,
+                            oauthPostStep = null,
+                            oauthPostStepAnswer = ""
+                        )
+                    }
+                    val resolvedType = next.providerType.ifBlank {
+                        schema?.let { s ->
+                            if (s.subProvider.isNotBlank()) "${s.rcloneType}:${s.subProvider}" else s.rcloneType
+                        } ?: cur.selectedProviderId
+                    }
+                    val resolvedName = next.accountName.ifBlank { cur.accountName.trim() }
+                    onAccountAdded(resolvedType, resolvedName)
+                }
+
+                "needs_step" -> {
+                    syncExternalOAuthStep(next)
+                }
+
+                "waiting_for_browser" -> {
+                    _state.update { it.copy(isBusy = false, oauthPostStep = null) }
+                    if (next.authUrl.isNotBlank()) {
+                        onLaunchOAuthBrowser(
+                            FmOAuthBrowserRequest(
+                                authUrl = next.authUrl,
+                                accountName = next.accountName.ifBlank { cur.accountName.trim() },
+                                providerId = next.providerType.ifBlank { cur.selectedProviderId },
+                                providerDisplayName = schema?.displayName ?: cur.selectedProviderId,
+                                subProvider = schema?.subProvider.orEmpty()
+                            )
+                        )
+                    }
+                }
+
+                else -> {
+                    _state.update {
+                        it.copy(
+                            isBusy = false,
+                            inlineError = next.error.ifBlank { "Could not complete OAuth setup step." }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelOAuthPostStep(onClearPendingOAuthStep: () -> Unit) {
+        scope.launch {
+            withContext(Dispatchers.IO) { NativeBridge.fmCancelOAuthLogin() }
+            onClearPendingOAuthStep()
+            _state.update {
+                it.copy(
+                    isBusy = false,
+                    isStartingOAuth = false,
+                    oauthStatusText = "",
+                    oauthPostStep = null,
+                    oauthPostStepAnswer = "",
+                    inlineError = null,
+                    inlineSuccess = null
                 )
             }
         }
@@ -522,6 +772,12 @@ fun AddCloudAccountDialog(
     initialProviderId: String,
     initialSubProvider: String = "",
     initialTab: AddAccountTab = AddAccountTab.CONFIGURE,
+    activeWindowId: String = "",
+    existingAccountNames: StableSet<String> = StableSet(),
+    pendingOAuthStep: FmOAuthStatusUi? = null,
+    oauthErrorNotice: String? = null,
+    onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit = {},
+    onClearPendingOAuthStep: () -> Unit = {},
     onOpenUrlInBrowser: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onAccountAdded: (providerType: String, accountName: String) -> Unit,
@@ -547,9 +803,27 @@ fun AddCloudAccountDialog(
     }
 
     val controller = remember(cleanedInitialId, cleanedInitialSub, initialTab) {
-        AccountSetupController(scope, cleanedInitialId, cleanedInitialSub, initialTab)
+        AccountSetupController(
+            scope = scope,
+            initialProviderId = cleanedInitialId,
+            initialSubProvider = cleanedInitialSub,
+            initialTab = initialTab,
+            existingAccountNames = existingAccountNames.items
+        )
     }
     val form by controller.state.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingOAuthStep) {
+        if (pendingOAuthStep != null) {
+            controller.syncExternalOAuthStep(pendingOAuthStep)
+        }
+    }
+
+    LaunchedEffect(oauthErrorNotice) {
+        if (!oauthErrorNotice.isNullOrBlank()) {
+            controller.syncExternalOAuthError(oauthErrorNotice)
+        }
+    }
 
     // Explicit IME-first Back handling: hiding the keyboard NEVER closes the login screen
     BackHandler(enabled = true) {
@@ -558,7 +832,6 @@ fun AddCloudAccountDialog(
                 keyboardController?.hide()
                 focusManager.clearFocus()
             }
-            form.showOAuthHelper -> controller.closeOAuthHelper()
             form.showProviderPicker -> controller.setShowProviderPicker(false)
             else -> onDismiss()
         }
@@ -580,10 +853,14 @@ fun AddCloudAccountDialog(
         if (uri != null) controller.saveConfToUri(context, uri, onMessage)
     }
 
-    val hideImeAndDismiss = remember(keyboardController, focusManager, onDismiss) {
+    val hideImeAndDismiss = remember(keyboardController, focusManager, onDismiss, controller, onClearPendingOAuthStep) {
         {
             keyboardController?.hide()
             focusManager.clearFocus()
+            val cur = controller.state.value
+            if (cur.isStartingOAuth || cur.oauthPostStep != null) {
+                controller.cancelOAuthPostStep(onClearPendingOAuthStep)
+            }
             onDismiss()
         }
     }
@@ -630,6 +907,9 @@ fun AddCloudAccountDialog(
                         AccountConfigureSection(
                             form = form,
                             controller = controller,
+                            activeWindowId = activeWindowId,
+                            onLaunchOAuthBrowser = onLaunchOAuthBrowser,
+                            onClearPendingOAuthStep = onClearPendingOAuthStep,
                             onOpenUrlInBrowser = onOpenUrlInBrowser,
                             onAccountAdded = onAccountAdded
                         )
@@ -664,14 +944,6 @@ fun AddCloudAccountDialog(
                     controller.selectProvider(chosen.rcloneType, chosen.subProvider, resetAccountName = true)
                 },
                 onDismiss = { controller.setShowProviderPicker(false) }
-            )
-        }
-
-        if (form.showOAuthHelper) {
-            OAuthLoopbackWebViewOverlay(
-                initialUrl = form.oauthUrlInput,
-                onDismiss = controller::closeOAuthHelper,
-                onCapturedCallback = controller::onCapturedOAuthCallback
             )
         }
     }
@@ -753,6 +1025,9 @@ private fun AccountSetupHeader(
 private fun AccountConfigureSection(
     form: AccountSetupFormState,
     controller: AccountSetupController,
+    activeWindowId: String,
+    onLaunchOAuthBrowser: (FmOAuthBrowserRequest) -> Unit,
+    onClearPendingOAuthStep: () -> Unit,
     onOpenUrlInBrowser: ((String) -> Unit)?,
     onAccountAdded: (String, String) -> Unit
 ) {
@@ -790,7 +1065,7 @@ private fun AccountConfigureSection(
     OutlinedTextField(
         value = form.accountName,
         onValueChange = controller::setAccountName,
-        label = { Text("Account Name (e.g., gdrive_work, mega_2, r2_media)") },
+        label = { Text("Account Name (e.g., gdrive_1, dropbox_work, mega_2)") },
         singleLine = true,
         modifier = Modifier
             .fillMaxWidth()
@@ -810,6 +1085,29 @@ private fun AccountConfigureSection(
         )
     }
 
+    // Post-OAuth interactive selection card (e.g. OneDrive drive/SharePoint selection)
+    form.oauthPostStep?.let { postStep ->
+        OAuthPostStepCard(
+            status = postStep,
+            answer = form.oauthPostStepAnswer,
+            passwordVisible = form.oauthPostStepPasswordVisible,
+            isBusy = form.isBusy,
+            onAnswerChange = controller::setOAuthPostStepAnswer,
+            onTogglePassword = controller::toggleOAuthPostStepPasswordVisible,
+            onContinue = {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+                controller.continueOAuthPostStep(
+                    onAccountAdded = onAccountAdded,
+                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
+                    onClearPendingOAuthStep = onClearPendingOAuthStep
+                )
+            },
+            onCancel = { controller.cancelOAuthPostStep(onClearPendingOAuthStep) }
+        )
+    }
+
+    // Legacy / non-OAuth interactive setup step (e.g., Proton Drive / MEGA 2FA)
     form.activeConfigStep?.let { step ->
         OAuthStepCard(
             step = step,
@@ -818,14 +1116,7 @@ private fun AccountConfigureSection(
             isBusy = form.isBusy,
             onAnswerChange = controller::setStepAnswer,
             onTogglePassword = controller::toggleStepPasswordVisible,
-            onOpenUrl = { url ->
-                if (onOpenUrlInBrowser != null) {
-                    onOpenUrlInBrowser(url)
-                } else {
-                    controller.openOAuthHelper(url)
-                }
-            },
-            onOpenLoopbackHelper = { url -> controller.openOAuthHelper(url) },
+            onOpenUrl = { url -> onOpenUrlInBrowser?.invoke(url) },
             onPasteClipboard = {
                 val clip = readClipboardText(context)
                 if (clip.isNotBlank()) {
@@ -842,39 +1133,36 @@ private fun AccountConfigureSection(
         )
     }
 
-    if (form.isOAuthProvider && activeSchema != null) {
-        OAuthTokenHelperCard(
+    val isOAuth = form.isOAuthProvider
+    if (isOAuth && activeSchema != null && form.oauthPostStep == null) {
+        OAuthPrimarySignInCard(
             providerName = activeSchema.displayName,
-            providerId = activeSchema.rcloneType,
-            tokenValue = form.fieldValues["token"].orEmpty(),
-            onTokenChanged = { controller.setFieldValue("token", it) },
-            onOpenLoopbackWebView = {
+            isStarting = form.isStartingOAuth,
+            statusText = form.oauthStatusText,
+            enabled = !form.isBusy && !form.isStartingOAuth,
+            onSignIn = {
                 keyboardController?.hide()
                 focusManager.clearFocus()
-                controller.openOAuthHelper()
-            },
-            onPasteClipboard = {
-                val clip = readClipboardText(context)
-                if (clip.isNotBlank()) {
-                    controller.setFieldValue("token", clip)
-                    controller.setInlineSuccess("Pasted OAuth token from clipboard.")
-                }
+                controller.startInAppOAuthLogin(
+                    activeWindowId = activeWindowId,
+                    onLaunchOAuthBrowser = onLaunchOAuthBrowser,
+                    onAccountAdded = onAccountAdded
+                )
             }
         )
     }
 
     val hasTopSubDropdown = activeSchema?.subProviders?.isNotEmpty == true
-    val isOAuth = form.isOAuthProvider
     val primaryFields = remember(activeSchema, isOAuth, hasTopSubDropdown) {
         activeSchema?.fields?.items.orEmpty().filter { f ->
             !f.isAdvanced &&
-                !(isOAuth && f.name == "token") &&
+                !(isOAuth && (f.name == "token" || f.name == "client_id" || f.name == "client_secret")) &&
                 !(hasTopSubDropdown && (f.name == "provider" || f.name == "vendor"))
         }.toStableList()
     }
     val advancedFields = remember(activeSchema, isOAuth, hasTopSubDropdown) {
         activeSchema?.fields?.items.orEmpty().filter { f ->
-            f.isAdvanced &&
+            (f.isAdvanced || (isOAuth && (f.name == "client_id" || f.name == "client_secret"))) &&
                 !(isOAuth && f.name == "token") &&
                 !(hasTopSubDropdown && (f.name == "provider" || f.name == "vendor"))
         }.toStableList()
@@ -902,10 +1190,11 @@ private fun AccountConfigureSection(
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = if (form.showAdvanced) {
-                    "Hide Advanced Options (${advancedFields.size})"
-                } else {
-                    "Advanced Options (${advancedFields.size})"
+                text = when {
+                    isOAuth && form.showAdvanced -> "Hide Advanced / Custom Client ID & Secret"
+                    isOAuth -> "Advanced / Custom Client ID & Secret (${advancedFields.size})"
+                    form.showAdvanced -> "Hide Advanced Options (${advancedFields.size})"
+                    else -> "Advanced Options (${advancedFields.size})"
                 }
             )
         }
@@ -925,9 +1214,52 @@ private fun AccountConfigureSection(
         }
     }
 
+    if (isOAuth && activeSchema != null && form.oauthPostStep == null) {
+        TextButton(
+            onClick = controller::toggleManualToken,
+            modifier = Modifier.testTag("fm_toggle_manual_oauth_token")
+        ) {
+            Icon(
+                imageVector = if (form.showManualToken) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (form.showManualToken) {
+                    "Hide Manual Token JSON"
+                } else {
+                    "Manual Token JSON / Paste rclone authorize"
+                }
+            )
+        }
+
+        AnimatedVisibility(visible = form.showManualToken) {
+            OAuthManualTokenCard(
+                providerName = activeSchema.displayName,
+                providerId = activeSchema.rcloneType,
+                tokenValue = form.fieldValues["token"].orEmpty(),
+                isBusy = form.isBusy,
+                onTokenChanged = { controller.setFieldValue("token", it) },
+                onPasteClipboard = {
+                    val clip = readClipboardText(context)
+                    if (clip.isNotBlank()) {
+                        controller.setFieldValue("token", clip)
+                        controller.setInlineSuccess("Pasted OAuth token from clipboard.")
+                    }
+                },
+                onSaveManualToken = {
+                    keyboardController?.hide()
+                    focusManager.clearFocus()
+                    controller.submitConfigStep(stateToken = "", answer = "", onAccountAdded = onAccountAdded)
+                }
+            )
+        }
+    }
+
     InlineStatusBanners(error = form.inlineError, success = form.inlineSuccess)
 
-    if (form.activeConfigStep == null) {
+    if (!isOAuth && form.activeConfigStep == null) {
         Button(
             onClick = {
                 keyboardController?.hide()
@@ -1107,7 +1439,6 @@ private fun OAuthStepCard(
     onAnswerChange: (String) -> Unit,
     onTogglePassword: () -> Unit,
     onOpenUrl: (String) -> Unit,
-    onOpenLoopbackHelper: (String) -> Unit,
     onPasteClipboard: () -> Unit,
     onContinue: () -> Unit,
     onResetStep: () -> Unit
@@ -1160,30 +1491,26 @@ private fun OAuthStepCard(
         Text(text = promptText, style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
 
         if (extractedUrl.isNotBlank()) {
-            FilledTonalButton(
-                onClick = { onOpenUrl(extractedUrl) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("fm_step_open_browser")
-            ) {
-                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Open Login in Built-in Browser", maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { onOpenLoopbackHelper(extractedUrl) },
-                    modifier = Modifier.weight(1f).testTag("fm_step_loopback_helper")
+                FilledTonalButton(
+                    onClick = { onOpenUrl(extractedUrl) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("fm_step_open_browser")
                 ) {
-                    Text("Loopback Helper", maxLines = 1)
+                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open URL", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = onPasteClipboard,
-                    modifier = Modifier.weight(1f).testTag("fm_step_paste_token")
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("fm_step_paste_token")
                 ) {
                     Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Paste Token JSON", maxLines = 1)
+                    Text("Paste", maxLines = 1)
                 }
             }
         }
@@ -1281,20 +1608,246 @@ private fun OAuthStepCard(
 }
 
 @Composable
-private fun OAuthTokenHelperCard(
+private fun OAuthPrimarySignInCard(
+    providerName: String,
+    isStarting: Boolean,
+    statusText: String,
+    enabled: Boolean,
+    onSignIn: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.primaryContainer.copy(alpha = 0.42f))
+            .border(1.dp, colors.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .padding(14.dp)
+            .testTag("fm_oauth_primary_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Security,
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = "Sign in to $providerName",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface
+            )
+        }
+
+        Text(
+            text = "Authorize directly in the built-in browser. Your account connects and saves automatically with zero copy-paste.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant
+        )
+
+        Button(
+            onClick = onSignIn,
+            enabled = enabled,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("fm_oauth_signin_button")
+        ) {
+            if (isStarting) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                    color = colors.onPrimary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(statusText.ifBlank { "Starting sign-in…" }, maxLines = 1)
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.OpenInBrowser,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.fm_oauth_sign_in_button), maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OAuthPostStepCard(
+    status: FmOAuthStatusUi,
+    answer: String,
+    passwordVisible: Boolean,
+    isBusy: Boolean,
+    onAnswerChange: (String) -> Unit,
+    onTogglePassword: () -> Unit,
+    onContinue: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val opt = status.nextOption
+    val promptText = opt?.help?.takeIf { it.isNotBlank() }
+        ?: opt?.name?.takeIf { it.isNotBlank() }
+        ?: "Select an option to finish connecting ${status.accountName}."
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.secondaryContainer.copy(alpha = 0.45f))
+            .border(1.dp, colors.secondary.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .padding(14.dp)
+            .testTag("fm_oauth_post_step_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = colors.secondary,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Select Drive / Final Step",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (status.nextState.isNotBlank()) {
+                    Text(
+                        text = status.nextState,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+            }
+            TextButton(onClick = onCancel, enabled = !isBusy) {
+                Text("Cancel")
+            }
+        }
+
+        Text(
+            text = promptText,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurface
+        )
+
+        val examples = opt?.examples ?: StableList()
+        if (examples.isNotEmpty) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                examples.items.forEach { ex ->
+                    val selected = answer == ex.value
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) colors.primaryContainer.copy(alpha = 0.6f) else colors.surface
+                            )
+                            .clickable { onAnswerChange(ex.value) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        RadioButton(selected = selected, onClick = { onAnswerChange(ex.value) })
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = ex.help.ifBlank { ex.value },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (ex.help.isNotBlank() && ex.help != ex.value) {
+                                Text(
+                                    text = ex.value,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (opt?.exclusive != true || examples.isEmpty) {
+            OutlinedTextField(
+                value = answer,
+                onValueChange = onAnswerChange,
+                label = { Text(opt?.name?.ifBlank { "Choice" } ?: "Choice") },
+                singleLine = true,
+                visualTransformation = if (opt?.isPassword == true && !passwordVisible) {
+                    PasswordVisualTransformation()
+                } else {
+                    VisualTransformation.None
+                },
+                trailingIcon = if (opt?.isPassword == true) {
+                    {
+                        IconButton(onClick = onTogglePassword) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle visibility"
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fm_oauth_post_step_input")
+            )
+        }
+
+        Button(
+            onClick = onContinue,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("fm_oauth_post_step_continue")
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                    color = colors.onPrimary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text("Finish & Connect")
+        }
+    }
+}
+
+@Composable
+private fun OAuthManualTokenCard(
     providerName: String,
     providerId: String,
     tokenValue: String,
+    isBusy: Boolean,
     onTokenChanged: (String) -> Unit,
-    onOpenLoopbackWebView: () -> Unit,
-    onPasteClipboard: () -> Unit
+    onPasteClipboard: () -> Unit,
+    onSaveManualToken: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(colors.primaryContainer.copy(alpha = 0.35f))
+            .background(colors.surfaceContainerHigh)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1309,7 +1862,7 @@ private fun OAuthTokenHelperCard(
                 modifier = Modifier.size(18.dp)
             )
             Text(
-                text = "OAuth2 Token ($providerName)",
+                text = "Manual OAuth2 Token ($providerName)",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurface
@@ -1317,7 +1870,7 @@ private fun OAuthTokenHelperCard(
         }
 
         Text(
-            text = "Paste JSON from `rclone authorize \"$providerId\"` or use the built-in OAuth browser loopback helper (127.0.0.1:53682).",
+            text = "Optional power-user fallback: paste JSON from `rclone authorize \"$providerId\"`.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant
         )
@@ -1336,21 +1889,24 @@ private fun OAuthTokenHelperCard(
         )
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(
+            OutlinedButton(
                 onClick = onPasteClipboard,
-                modifier = Modifier.weight(1f).testTag("fm_oauth_paste_token")
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("fm_oauth_paste_token")
             ) {
                 Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Paste Token JSON", maxLines = 1)
+                Text("Paste JSON", maxLines = 1)
             }
-            OutlinedButton(
-                onClick = onOpenLoopbackWebView,
-                modifier = Modifier.weight(1f).testTag("fm_oauth_webview_helper")
+            FilledTonalButton(
+                onClick = onSaveManualToken,
+                enabled = !isBusy && tokenValue.isNotBlank(),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("fm_save_manual_token_button")
             ) {
-                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("OAuth Browser", maxLines = 1)
+                Text("Save Token", maxLines = 1)
             }
         }
     }
@@ -1785,175 +2341,30 @@ private fun InlineStatusBanners(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun OAuthLoopbackWebViewOverlay(
-    initialUrl: String,
-    onDismiss: () -> Unit,
-    onCapturedCallback: (String) -> Unit
-) {
-    var urlInput by remember { mutableStateOf(initialUrl) }
-    var activeUrl by remember { mutableStateOf(initialUrl.takeIf { it.startsWith("http") }.orEmpty()) }
-    var statusText by remember {
-        mutableStateOf("Paste an OAuth authorization URL (redirect_uri=http://127.0.0.1:53682/) and tap Open.")
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.65f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-            .padding(10.dp)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surface
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AddLink,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "OAuth Loopback Helper (127.0.0.1:53682)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close OAuth helper")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        placeholder = { Text("https://accounts.google.com/o/oauth2/...") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = {
-                            val trimmed = urlInput.trim()
-                            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                                activeUrl = trimmed
-                                statusText = "Listening for 127.0.0.1:53682 callback…"
-                            } else {
-                                statusText = "Enter a valid http:// or https:// OAuth URL."
-                            }
-                        }
-                    ) {
-                        Text("Open")
-                    }
-                }
-
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                if (activeUrl.isNotBlank()) {
-                    AndroidView(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): Boolean {
-                                        val uri = request?.url ?: return false
-                                        val host = uri.host.orEmpty()
-                                        if ((host == "127.0.0.1" || host == "localhost") && uri.port == 53682) {
-                                            val tokenParam = uri.getQueryParameter("token")
-                                                ?: uri.getQueryParameter("code")
-                                                ?: uri.toString()
-                                            onCapturedCallback(tokenParam)
-                                            return true
-                                        }
-                                        return false
-                                    }
-                                }
-                                loadUrl(activeUrl)
-                            }
-                        },
-                        update = { wv ->
-                            if (wv.url != activeUrl && activeUrl.startsWith("http")) {
-                                wv.loadUrl(activeUrl)
-                            }
-                        }
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Enter an OAuth2 authorization URL above to sign in and capture the 127.0.0.1:53682 callback automatically.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
 private fun readClipboardText(context: Context): String {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     return cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
 }
 
-private fun defaultAccountNameFor(providerId: String, subProvider: String): String {
-    val rawBase = subProvider.ifBlank { providerId.substringBefore(':') }
+private fun defaultAccountNameFor(
+    providerId: String,
+    subProvider: String,
+    existingAccountNames: Set<String> = emptySet()
+): String {
+    val rawKey = subProvider.ifBlank { providerId.substringBefore(':') }
         .lowercase()
         .replace(Regex("[^a-z0-9]+"), "_")
         .trim('_')
-        .ifBlank { "cloud" }
-    return "${rawBase}_1"
+    val base = when (rawKey) {
+        "drive" -> "gdrive"
+        "googlephotos" -> "gphotos"
+        "googlecloudstorage" -> "gcs"
+        "" -> "cloud"
+        else -> rawKey
+    }
+    var index = 1
+    while ("${base}_$index" in existingAccountNames && index < 999) {
+        index++
+    }
+    return "${base}_$index"
 }

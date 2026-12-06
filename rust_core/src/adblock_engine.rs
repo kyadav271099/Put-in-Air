@@ -34,6 +34,49 @@ const UPSTREAM_LISTS: &[(&str, &str)] = &[
     ),
 ];
 
+const OAUTH_ALLOWLIST_HOSTS: &[&str] = &[
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "msauth.net",
+    "msftauth.net",
+    "www.dropbox.com",
+    "dropbox.com",
+    "account.box.com",
+    "app.box.com",
+    "my.pcloud.com",
+    "e.pcloud.com",
+    "oauth.yandex.com",
+    "oauth.yandex.ru",
+    "id.yandex.ru",
+    "auth.rclone.org",
+    "accounts.zoho.com",
+    "oauth.mail.ru",
+    "connect.mail.ru",
+];
+
+fn is_oauth_allowlisted_host(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if host.is_empty() {
+        return false;
+    }
+    for allowed in OAUTH_ALLOWLIST_HOSTS {
+        if host == *allowed || host.ends_with(&format!(".{}", allowed)) {
+            return true;
+        }
+    }
+    false
+}
+
 const CAPTCHA_ALLOWLIST_HOSTS: &[&str] = &[
     "challenges.cloudflare.com",
     "turnstile.cloudflare.com",
@@ -182,6 +225,22 @@ impl AdblockEngine {
     ) -> Option<&'static str> {
         let parsed = Url::parse(url_str).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
+
+        // 0. Always allow local OAuth2 loopback callbacks (127.0.0.1, localhost, ::1) and
+        //    cloud OAuth2 identity provider domains (both target and active OAuth page subresources)
+        //    so zero-copy-paste cloud login never fails or gets blocked.
+        if is_oauth_allowlisted_host(&host) {
+            return Some("oauth_identity_allowlist");
+        }
+        if !source_url_str.is_empty() {
+            if let Ok(src_parsed) = Url::parse(source_url_str) {
+                if let Some(src_host) = src_parsed.host_str() {
+                    if is_oauth_allowlisted_host(src_host) {
+                        return Some("oauth_page_subresource_allowlist");
+                    }
+                }
+            }
+        }
 
         // 1. Always allow CAPTCHA / anti-bot challenge domains so logins & uploads never deadlock
         for allowed in CAPTCHA_ALLOWLIST_HOSTS {
@@ -340,6 +399,17 @@ impl AdblockEngine {
                 injected_script: String::new(),
                 generichide: false,
             };
+        }
+        if let Ok(parsed) = Url::parse(url) {
+            if let Some(host) = parsed.host_str() {
+                if is_oauth_allowlisted_host(host) {
+                    return CosmeticResult {
+                        hide_selectors: Vec::new(),
+                        injected_script: String::new(),
+                        generichide: false,
+                    };
+                }
+            }
         }
         let guard = self.engine.read();
         let cosmetic = guard.url_cosmetic_resources(url);

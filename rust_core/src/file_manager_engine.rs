@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -64,6 +64,53 @@ struct FmInternalState {
     last_account_per_provider: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthLoginSession {
+    pub status: String, // "idle" | "starting" | "waiting_for_browser" | "exchanging_token" | "needs_step" | "completed" | "error" | "cancelled"
+    pub window_id: String,
+    pub account_name: String,
+    pub provider_type: String,
+    pub rclone_type: String,
+    pub sub_provider: String,
+    pub auth_url: String,
+    pub error: String,
+    pub next_state: String,
+    pub next_option: Option<Value>,
+}
+
+impl Default for OAuthLoginSession {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            window_id: String::new(),
+            account_name: String::new(),
+            provider_type: String::new(),
+            rclone_type: String::new(),
+            sub_provider: String::new(),
+            auth_url: String::new(),
+            error: String::new(),
+            next_state: String::new(),
+            next_option: None,
+        }
+    }
+}
+
+impl OAuthLoginSession {
+    pub fn to_status_value(&self) -> Value {
+        json!({
+            "ok": self.status != "error",
+            "status": self.status,
+            "accountName": self.account_name,
+            "providerType": self.provider_type,
+            "authUrl": self.auth_url,
+            "error": self.error,
+            "nextState": self.next_state,
+            "nextOption": self.next_option.clone().unwrap_or(Value::Null)
+        })
+    }
+}
+
 pub struct FileManagerEngine {
     db: Arc<FileManagerDb>,
     runtime: Handle,
@@ -80,6 +127,8 @@ pub struct FileManagerEngine {
     active_count_atomic: AtomicU32,
     last_completed_name: RwLock<String>,
     last_persisted_conf: RwLock<String>,
+    oauth_session: Arc<RwLock<OAuthLoginSession>>,
+    oauth_generation: Arc<AtomicU64>,
 }
 
 impl FileManagerEngine {
@@ -199,6 +248,8 @@ impl FileManagerEngine {
             active_count_atomic: AtomicU32::new(0),
             last_completed_name: RwLock::new(String::new()),
             last_persisted_conf: RwLock::new(String::new()),
+            oauth_session: Arc::new(RwLock::new(OAuthLoginSession::default())),
+            oauth_generation: Arc::new(AtomicU64::new(0)),
         });
 
         let _ = FM_SINGLETON.set(Arc::clone(&engine));
@@ -962,6 +1013,491 @@ impl FileManagerEngine {
             let _ = self.select_account(&active_wid, account_name.trim());
         }
         step_val
+    }
+
+    // -------------------------------------------------------------------------
+    // Automatic Zero-Copy-Paste OAuth2 Cloud Login State Machine (rclone v1.75+)
+    // -------------------------------------------------------------------------
+
+    /// Starts an asynchronous, zero-copy-paste OAuth2 cloud login flow via rclone's local
+    /// loopback server (`http://127.0.0.1:53682`). Returns immediately with the initial
+    /// `OAuthLoginSession` JSON snapshot while a background Tokio task runs `config/create` +
+    /// concurrent `config/oauthstatus` polling and emits `fm_state_changed` events.
+    pub fn start_oauth_login(
+        self: &Arc<Self>,
+        window_id: &str,
+        account_name: &str,
+        provider_type: &str,
+        params_json: &str,
+    ) -> Value {
+        let clean_account = sanitize_oauth_account_name(account_name);
+        if clean_account.is_empty() {
+            return json!({
+                "ok": false,
+                "status": "error",
+                "accountName": "",
+                "providerType": provider_type.trim(),
+                "authUrl": "",
+                "error": "Please enter a valid cloud account name",
+                "nextState": "",
+                "nextOption": Value::Null
+            });
+        }
+
+        let (rclone_type, sub_provider) =
+            rclone_providers::resolve_provider_shortcut(provider_type.trim());
+        if rclone_type.is_empty() || rclone_type == LOCAL_PROVIDER_ID {
+            return json!({
+                "ok": false,
+                "status": "error",
+                "accountName": clean_account,
+                "providerType": provider_type.trim(),
+                "authUrl": "",
+                "error": "OAuth login requires a cloud storage provider",
+                "nextState": "",
+                "nextOption": Value::Null
+            });
+        }
+
+        if !rclone_bridge::is_rclone_available() {
+            return json!({
+                "ok": false,
+                "status": "error",
+                "accountName": clean_account,
+                "providerType": provider_type.trim(),
+                "authUrl": "",
+                "error": "Cloud engine is still initializing — please try again in a moment",
+                "nextState": "",
+                "nextOption": Value::Null
+            });
+        }
+
+        let effective_provider = if sub_provider.is_empty() {
+            rclone_type.clone()
+        } else {
+            format!("{}:{}", rclone_type, sub_provider)
+        };
+        let target_wid = self.resolve_window_id(window_id);
+        let params_owned = if params_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            params_json.to_string()
+        };
+
+        let my_gen = self
+            .oauth_generation
+            .fetch_add(1, AtomicOrdering::AcqRel)
+            .wrapping_add(1);
+
+        let initial_snapshot = {
+            let mut sess = self.oauth_session.write();
+            *sess = OAuthLoginSession {
+                status: "starting".to_string(),
+                window_id: target_wid.clone(),
+                account_name: clean_account.clone(),
+                provider_type: effective_provider.clone(),
+                rclone_type: rclone_type.clone(),
+                sub_provider: sub_provider.clone(),
+                auth_url: String::new(),
+                error: String::new(),
+                next_state: String::new(),
+                next_option: None,
+            };
+            sess.to_status_value()
+        };
+        self.emit_fm_state_event("oauth_starting");
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            // 1. Always stop any stale local OAuth loopback server before starting a fresh flow
+            let _ = rclone_bridge::oauth_stop().await;
+            if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                return;
+            }
+
+            // 2. Launch concurrent 150ms `config/oauthstatus` poller (up to 15s) to capture
+            //    the live `authUrl` as soon as rclone binds 127.0.0.1:53682.
+            let rpc_done = Arc::new(AtomicBool::new(false));
+            let saw_browser_url = Arc::new(AtomicBool::new(false));
+            eng.spawn_oauth_url_poller(
+                my_gen,
+                Arc::clone(&rpc_done),
+                Arc::clone(&saw_browser_url),
+                clean_account.clone(),
+                effective_provider.clone(),
+            );
+
+            // 3. Kick off non-interactive `config/create`
+            let create_res = rclone_bridge::config_create_oauth(
+                &clean_account,
+                &effective_provider,
+                &params_owned,
+            )
+            .await;
+
+            if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                rpc_done.store(true, AtomicOrdering::Release);
+                return;
+            }
+
+            match create_res {
+                Ok((resolved_rclone_type, _sub, first_step)) => {
+                    eng.run_oauth_step_loop(
+                        my_gen,
+                        rpc_done,
+                        saw_browser_url,
+                        target_wid,
+                        clean_account,
+                        effective_provider,
+                        resolved_rclone_type,
+                        first_step,
+                    )
+                    .await;
+                }
+                Err(err_msg) => {
+                    rpc_done.store(true, AtomicOrdering::Release);
+                    if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                        {
+                            let mut sess = eng.oauth_session.write();
+                            sess.status = "error".to_string();
+                            sess.error = err_msg;
+                            sess.next_state.clear();
+                            sess.next_option = None;
+                        }
+                        eng.emit_fm_state_event("oauth_error");
+                    }
+                }
+            }
+        });
+
+        initial_snapshot
+    }
+
+    /// Fast lock-read snapshot of the current OAuth2 login session for UI/event polling.
+    pub fn get_oauth_status_json(&self) -> String {
+        self.oauth_session.read().to_status_value().to_string()
+    }
+
+    /// Advances an OAuth2 login session paused in `"needs_step"` (e.g., selecting between
+    /// multiple OneDrive drives or SharePoint sites) and auto-completes remaining safe steps.
+    pub async fn continue_oauth_step(self: &Arc<Self>, result: &str) -> Value {
+        let (my_gen, window_id, account_name, provider_type, rclone_type, current_state) = {
+            let mut sess = self.oauth_session.write();
+            if sess.status != "needs_step" || sess.next_state.trim().is_empty() {
+                return json!({
+                    "ok": false,
+                    "status": sess.status,
+                    "accountName": sess.account_name,
+                    "providerType": sess.provider_type,
+                    "authUrl": sess.auth_url,
+                    "error": "No pending OAuth step to continue",
+                    "nextState": sess.next_state,
+                    "nextOption": sess.next_option.clone().unwrap_or(Value::Null)
+                });
+            }
+            let st = sess.next_state.clone();
+            sess.status = "exchanging_token".to_string();
+            sess.error.clear();
+            (
+                self.oauth_generation.load(AtomicOrdering::Acquire),
+                sess.window_id.clone(),
+                sess.account_name.clone(),
+                sess.provider_type.clone(),
+                sess.rclone_type.clone(),
+                st,
+            )
+        };
+        self.emit_fm_state_event("oauth_continuing");
+
+        let rpc_done = Arc::new(AtomicBool::new(false));
+        let saw_browser_url = Arc::new(AtomicBool::new(false));
+        self.spawn_oauth_url_poller(
+            my_gen,
+            Arc::clone(&rpc_done),
+            Arc::clone(&saw_browser_url),
+            account_name.clone(),
+            provider_type.clone(),
+        );
+
+        match rclone_bridge::config_update_oauth(&account_name, &current_state, result).await {
+            Ok(step) => {
+                if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                    self.run_oauth_step_loop(
+                        my_gen,
+                        rpc_done,
+                        saw_browser_url,
+                        window_id,
+                        account_name,
+                        provider_type,
+                        rclone_type,
+                        step,
+                    )
+                    .await;
+                } else {
+                    rpc_done.store(true, AtomicOrdering::Release);
+                }
+            }
+            Err(err_msg) => {
+                rpc_done.store(true, AtomicOrdering::Release);
+                if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                    {
+                        let mut sess = self.oauth_session.write();
+                        sess.status = "error".to_string();
+                        sess.error = err_msg;
+                    }
+                    self.emit_fm_state_event("oauth_error");
+                }
+            }
+        }
+
+        self.oauth_session.read().to_status_value()
+    }
+
+    /// Cancels any active OAuth2 login session cleanly: bumps the session generation, stops
+    /// rclone's local OAuth loopback server via `config/oauthstop`, and deletes any half-created
+    /// remote that has no saved token and did not already exist in the persistent account vault.
+    pub fn cancel_oauth_login(self: &Arc<Self>) -> bool {
+        self.oauth_generation.fetch_add(1, AtomicOrdering::AcqRel);
+
+        let pending_account = {
+            let mut sess = self.oauth_session.write();
+            let acct = if matches!(
+                sess.status.as_str(),
+                "starting" | "waiting_for_browser" | "exchanging_token" | "needs_step"
+            ) {
+                sess.account_name.clone()
+            } else {
+                String::new()
+            };
+            sess.status = "cancelled".to_string();
+            sess.auth_url.clear();
+            sess.error.clear();
+            sess.next_state.clear();
+            sess.next_option = None;
+            acct
+        };
+
+        self.emit_fm_state_event("oauth_cancelled");
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = rclone_bridge::oauth_stop().await;
+            if !pending_account.is_empty() {
+                let already_in_vault = eng
+                    .db
+                    .list_accounts()
+                    .iter()
+                    .any(|a| a.account_name == pending_account);
+                if !already_in_vault && !rclone_bridge::remote_has_token(&pending_account).await {
+                    let _ = rclone_bridge::delete_remote(&pending_account).await;
+                }
+            }
+        });
+
+        true
+    }
+
+    fn spawn_oauth_url_poller(
+        self: &Arc<Self>,
+        my_gen: u64,
+        rpc_done: Arc<AtomicBool>,
+        saw_browser_url: Arc<AtomicBool>,
+        account_name: String,
+        provider_type: String,
+    ) {
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            for _ in 0..100 {
+                if rpc_done.load(AtomicOrdering::Acquire)
+                    || eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen
+                {
+                    break;
+                }
+                if let Ok(st) = rclone_bridge::oauth_status().await {
+                    if st.status == "running" && !st.auth_url.is_empty() {
+                        if rpc_done.load(AtomicOrdering::Acquire)
+                            || eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen
+                        {
+                            break;
+                        }
+                        let updated = {
+                            let mut sess = eng.oauth_session.write();
+                            if matches!(
+                                sess.status.as_str(),
+                                "starting" | "waiting_for_browser" | "exchanging_token"
+                            ) {
+                                sess.auth_url = st.auth_url.clone();
+                                sess.status = "waiting_for_browser".to_string();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
+                            saw_browser_url.store(true, AtomicOrdering::Release);
+                            log::info!(
+                                "PutAirRclone: oauth_url_ready account={} provider={} url={}",
+                                account_name,
+                                provider_type,
+                                st.auth_url
+                            );
+                            eng.emit_fm_state_event("oauth_url_ready");
+                        }
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_oauth_step_loop(
+        self: &Arc<Self>,
+        my_gen: u64,
+        rpc_done: Arc<AtomicBool>,
+        saw_browser_url: Arc<AtomicBool>,
+        window_id: String,
+        account_name: String,
+        provider_type: String,
+        rclone_type: String,
+        mut step: rclone_bridge::ConfigStepResult,
+    ) {
+        for _ in 0..12 {
+            if self.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                rpc_done.store(true, AtomicOrdering::Release);
+                return;
+            }
+
+            // If the browser already hit 127.0.0.1:53682 and unblocked the RPC, surface
+            // `"exchanging_token"` while post-OAuth steps finish.
+            if saw_browser_url.load(AtomicOrdering::Acquire) {
+                let transitioned = {
+                    let mut sess = self.oauth_session.write();
+                    if sess.status == "waiting_for_browser" {
+                        sess.status = "exchanging_token".to_string();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    self.emit_fm_state_event("oauth_exchanging_token");
+                }
+            }
+
+            if !step.error.is_empty() {
+                rpc_done.store(true, AtomicOrdering::Release);
+                if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                    let mut sess = self.oauth_session.write();
+                    if step.next_state.is_empty() {
+                        sess.status = "error".to_string();
+                        sess.error = step.error.clone();
+                        sess.next_state.clear();
+                        sess.next_option = None;
+                    } else {
+                        sess.status = "needs_step".to_string();
+                        sess.error = step.error.clone();
+                        sess.next_state = step.next_state.clone();
+                        sess.next_option = if step.option.is_null() {
+                            None
+                        } else {
+                            Some(step.option.clone())
+                        };
+                    }
+                }
+                self.emit_fm_state_event("oauth_error");
+                return;
+            }
+
+            if step.next_state.is_empty() {
+                // OAuth flow & post-OAuth configuration finished cleanly!
+                rpc_done.store(true, AtomicOrdering::Release);
+                if self.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                    return;
+                }
+
+                self.persist_rclone_config_and_vault_async(true).await;
+                self.refresh_catalog_async().await;
+                self.select_provider(&window_id, &provider_type);
+                let _ = self.select_account(&window_id, &account_name);
+                self.refresh_window(&window_id);
+
+                if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                    {
+                        let mut sess = self.oauth_session.write();
+                        sess.status = "completed".to_string();
+                        sess.error.clear();
+                        sess.next_state.clear();
+                        sess.next_option = None;
+                    }
+                    log::info!(
+                        "PutAirRclone: oauth_completed account={} provider={}",
+                        account_name,
+                        provider_type
+                    );
+                    self.emit_fm_state_event("oauth_completed");
+                }
+                return;
+            }
+
+            // Decide whether this state-machine prompt can be safely auto-answered in Rust
+            if let Some(auto_answer) = resolve_auto_oauth_step(&step, &rclone_type) {
+                match rclone_bridge::config_update_oauth(&account_name, &step.next_state, &auto_answer)
+                    .await
+                {
+                    Ok(next) => {
+                        step = next;
+                        continue;
+                    }
+                    Err(err_msg) => {
+                        rpc_done.store(true, AtomicOrdering::Release);
+                        if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                            {
+                                let mut sess = self.oauth_session.write();
+                                sess.status = "error".to_string();
+                                sess.error = err_msg;
+                                sess.next_state.clear();
+                                sess.next_option = None;
+                            }
+                            self.emit_fm_state_event("oauth_error");
+                        }
+                        return;
+                    }
+                }
+            }
+
+            // Genuine multi-choice or user-input step (e.g., multiple OneDrive drives / SharePoint sites)
+            rpc_done.store(true, AtomicOrdering::Release);
+            if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                {
+                    let mut sess = self.oauth_session.write();
+                    sess.status = "needs_step".to_string();
+                    sess.error.clear();
+                    sess.next_state = step.next_state;
+                    sess.next_option = if step.option.is_null() {
+                        None
+                    } else {
+                        Some(step.option)
+                    };
+                }
+                self.emit_fm_state_event("oauth_needs_step");
+            }
+            return;
+        }
+
+        // Guard against unbounded auto-step loops
+        rpc_done.store(true, AtomicOrdering::Release);
+        if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+            {
+                let mut sess = self.oauth_session.write();
+                sess.status = "error".to_string();
+                sess.error = "OAuth configuration exceeded maximum automatic steps".to_string();
+                sess.next_state.clear();
+                sess.next_option = None;
+            }
+            self.emit_fm_state_event("oauth_error");
+        }
     }
 
     pub async fn update_account(
@@ -2715,6 +3251,86 @@ fn restore_rclone_conf_before_init(db: &FileManagerDb, conf_path: &str) -> Strin
     }
 
     serialized
+}
+
+fn sanitize_oauth_account_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(64));
+    for c in trimmed.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@' | '+') {
+            out.push(c);
+        } else if c.is_whitespace() || matches!(c, '/' | '\\' | ':') {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+    }
+    let cleaned = out
+        .trim_start_matches(|c| c == '-' || c == '_')
+        .trim_end_matches('_');
+    if cleaned.is_empty() || rclone_bridge::is_local_remote(cleaned) {
+        String::new()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Resolves safe, unambiguous rclone OAuth2 and post-OAuth prompts automatically in Rust.
+/// Returns `None` for genuine multi-choice steps (e.g., multiple OneDrive drives or SharePoint
+/// sites) so the UI can prompt the user via `continue_oauth_step`.
+fn resolve_auto_oauth_step(
+    step: &rclone_bridge::ConfigStepResult,
+    rclone_type: &str,
+) -> Option<String> {
+    let state_low = step.next_state.to_ascii_lowercase();
+    let opt_low = step.raw_option_name.to_ascii_lowercase();
+
+    // Local loopback browser OAuth prompt: always select local automatic flow (`true`)
+    if state_low.starts_with("*oauth-islocal") || opt_low == "config_is_local" {
+        return Some("true".to_string());
+    }
+    // OAuth refresh/confirm prompts
+    if state_low.starts_with("*oauth-confirm") || opt_low == "config_refresh_token" {
+        return Some("true".to_string());
+    }
+    // Advanced config prompt
+    if opt_low == "config_is_advanced" {
+        return Some("false".to_string());
+    }
+    // Google Drive Shared Drive (Team Drive) prompt: default to standard My Drive (`false`)
+    if opt_low == "config_change_team_drive"
+        || opt_low == "team_drive"
+        || opt_low == "config_team_drive"
+    {
+        return Some("false".to_string());
+    }
+    // OneDrive account type: default to standard personal/business OneDrive (`onedrive`)
+    if rclone_type.eq_ignore_ascii_case("onedrive") && opt_low == "config_type" {
+        return Some("onedrive".to_string());
+    }
+    // Final drive/config confirmation prompts
+    if matches!(
+        opt_low.as_str(),
+        "config_drive_ok"
+            | "config_ok"
+            | "config_confirm"
+            | "config_keep"
+            | "config_drive_ok_confirm"
+    ) {
+        return Some("true".to_string());
+    }
+    // Unambiguous single-choice option (e.g., 1 OneDrive drive discovered)
+    if step.raw_examples.len() == 1 {
+        return Some(step.raw_examples[0].0.clone());
+    }
+
+    None
 }
 
 
