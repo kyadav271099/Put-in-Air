@@ -45,6 +45,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.putair.putair.ui.FileManagerScreen
 import com.putair.putair.ui.theme.PutInAirTheme
 import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.Dispatchers
@@ -307,6 +308,7 @@ private fun PersistentTabCanvas(
     val app = remember(context) { context.applicationContext as? PutInAirApp }
     val isBrowserTab = currentRoute == PutAirNavRoutes.BROWSER
     val isUploadsTab = currentRoute == PutAirNavRoutes.UPLOADS
+    val isFilesTab = currentRoute == PutAirNavRoutes.FILES
     val isDiagnosticsTab = currentRoute == PutAirNavRoutes.DIAGNOSTICS
 
     val hasRetainedWebViews = app?.isWebViewRetained() == true
@@ -351,6 +353,20 @@ private fun PersistentTabCanvas(
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 UploadScreen(
+                    onOpenUrlInBrowser = onOpenUrlInBrowser,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        if (isFilesTab) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f)
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                FileManagerScreen(
                     onOpenUrlInBrowser = onOpenUrlInBrowser,
                     modifier = Modifier.fillMaxSize()
                 )

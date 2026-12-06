@@ -25,6 +25,8 @@ set_target_properties(putair_rust PROPERTIES
 add_library(putair_cpp SHARED
     fd_streamer.cpp
     telemetry_engine.cpp
+    rclone_loader.cpp
+    local_fs_posix.cpp
     jni_bridge.cpp
 )
 
@@ -49,9 +51,11 @@ target_link_options(putair_cpp PRIVATE
 
 find_library(log-lib log)
 find_library(android-lib android)
+find_library(dl-lib dl)
 
 target_link_libraries(putair_cpp
     putair_rust
     ${log-lib}
     ${android-lib}
+    ${dl-lib}
 )

@@ -1,10 +1,15 @@
 pub mod adblock_engine;
 pub mod ffi;
+pub mod file_manager_db;
+pub mod file_manager_engine;
 pub mod history_db;
 pub mod inspector_fixer;
+pub mod rclone_bridge;
+pub mod rclone_providers;
 pub mod upload_engine;
 
 use crate::adblock_engine::AdblockEngine;
+use crate::file_manager_engine::FileManagerEngine;
 use crate::history_db::HistoryDb;
 use crate::upload_engine::{
     EventEmitFn, FdCloseFn, FdReadFn, TelemetryAddInFlightFn, TelemetryCommitChunkFn,
@@ -22,6 +27,7 @@ pub struct PutAirCore {
     pub tor_cfg: Arc<RwLock<TorConfig>>,
     pub emit_event: EventEmitFn,
     pub uploader: Arc<UploadEngine>,
+    pub file_manager: Arc<FileManagerEngine>,
 }
 
 static CORE_INSTANCE: OnceCell<Arc<PutAirCore>> = OnceCell::new();
@@ -82,6 +88,15 @@ impl PutAirCore {
             telemetry_set_active_flags,
         ));
 
+        let file_manager = FileManagerEngine::new(
+            db_path,
+            runtime.handle().clone(),
+            Arc::clone(&uploader),
+            Arc::clone(&tor_cfg),
+            Arc::clone(&emit_event),
+            telemetry_set_active_flags,
+        )?;
+
         let core = Arc::new(PutAirCore {
             runtime,
             db,
@@ -89,6 +104,7 @@ impl PutAirCore {
             tor_cfg,
             emit_event,
             uploader,
+            file_manager,
         });
 
         let _ = CORE_INSTANCE.set(Arc::clone(&core));

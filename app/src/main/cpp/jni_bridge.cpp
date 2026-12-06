@@ -1,5 +1,6 @@
 #include "putair_native.h"
 
+#include <algorithm>
 #include <android/log.h>
 #include <jni.h>
 #include <mutex>
@@ -480,7 +481,9 @@ Java_com_putair_putair_NativeBridge_putair_1get_1active_1upload_1count(
     jobject /*thiz*/
 ) {
     try {
-        return static_cast<jint>(putair::TelemetryEngine::instance().activeUploadCount());
+        const uint32_t telemetryCount = putair::TelemetryEngine::instance().activeUploadCount();
+        const uint32_t rustCount = putair_get_active_upload_count();
+        return static_cast<jint>(std::max(telemetryCount, rustCount));
     } catch (...) {
         return 0;
     }
@@ -820,6 +823,524 @@ Java_com_putair_putair_NativeBridge_putair_1delete_1history(
         return static_cast<jint>(putair_delete_history(id.c_str()));
     } catch (...) {
         return -99;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Built-in rclone + POSIX File Manager JNI bridge (1:1 with NativeBridge.kt)
+// -----------------------------------------------------------------------------
+
+namespace {
+constexpr const char* kFmEmptyStateFallback =
+    "{\"rcloneAvailable\":false,\"activeProviderId\":\"local\","
+    "\"activeProviderDisplayName\":\"Local Device Storage\","
+    "\"activeRcloneType\":\"local\",\"activeSubProvider\":\"\",\"providerAccountCounts\":{},"
+    "\"windows\":[],\"activeWindowId\":\"\","
+    "\"providers\":[],\"accountsForActiveProvider\":[],\"activeProviderAccounts\":[],"
+    "\"allAccounts\":[],\"accounts\":[],\"entries\":[],"
+    "\"quota\":{\"totalBytes\":0,\"usedBytes\":0,\"freeBytes\":0,\"trashedBytes\":0,\"available\":false},"
+    "\"prefs\":{\"viewLayout\":\"detailed_list\",\"sortField\":\"name\",\"sortAsc\":true,"
+    "\"foldersFirst\":true,\"showHidden\":false,\"lastProviderType\":\"local\","
+    "\"lastAccountName\":\"device\",\"updatedAtMs\":0},"
+    "\"activeTransfers\":[],\"transfers\":[],\"activeTransferCount\":0}";
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1init(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring configDir,
+    jstring cacheDir,
+    jstring proxyUrl
+) {
+    try {
+        const std::string cfg = jstringToStdString(env, configDir);
+        const std::string cache = jstringToStdString(env, cacheDir);
+        const std::string proxy = jstringToStdString(env, proxyUrl);
+        return putair_fm_init(cfg.c_str(), cache.c_str(), proxy.c_str()) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOGE("Exception in putair_fm_init");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1state_1json(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = putair_fm_get_state_json();
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_state_json");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1create_1window(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring providerType,
+    jstring accountName,
+    jstring path
+) {
+    try {
+        const std::string pt = jstringToStdString(env, providerType);
+        const std::string ac = jstringToStdString(env, accountName);
+        const std::string p = jstringToStdString(env, path);
+        char* res = putair_fm_create_window(pt.c_str(), ac.c_str(), p.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_create_window");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1switch_1window(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        char* res = putair_fm_switch_window(wid.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_switch_window");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1close_1window(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        char* res = putair_fm_close_window(wid.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_close_window");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1select_1provider(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring providerType
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string pt = jstringToStdString(env, providerType);
+        char* res = putair_fm_select_provider(wid.c_str(), pt.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_select_provider");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1select_1account(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring accountName
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string acct = jstringToStdString(env, accountName);
+        char* res = putair_fm_select_account(wid.c_str(), acct.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_select_account");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1navigate(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring path
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string p = jstringToStdString(env, path);
+        char* res = putair_fm_navigate(wid.c_str(), p.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_navigate");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1navigate_1back(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        char* res = putair_fm_navigate_back(wid.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_navigate_back");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1refresh(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        char* res = putair_fm_refresh(wid.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_refresh");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1update_1view_1prefs(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring layout,
+    jstring sortField,
+    jboolean sortAsc,
+    jboolean foldersFirst,
+    jboolean showHidden
+) {
+    try {
+        const std::string l = jstringToStdString(env, layout);
+        const std::string sf = jstringToStdString(env, sortField);
+        char* res = putair_fm_update_view_prefs(
+            l.c_str(),
+            sf.c_str(),
+            sortAsc == JNI_TRUE,
+            foldersFirst == JNI_TRUE,
+            showHidden == JNI_TRUE
+        );
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_update_view_prefs");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1set_1search_1query(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring query
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string q = jstringToStdString(env, query);
+        char* res = putair_fm_set_search_query(wid.c_str(), q.c_str());
+        return rustStringToJstringAndFree(env, res, kFmEmptyStateFallback);
+    } catch (...) {
+        LOGE("Exception in putair_fm_set_search_query");
+        return env->NewStringUTF(kFmEmptyStateFallback);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1create_1remote(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring accountName,
+    jstring providerType,
+    jstring paramsJson
+) {
+    try {
+        const std::string acct = jstringToStdString(env, accountName);
+        const std::string pt = jstringToStdString(env, providerType);
+        const std::string params = jstringToStdString(env, paramsJson);
+        char* res = putair_fm_create_remote(acct.c_str(), pt.c_str(), params.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_create_remote");
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1delete_1remote(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring accountName
+) {
+    try {
+        const std::string acct = jstringToStdString(env, accountName);
+        char* res = putair_fm_delete_remote(acct.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_delete_remote");
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1import_1rclone_1conf(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring confContent
+) {
+    try {
+        const std::string content = jstringToStdString(env, confContent);
+        char* res = putair_fm_import_rclone_conf(content.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"imported\":[],\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_import_rclone_conf");
+        return env->NewStringUTF("{\"ok\":false,\"imported\":[],\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1export_1rclone_1conf(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    try {
+        char* res = putair_fm_export_rclone_conf();
+        return rustStringToJstringAndFree(env, res, "");
+    } catch (...) {
+        LOGE("Exception in putair_fm_export_rclone_conf");
+        return env->NewStringUTF("");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1create_1folder(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring folderName
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string name = jstringToStdString(env, folderName);
+        char* res = putair_fm_create_folder(wid.c_str(), name.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_create_folder");
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1rename_1entry(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring oldPath,
+    jstring newName,
+    jboolean isDir
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string oldP = jstringToStdString(env, oldPath);
+        const std::string newN = jstringToStdString(env, newName);
+        char* res = putair_fm_rename_entry(wid.c_str(), oldP.c_str(), newN.c_str(), isDir == JNI_TRUE);
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_rename_entry");
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1delete_1entries(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring pathsJson
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string paths = jstringToStdString(env, pathsJson);
+        char* res = putair_fm_delete_entries(wid.c_str(), paths.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"deleted\":0,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_delete_entries");
+        return env->NewStringUTF("{\"ok\":false,\"deleted\":0,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1start_1transfer(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring mode,
+    jstring srcRemote,
+    jstring srcPathsJson,
+    jstring dstRemote,
+    jstring dstDirPath
+) {
+    try {
+        const std::string m = jstringToStdString(env, mode);
+        const std::string sr = jstringToStdString(env, srcRemote);
+        const std::string sp = jstringToStdString(env, srcPathsJson);
+        const std::string dr = jstringToStdString(env, dstRemote);
+        const std::string dp = jstringToStdString(env, dstDirPath);
+        char* res = putair_fm_start_transfer(m.c_str(), sr.c_str(), sp.c_str(), dr.c_str(), dp.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"jobId\":\"\",\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_start_transfer");
+        return env->NewStringUTF("{\"ok\":false,\"jobId\":\"\",\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1cancel_1transfer(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring jobId
+) {
+    try {
+        const std::string jid = jstringToStdString(env, jobId);
+        return putair_fm_cancel_transfer(jid.c_str()) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOGE("Exception in putair_fm_cancel_transfer");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1public_1link(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId,
+    jstring itemPath
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        const std::string path = jstringToStdString(env, itemPath);
+        char* res = putair_fm_get_public_link(wid.c_str(), path.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"url\":\"\",\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_public_link");
+        return env->NewStringUTF("{\"ok\":false,\"url\":\"\",\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1empty_1trash(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring windowId
+) {
+    try {
+        const std::string wid = jstringToStdString(env, windowId);
+        char* res = putair_fm_empty_trash(wid.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"ok\":false,\"error\":\"JNI error\"}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_empty_trash");
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"JNI exception\"}");
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1apply_1proxy(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring proxyUrl
+) {
+    try {
+        const std::string proxy = jstringToStdString(env, proxyUrl);
+        return putair_fm_apply_proxy(proxy.c_str()) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOGE("Exception in putair_fm_apply_proxy");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1providers_1catalog_1json(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring searchQuery,
+    jstring category
+) {
+    try {
+        const std::string q = jstringToStdString(env, searchQuery);
+        const std::string cat = jstringToStdString(env, category);
+        char* res = putair_fm_get_providers_catalog_json(q.c_str(), cat.c_str());
+        return rustStringToJstringAndFree(env, res, "[]");
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_providers_catalog_json");
+        return env->NewStringUTF("[]");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1provider_1schema_1json(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring providerId,
+    jstring subProvider
+) {
+    try {
+        const std::string pid = jstringToStdString(env, providerId);
+        const std::string sub = jstringToStdString(env, subProvider);
+        char* res = putair_fm_get_provider_schema_json(pid.c_str(), sub.c_str());
+        return rustStringToJstringAndFree(env, res, "{\"fields\":[],\"subProviders\":[]}");
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_provider_schema_json");
+        return env->NewStringUTF("{\"fields\":[],\"subProviders\":[]}");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1config_1step(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring accountName,
+    jstring providerType,
+    jstring paramsJson,
+    jstring state,
+    jstring result
+) {
+    try {
+        const std::string acct = jstringToStdString(env, accountName);
+        const std::string ptype = jstringToStdString(env, providerType);
+        const std::string params = jstringToStdString(env, paramsJson);
+        const std::string st = jstringToStdString(env, state);
+        const std::string resIn = jstringToStdString(env, result);
+        char* res = putair_fm_config_step(
+            acct.c_str(),
+            ptype.c_str(),
+            params.c_str(),
+            st.c_str(),
+            resIn.c_str()
+        );
+        return rustStringToJstringAndFree(
+            env,
+            res,
+            "{\"ok\":false,\"done\":false,\"state\":\"\",\"error\":\"JNI error\",\"option\":null}"
+        );
+    } catch (...) {
+        LOGE("Exception in putair_fm_config_step");
+        return env->NewStringUTF(
+            "{\"ok\":false,\"done\":false,\"state\":\"\",\"error\":\"JNI exception\",\"option\":null}"
+        );
     }
 }
 

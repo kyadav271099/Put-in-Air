@@ -198,6 +198,78 @@ int32_t putair_fetch_favicon_async(
 char* putair_get_history_json(const char* section_filter);
 int32_t putair_delete_history(const char* upload_id);
 
+// -----------------------------------------------------------------------------
+// Built-in rclone + POSIX File Manager FFI exports
+// -----------------------------------------------------------------------------
+bool putair_fm_init(
+    const char* config_dir,
+    const char* cache_dir,
+    const char* proxy_url
+);
+char* putair_fm_get_state_json(void);
+char* putair_fm_create_window(
+    const char* provider_type,
+    const char* account_name,
+    const char* path
+);
+char* putair_fm_switch_window(const char* window_id);
+char* putair_fm_close_window(const char* window_id);
+char* putair_fm_select_provider(const char* window_id, const char* provider_type);
+char* putair_fm_select_account(const char* window_id, const char* account_name);
+char* putair_fm_navigate(const char* window_id, const char* path);
+char* putair_fm_navigate_back(const char* window_id);
+char* putair_fm_refresh(const char* window_id);
+char* putair_fm_update_view_prefs(
+    const char* layout,
+    const char* sort_field,
+    bool sort_asc,
+    bool folders_first,
+    bool show_hidden
+);
+char* putair_fm_set_search_query(const char* window_id, const char* query);
+char* putair_fm_create_remote(
+    const char* account_name,
+    const char* provider_type,
+    const char* params_json
+);
+char* putair_fm_delete_remote(const char* account_name);
+char* putair_fm_import_rclone_conf(const char* conf_content);
+char* putair_fm_export_rclone_conf(void);
+char* putair_fm_create_folder(const char* window_id, const char* folder_name);
+char* putair_fm_rename_entry(
+    const char* window_id,
+    const char* old_path,
+    const char* new_name,
+    bool is_dir
+);
+char* putair_fm_delete_entries(const char* window_id, const char* paths_json);
+char* putair_fm_start_transfer(
+    const char* mode,
+    const char* src_remote,
+    const char* src_paths_json,
+    const char* dst_remote,
+    const char* dst_dir_path
+);
+bool putair_fm_cancel_transfer(const char* job_id);
+char* putair_fm_get_public_link(const char* window_id, const char* item_path);
+char* putair_fm_empty_trash(const char* window_id);
+bool putair_fm_apply_proxy(const char* proxy_url);
+char* putair_fm_get_providers_catalog_json(
+    const char* search_query,
+    const char* category
+);
+char* putair_fm_get_provider_schema_json(
+    const char* provider_id,
+    const char* sub_provider
+);
+char* putair_fm_config_step(
+    const char* account_name,
+    const char* provider_type,
+    const char* params_json,
+    const char* state,
+    const char* result
+);
+
 void putair_free_string(char* ptr);
 void putair_shutdown(void);
 

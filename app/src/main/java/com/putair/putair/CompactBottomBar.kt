@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -75,6 +77,7 @@ data class CompactNavTab(
 object PutAirNavRoutes {
     const val BROWSER = "browser"
     const val UPLOADS = "uploads"
+    const val FILES = "files"
     const val DIAGNOSTICS = "diagnostics"
 
     val defaultTabs: List<CompactNavTab> = listOf(
@@ -92,6 +95,13 @@ object PutAirNavRoutes {
             unselectedIcon = Icons.Outlined.CloudUpload,
             testTag = "nav_uploads_tab",
             showLiveUploadBadge = true
+        ),
+        CompactNavTab(
+            route = FILES,
+            labelRes = R.string.nav_files,
+            selectedIcon = Icons.Rounded.Folder,
+            unselectedIcon = Icons.Rounded.FolderOpen,
+            testTag = "nav_files_tab"
         ),
         CompactNavTab(
             route = DIAGNOSTICS,

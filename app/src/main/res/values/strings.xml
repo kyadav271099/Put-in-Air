@@ -4,6 +4,7 @@
     <!-- Navigation -->
     <string name="nav_uploads">Uploads</string>
     <string name="nav_browser">Browser</string>
+    <string name="nav_files">Files</string>
     <string name="nav_diagnostics">Diagnostics</string>
 
     <!-- Network / Tor States -->
@@ -126,4 +127,46 @@
     <string name="battery_opt_banner_title">Keep Uploads Running on Home Screen</string>
     <string name="battery_opt_banner_body">Disable Android battery restrictions so background uploads never pause when you switch apps or lock your phone.</string>
     <string name="battery_opt_allow_action">Allow Unrestricted Background</string>
+
+    <!-- Built-in File Manager -->
+    <string name="fm_switch_account_cd">Switch cloud account</string>
+    <string name="fm_switch_provider_cd">Switch cloud provider</string>
+    <string name="fm_new_window_cd">Open new file manager window</string>
+    <string name="fm_close_window_cd">Close window</string>
+    <string name="fm_back_cd">Navigate up or back</string>
+    <string name="fm_search_cd">Search files</string>
+    <string name="fm_search_placeholder">Filter files in folder…</string>
+    <string name="fm_view_layout_cd">Change file view layout</string>
+    <string name="fm_sort_by_cd">Sort files</string>
+    <string name="fm_refresh_cd">Refresh directory</string>
+    <string name="fm_more_options_cd">More file manager options</string>
+    <string name="fm_fab_add_cd">File manager actions</string>
+    <string name="fm_item_menu_cd">File actions</string>
+    <string name="fm_add_account">Add Account</string>
+    <string name="fm_import_export_conf">Import / Export rclone.conf</string>
+    <string name="fm_upload_files">Upload Files</string>
+    <string name="fm_new_folder">New Folder</string>
+    <string name="fm_paste_here">Paste Here</string>
+    <string name="fm_move_here">Move Here</string>
+    <string name="fm_download">Download</string>
+    <string name="fm_download_to_folder">Download to Folder…</string>
+    <string name="fm_copy_to">Copy to…</string>
+    <string name="fm_move_to">Move to…</string>
+    <string name="fm_rename">Rename</string>
+    <string name="fm_share_link">Share Link</string>
+    <string name="fm_properties">Properties</string>
+    <string name="fm_empty_trash">Empty Trash</string>
+    <string name="fm_local_access_title">Allow All Files Access</string>
+    <string name="fm_local_access_body">Grant optional full local storage access to browse all device folders, or pick files with Android SAF.</string>
+    <string name="fm_local_access_action">Grant Access</string>
+    <string name="fm_empty_folder_title">Folder is Empty</string>
+    <string name="fm_empty_folder_body">Tap + to upload files, create a new folder, or paste items from another window.</string>
+    <string name="fm_connect_account_title">No Account Connected</string>
+    <string name="fm_connect_account_body">Connect an account for this cloud provider or import an existing rclone.conf to start browsing.</string>
+    <string name="fm_providers_panel_title">Cloud Providers</string>
+    <string name="fm_providers_search_placeholder">Search Google Drive, R2, MEGA, S3, SFTP…</string>
+    <string name="fm_providers_import_conf_cd">Import rclone.conf</string>
+    <string name="fm_providers_close_cd">Close cloud providers list</string>
+    <string name="fm_providers_add_another_cd">Add another account for %1$s</string>
+    <string name="fm_providers_connect_chip">+ Connect</string>
 </resources>

@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,6 +35,10 @@ class PutInAirApp : Application() {
         appScope.launch {
             WebViewHolder.preloadJsAssets(applicationContext)
             NativeBridge.initOnIo(applicationContext)
+            val fmConfigDir = File(applicationContext.filesDir, "rclone").apply { mkdirs() }.absolutePath
+            val fmCacheDir = File(applicationContext.cacheDir, "rclone").apply { mkdirs() }.absolutePath
+            val proxyUrl = if (NativeBridge.torEnabled.value) "socks5://127.0.0.1:9050" else ""
+            NativeBridge.fmInit(fmConfigDir, fmCacheDir, proxyUrl)
         }
     }
 

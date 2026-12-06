@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -244,6 +245,12 @@ object NativeBridge {
     private val _screenIsOff = MutableStateFlow(false)
     val screenIsOff: StateFlow<Boolean> = _screenIsOff.asStateFlow()
 
+    private val _fmStateVersion = MutableStateFlow(0L)
+    val fmStateVersion: StateFlow<Long> = _fmStateVersion.asStateFlow()
+
+    private val _fmEvents = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    val fmEvents: SharedFlow<String> = _fmEvents.asSharedFlow()
+
     private val fallbackAdHosts = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google.com", "pagead2.googlesyndication.com", "taboola.com",
@@ -327,6 +334,59 @@ object NativeBridge {
     private external fun putair_fetch_favicon_async(favoriteId: String, pageUrl: String, destPath: String): Int
     private external fun putair_get_history_json(sectionFilter: String): String
     private external fun putair_delete_history(uploadId: String): Int
+
+    // Built-in rclone + POSIX File Manager JNI methods (1:1 with jni_bridge.cpp)
+    private external fun putair_fm_init(configDir: String, cacheDir: String, proxyUrl: String): Boolean
+    private external fun putair_fm_get_state_json(): String
+    private external fun putair_fm_create_window(providerType: String, accountName: String, path: String): String
+    private external fun putair_fm_switch_window(windowId: String): String
+    private external fun putair_fm_close_window(windowId: String): String
+    private external fun putair_fm_select_provider(windowId: String, providerType: String): String
+    private external fun putair_fm_select_account(windowId: String, accountName: String): String
+    private external fun putair_fm_navigate(windowId: String, path: String): String
+    private external fun putair_fm_navigate_back(windowId: String): String
+    private external fun putair_fm_refresh(windowId: String): String
+    private external fun putair_fm_update_view_prefs(
+        layout: String,
+        sortField: String,
+        sortAsc: Boolean,
+        foldersFirst: Boolean,
+        showHidden: Boolean
+    ): String
+    private external fun putair_fm_set_search_query(windowId: String, query: String): String
+    private external fun putair_fm_create_remote(accountName: String, providerType: String, paramsJson: String): String
+    private external fun putair_fm_delete_remote(accountName: String): String
+    private external fun putair_fm_import_rclone_conf(confContent: String): String
+    private external fun putair_fm_export_rclone_conf(): String
+    private external fun putair_fm_create_folder(windowId: String, folderName: String): String
+    private external fun putair_fm_rename_entry(
+        windowId: String,
+        oldPath: String,
+        newName: String,
+        isDir: Boolean
+    ): String
+    private external fun putair_fm_delete_entries(windowId: String, pathsJson: String): String
+    private external fun putair_fm_start_transfer(
+        mode: String,
+        srcRemote: String,
+        srcPathsJson: String,
+        dstRemote: String,
+        dstDirPath: String
+    ): String
+    private external fun putair_fm_cancel_transfer(jobId: String): Boolean
+    private external fun putair_fm_get_public_link(windowId: String, itemPath: String): String
+    private external fun putair_fm_empty_trash(windowId: String): String
+    private external fun putair_fm_apply_proxy(proxyUrl: String): Boolean
+    private external fun putair_fm_get_providers_catalog_json(searchQuery: String, category: String): String
+    private external fun putair_fm_get_provider_schema_json(providerId: String, subProvider: String): String
+    private external fun putair_fm_config_step(
+        accountName: String,
+        providerType: String,
+        paramsJson: String,
+        state: String,
+        result: String
+    ): String
+
     private external fun putair_shutdown()
 
     /**
@@ -1682,6 +1742,204 @@ object NativeBridge {
         _blockedRequestCount.value = 0
     }
 
+    // -------------------------------------------------------------------------
+    // Built-in rclone + POSIX File Manager Coarse-Grained Native API
+    // -------------------------------------------------------------------------
+    private fun fmEmptyStateJson(): String =
+        "{\"rcloneAvailable\":false,\"activeProviderId\":\"local\"," +
+            "\"activeProviderDisplayName\":\"Local Device Storage\"," +
+            "\"activeRcloneType\":\"local\",\"activeSubProvider\":\"\",\"providerAccountCounts\":{}," +
+            "\"windows\":[],\"activeWindowId\":\"\"," +
+            "\"providers\":[],\"accountsForActiveProvider\":[],\"activeProviderAccounts\":[]," +
+            "\"allAccounts\":[],\"accounts\":[],\"entries\":[]," +
+            "\"quota\":{\"totalBytes\":0,\"usedBytes\":0,\"freeBytes\":0,\"trashedBytes\":0,\"available\":false}," +
+            "\"prefs\":{\"viewLayout\":\"detailed_list\",\"sortField\":\"name\",\"sortAsc\":true," +
+            "\"foldersFirst\":true,\"showHidden\":false,\"lastProviderType\":\"local\"," +
+            "\"lastAccountName\":\"device\",\"updatedAtMs\":0}," +
+            "\"activeTransfers\":[],\"transfers\":[],\"activeTransferCount\":0}"
+
+    fun fmInit(configDir: String, cacheDir: String, proxyUrl: String = ""): Boolean {
+        if (!isNativeLoaded) return false
+        return runCatching { putair_fm_init(configDir, cacheDir, proxyUrl) }.getOrDefault(false)
+    }
+
+    fun fmGetStateJson(): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_get_state_json() }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmCreateWindow(providerType: String = "", accountName: String = "", path: String = ""): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_create_window(providerType, accountName, path) }
+            .getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmSwitchWindow(windowId: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_switch_window(windowId) }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmCloseWindow(windowId: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_close_window(windowId) }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmSelectProvider(windowId: String, providerType: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_select_provider(windowId, providerType) }
+            .getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmSelectAccount(windowId: String, accountName: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_select_account(windowId, accountName) }
+            .getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmNavigate(windowId: String, path: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_navigate(windowId, path) }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmNavigateBack(windowId: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_navigate_back(windowId) }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmRefresh(windowId: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_refresh(windowId) }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmUpdateViewPrefs(
+        layout: String,
+        sortField: String,
+        sortAsc: Boolean,
+        foldersFirst: Boolean,
+        showHidden: Boolean
+    ): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching {
+            putair_fm_update_view_prefs(layout, sortField, sortAsc, foldersFirst, showHidden)
+        }.getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmSetSearchQuery(windowId: String, query: String): String {
+        if (!isNativeLoaded) return fmEmptyStateJson()
+        return runCatching { putair_fm_set_search_query(windowId, query) }
+            .getOrDefault(fmEmptyStateJson())
+    }
+
+    fun fmCreateRemote(accountName: String, providerType: String, paramsJson: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_create_remote(accountName, providerType, paramsJson) }
+            .getOrDefault("{\"ok\":false,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmDeleteRemote(accountName: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_delete_remote(accountName) }
+            .getOrDefault("{\"ok\":false,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmImportRcloneConf(confContent: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"imported\":[],\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_import_rclone_conf(confContent) }
+            .getOrDefault("{\"ok\":false,\"imported\":[],\"error\":\"Native call failed\"}")
+    }
+
+    fun fmExportRcloneConf(): String {
+        if (!isNativeLoaded) return ""
+        return runCatching { putair_fm_export_rclone_conf() }.getOrDefault("")
+    }
+
+    fun fmCreateFolder(windowId: String, folderName: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_create_folder(windowId, folderName) }
+            .getOrDefault("{\"ok\":false,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmRenameEntry(windowId: String, oldPath: String, newName: String, isDir: Boolean): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_rename_entry(windowId, oldPath, newName, isDir) }
+            .getOrDefault("{\"ok\":false,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmDeleteEntries(windowId: String, pathsJson: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"deleted\":0,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_delete_entries(windowId, pathsJson) }
+            .getOrDefault("{\"ok\":false,\"deleted\":0,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmStartTransfer(
+        mode: String,
+        srcRemote: String,
+        srcPathsJson: String,
+        dstRemote: String,
+        dstDirPath: String
+    ): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"jobId\":\"\",\"error\":\"Native library not loaded\"}"
+        val result = runCatching {
+            putair_fm_start_transfer(mode, srcRemote, srcPathsJson, dstRemote, dstDirPath)
+        }.getOrDefault("{\"ok\":false,\"jobId\":\"\",\"error\":\"Native call failed\"}")
+        val ok = runCatching { JSONObject(result).optBoolean("ok", false) }.getOrDefault(false)
+        if (ok) {
+            appContext?.let { ctx -> UploadForegroundService.ensureRunning(ctx) }
+        }
+        return result
+    }
+
+    fun fmCancelTransfer(jobId: String): Boolean {
+        if (!isNativeLoaded) return false
+        return runCatching { putair_fm_cancel_transfer(jobId) }.getOrDefault(false)
+    }
+
+    fun fmGetPublicLink(windowId: String, itemPath: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"url\":\"\",\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_get_public_link(windowId, itemPath) }
+            .getOrDefault("{\"ok\":false,\"url\":\"\",\"error\":\"Native call failed\"}")
+    }
+
+    fun fmEmptyTrash(windowId: String): String {
+        if (!isNativeLoaded) return "{\"ok\":false,\"error\":\"Native library not loaded\"}"
+        return runCatching { putair_fm_empty_trash(windowId) }
+            .getOrDefault("{\"ok\":false,\"error\":\"Native call failed\"}")
+    }
+
+    fun fmApplyProxy(proxyUrl: String): Boolean {
+        if (!isNativeLoaded) return false
+        return runCatching { putair_fm_apply_proxy(proxyUrl) }.getOrDefault(false)
+    }
+
+    fun fmGetProvidersCatalogJson(searchQuery: String = "", category: String = ""): String {
+        if (!isNativeLoaded) return "[]"
+        return runCatching { putair_fm_get_providers_catalog_json(searchQuery, category) }
+            .getOrDefault("[]")
+    }
+
+    fun fmGetProviderSchemaJson(providerId: String, subProvider: String = ""): String {
+        if (!isNativeLoaded) return "{\"fields\":[],\"subProviders\":[]}"
+        return runCatching { putair_fm_get_provider_schema_json(providerId, subProvider) }
+            .getOrDefault("{\"fields\":[],\"subProviders\":[]}")
+    }
+
+    fun fmConfigStep(
+        accountName: String,
+        providerType: String,
+        paramsJson: String,
+        state: String = "",
+        result: String = ""
+    ): String {
+        if (!isNativeLoaded) {
+            return "{\"ok\":false,\"done\":false,\"state\":\"\",\"error\":\"Native library not loaded\",\"option\":null}"
+        }
+        return runCatching {
+            putair_fm_config_step(accountName, providerType, paramsJson, state, result)
+        }.getOrDefault(
+            "{\"ok\":false,\"done\":false,\"state\":\"\",\"error\":\"Native call failed\",\"option\":null}"
+        )
+    }
+
     fun shutdown() {
         webviewJsHeartbeats.clear()
         _webUploadActiveCount.value = 0
@@ -1921,6 +2179,15 @@ object NativeBridge {
                     }
                 }
                 scope.launch { refreshHistoryFromNative() }
+            }
+
+            "fm_state_changed" -> {
+                _fmStateVersion.update { it + 1L }
+                _fmEvents.tryEmit(eventJson)
+                val activeFmTransfers = obj.optInt("activeTransferCount", 0)
+                if (activeFmTransfers > 0) {
+                    appContext?.let { ctx -> UploadForegroundService.ensureRunning(ctx) }
+                }
             }
         }
     }

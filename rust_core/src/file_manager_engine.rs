@@ -1,0 +1,2378 @@
+use crate::file_manager_db::{
+    sanitize_sort_field, sanitize_view_layout, FileManagerDb, FmPrefs, FmTransferRecord,
+    FmWindowRecord,
+};
+use crate::history_db::HistoryDb;
+use crate::rclone_bridge::{
+    self, EntryProperties, FileEntry, ProviderInfo, QuotaInfo, RemoteAccount, DEFAULT_LOCAL_ROOT,
+    LOCAL_ACCOUNT_NAME, LOCAL_PROVIDER_ID,
+};
+use crate::rclone_providers;
+use crate::upload_engine::{
+    EventEmitFn, TelemetrySetActiveFlagsFn, TorConfig, UploadEngine,
+};
+use once_cell::sync::OnceCell;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Handle;
+use uuid::Uuid;
+
+static FM_SINGLETON: OnceCell<Arc<FileManagerEngine>> = OnceCell::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileWindowState {
+    pub window_id: String,
+    pub provider_type: String,
+    pub account_name: String,
+    pub current_path: String,
+    pub back_stack: Vec<String>,
+    pub forward_stack: Vec<String>,
+    #[serde(skip)]
+    pub raw_entries: Vec<FileEntry>,
+    pub entries: Vec<FileEntry>,
+    pub quota: QuotaInfo,
+    pub search_query: String,
+    pub is_loading: bool,
+    pub needs_account_setup: bool,
+    pub error_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferItemSpec {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+}
+
+struct FmInternalState {
+    prefs: FmPrefs,
+    providers: Vec<ProviderInfo>,
+    accounts: Vec<RemoteAccount>,
+    windows: Vec<FileWindowState>,
+    active_window_id: String,
+    transfers: Vec<FmTransferRecord>,
+    last_account_per_provider: HashMap<String, String>,
+}
+
+pub struct FileManagerEngine {
+    db: Arc<FileManagerDb>,
+    runtime: Handle,
+    uploader: Arc<UploadEngine>,
+    tor_cfg: Arc<RwLock<TorConfig>>,
+    emit_event: EventEmitFn,
+    telemetry_set_active_flags_cb: TelemetrySetActiveFlagsFn,
+    config_path: RwLock<String>,
+    cache_dir: RwLock<String>,
+    state: Arc<RwLock<FmInternalState>>,
+    watcher_running: Arc<AtomicBool>,
+    active_count_atomic: AtomicU32,
+    last_completed_name: RwLock<String>,
+}
+
+impl FileManagerEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db_path: &str,
+        runtime: Handle,
+        uploader: Arc<UploadEngine>,
+        tor_cfg: Arc<RwLock<TorConfig>>,
+        emit_event: EventEmitFn,
+        telemetry_set_active_flags_cb: TelemetrySetActiveFlagsFn,
+    ) -> Result<Arc<Self>, String> {
+        let db = Arc::new(
+            FileManagerDb::open(db_path)
+                .map_err(|e| format!("FileManagerDb SQLite WAL init failed: {}", e))?,
+        );
+
+        let base_dir = Path::new(db_path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        let config_path = base_dir
+            .join("rclone.conf")
+            .to_string_lossy()
+            .into_owned();
+        let cache_dir = base_dir
+            .join("rclone_cache")
+            .to_string_lossy()
+            .into_owned();
+
+        let prefs = db.load_prefs();
+        let saved_windows = db.load_windows();
+        let saved_transfers = db.list_transfers(100);
+
+        let mut last_account_per_provider = HashMap::new();
+        last_account_per_provider.insert(
+            LOCAL_PROVIDER_ID.to_string(),
+            LOCAL_ACCOUNT_NAME.to_string(),
+        );
+        if !prefs.last_provider_type.is_empty() && !prefs.last_account_name.is_empty() {
+            last_account_per_provider.insert(
+                prefs.last_provider_type.clone(),
+                prefs.last_account_name.clone(),
+            );
+        }
+
+        let mut windows: Vec<FileWindowState> = saved_windows
+            .into_iter()
+            .map(|w| {
+                let ptype = if w.provider_type.trim().is_empty() {
+                    LOCAL_PROVIDER_ID.to_string()
+                } else {
+                    w.provider_type
+                };
+                let acct = if ptype == LOCAL_PROVIDER_ID {
+                    LOCAL_ACCOUNT_NAME.to_string()
+                } else {
+                    w.account_name
+                };
+                let path = if ptype == LOCAL_PROVIDER_ID && w.current_path.trim().is_empty() {
+                    DEFAULT_LOCAL_ROOT.to_string()
+                } else {
+                    w.current_path
+                };
+                FileWindowState {
+                    window_id: w.window_id,
+                    provider_type: ptype,
+                    account_name: acct,
+                    current_path: path,
+                    back_stack: Vec::new(),
+                    forward_stack: Vec::new(),
+                    raw_entries: Vec::new(),
+                    entries: Vec::new(),
+                    quota: QuotaInfo::default(),
+                    search_query: String::new(),
+                    is_loading: false,
+                    needs_account_setup: false,
+                    error_message: String::new(),
+                }
+            })
+            .collect();
+
+        if windows.is_empty() {
+            let default_window = Self::make_default_window(&prefs);
+            windows.push(default_window);
+        }
+
+        let active_window_id = windows
+            .first()
+            .map(|w| w.window_id.clone())
+            .unwrap_or_else(|| format!("fmw_{}", Uuid::new_v4()));
+
+        let initial_accounts = vec![RemoteAccount {
+            name: LOCAL_ACCOUNT_NAME.to_string(),
+            provider_type: LOCAL_PROVIDER_ID.to_string(),
+            root_path: DEFAULT_LOCAL_ROOT.to_string(),
+            sub_provider: String::new(),
+        }];
+        let initial_providers = rclone_providers::build_provider_info_list();
+
+        let engine = Arc::new(Self {
+            db,
+            runtime,
+            uploader,
+            tor_cfg,
+            emit_event,
+            telemetry_set_active_flags_cb,
+            config_path: RwLock::new(config_path),
+            cache_dir: RwLock::new(cache_dir),
+            state: Arc::new(RwLock::new(FmInternalState {
+                prefs,
+                providers: initial_providers,
+                accounts: initial_accounts,
+                windows,
+                active_window_id,
+                transfers: saved_transfers,
+                last_account_per_provider,
+            })),
+            watcher_running: Arc::new(AtomicBool::new(false)),
+            active_count_atomic: AtomicU32::new(0),
+            last_completed_name: RwLock::new(String::new()),
+        });
+
+        let _ = FM_SINGLETON.set(Arc::clone(&engine));
+        engine.persist_windows_locked_safe();
+
+        // Bootstrap librclone + providers + accounts asynchronously so native init never stalls
+        let eng_boot = Arc::clone(&engine);
+        engine.runtime.spawn(async move {
+            eng_boot.bootstrap_async().await;
+        });
+
+        Ok(engine)
+    }
+
+    pub fn global() -> Option<Arc<Self>> {
+        FM_SINGLETON.get().cloned()
+    }
+
+    fn make_default_window(prefs: &FmPrefs) -> FileWindowState {
+        let is_local = prefs.last_provider_type.trim().is_empty()
+            || prefs.last_provider_type == LOCAL_PROVIDER_ID;
+        FileWindowState {
+            window_id: format!("fmw_{}", Uuid::new_v4()),
+            provider_type: if is_local {
+                LOCAL_PROVIDER_ID.to_string()
+            } else {
+                prefs.last_provider_type.clone()
+            },
+            account_name: if is_local {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                prefs.last_account_name.clone()
+            },
+            current_path: if is_local {
+                DEFAULT_LOCAL_ROOT.to_string()
+            } else {
+                String::new()
+            },
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            raw_entries: Vec::new(),
+            entries: Vec::new(),
+            quota: QuotaInfo::default(),
+            search_query: String::new(),
+            is_loading: false,
+            needs_account_setup: false,
+            error_message: String::new(),
+        }
+    }
+
+    async fn bootstrap_async(self: &Arc<Self>) {
+        let proxy_url = self.current_tor_proxy_url();
+        let cfg = self.config_path.read().clone();
+        let cache = self.cache_dir.read().clone();
+        let proxy_clone = proxy_url.clone();
+
+        let _ = tokio::task::spawn_blocking(move || {
+            rclone_bridge::init_rclone(&cfg, &cache, proxy_clone.as_deref())
+        })
+        .await;
+
+        self.refresh_catalog_async().await;
+
+        let active_id = self.state.read().active_window_id.clone();
+        self.refresh_window_async(&active_id).await;
+    }
+
+    /// Explicitly initializes/re-initializes rclone paths & proxy from `fmInit(configDir, cacheDir, proxyUrl)`.
+    pub fn init_with_dirs(
+        self: &Arc<Self>,
+        config_dir: &str,
+        cache_dir: &str,
+        proxy_url: &str,
+    ) -> bool {
+        let cfg_trimmed = config_dir.trim();
+        let cache_trimmed = cache_dir.trim();
+        let proxy_trimmed = proxy_url.trim();
+
+        let resolved_conf = if cfg_trimmed.is_empty() {
+            self.config_path.read().clone()
+        } else if cfg_trimmed.ends_with(".conf") {
+            cfg_trimmed.to_string()
+        } else {
+            Path::new(cfg_trimmed)
+                .join("rclone.conf")
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let resolved_cache = if cache_trimmed.is_empty() {
+            self.cache_dir.read().clone()
+        } else {
+            cache_trimmed.to_string()
+        };
+
+        *self.config_path.write() = resolved_conf.clone();
+        *self.cache_dir.write() = resolved_cache.clone();
+
+        let effective_proxy = if !proxy_trimmed.is_empty() {
+            Some(proxy_trimmed.to_string())
+        } else {
+            self.current_tor_proxy_url()
+        };
+
+        let _rclone_ok = rclone_bridge::init_rclone(
+            &resolved_conf,
+            &resolved_cache,
+            effective_proxy.as_deref(),
+        );
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            eng.refresh_catalog_async().await;
+            let active_id = eng.state.read().active_window_id.clone();
+            eng.refresh_window_async(&active_id).await;
+        });
+
+        true
+    }
+
+    /// Forwards live Tor/Orbot SOCKS5 proxy changes to rclone synchronously/asynchronously.
+    pub fn apply_proxy_url(self: &Arc<Self>, proxy_url: &str) -> bool {
+        let trimmed = proxy_url.trim().to_string();
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let opt = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.as_str())
+            };
+            let _ = rclone_bridge::set_proxy_url(opt).await;
+            eng.emit_fm_state_event("proxy_updated");
+        });
+        true
+    }
+
+    fn current_tor_proxy_url(&self) -> Option<String> {
+        let cfg = self.tor_cfg.read();
+        if cfg.enabled && !cfg.socks_host.trim().is_empty() && cfg.socks_port > 0 {
+            Some(format!("socks5h://{}:{}", cfg.socks_host.trim(), cfg.socks_port))
+        } else {
+            None
+        }
+    }
+
+    pub fn sync_proxy_from_tor(self: &Arc<Self>) {
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let proxy = eng.current_tor_proxy_url();
+            let _ = rclone_bridge::set_proxy_url(proxy.as_deref()).await;
+        });
+    }
+
+    pub async fn refresh_catalog_async(self: &Arc<Self>) {
+        let (providers_res, accounts_res) = tokio::join!(
+            rclone_bridge::list_providers(),
+            rclone_bridge::list_remotes_with_types()
+        );
+
+        {
+            let mut st = self.state.write();
+            if let Ok(provs) = providers_res {
+                st.providers = provs;
+            }
+            if let Ok(accts) = accounts_res {
+                st.accounts = accts;
+                // Reconcile any window whose account no longer exists
+                let available_accts = st.accounts.clone();
+                for win in &mut st.windows {
+                    if win.provider_type == LOCAL_PROVIDER_ID {
+                        win.account_name = LOCAL_ACCOUNT_NAME.to_string();
+                        win.needs_account_setup = false;
+                        continue;
+                    }
+                    let acct_exists = available_accts.iter().any(|a| {
+                        Self::account_matches_provider(a, &win.provider_type)
+                            && a.name == win.account_name
+                    });
+                    if !acct_exists {
+                        if let Some(first) = available_accts
+                            .iter()
+                            .find(|a| Self::account_matches_provider(a, &win.provider_type))
+                        {
+                            win.account_name = first.name.clone();
+                            win.current_path.clear();
+                            win.needs_account_setup = false;
+                        } else {
+                            win.account_name.clear();
+                            win.needs_account_setup = true;
+                        }
+                    } else {
+                        win.needs_account_setup = false;
+                    }
+                }
+            }
+        }
+
+        self.emit_fm_state_event("catalog_updated");
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Window Management
+    // -------------------------------------------------------------------------
+
+    pub fn create_window(
+        self: &Arc<Self>,
+        provider_type: Option<&str>,
+        account_name: Option<&str>,
+        initial_path: Option<&str>,
+    ) -> String {
+        let new_id = format!("fmw_{}", Uuid::new_v4());
+        {
+            let mut st = self.state.write();
+            let active_clone = st
+                .windows
+                .iter()
+                .find(|w| w.window_id == st.active_window_id)
+                .cloned();
+
+            let resolved_provider = provider_type
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| active_clone.as_ref().map(|w| w.provider_type.clone()))
+                .unwrap_or_else(|| LOCAL_PROVIDER_ID.to_string());
+
+            let (resolved_account, needs_setup) = if resolved_provider == LOCAL_PROVIDER_ID {
+                (LOCAL_ACCOUNT_NAME.to_string(), false)
+            } else if let Some(acct) = account_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                (acct.to_string(), false)
+            } else if let Some(ref act) = active_clone {
+                if act.provider_type == resolved_provider && !act.account_name.is_empty() {
+                    (act.account_name.clone(), false)
+                } else {
+                    Self::pick_account_for_provider_locked(&st, &resolved_provider)
+                }
+            } else {
+                Self::pick_account_for_provider_locked(&st, &resolved_provider)
+            };
+
+            let resolved_path = initial_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if resolved_provider == LOCAL_PROVIDER_ID {
+                        active_clone
+                            .as_ref()
+                            .filter(|w| w.provider_type == LOCAL_PROVIDER_ID)
+                            .map(|w| w.current_path.clone())
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| DEFAULT_LOCAL_ROOT.to_string())
+                    } else {
+                        String::new()
+                    }
+                });
+
+            st.windows.push(FileWindowState {
+                window_id: new_id.clone(),
+                provider_type: resolved_provider,
+                account_name: resolved_account,
+                current_path: resolved_path,
+                back_stack: Vec::new(),
+                forward_stack: Vec::new(),
+                raw_entries: Vec::new(),
+                entries: Vec::new(),
+                quota: QuotaInfo::default(),
+                search_query: String::new(),
+                is_loading: !needs_setup,
+                needs_account_setup: needs_setup,
+                error_message: String::new(),
+            });
+            st.active_window_id = new_id.clone();
+        }
+
+        self.persist_windows_locked_safe();
+        self.emit_fm_state_event("window_created");
+
+        let eng = Arc::clone(self);
+        let wid = new_id.clone();
+        self.runtime.spawn(async move {
+            eng.refresh_window_async(&wid).await;
+        });
+
+        new_id
+    }
+
+    pub fn switch_window(self: &Arc<Self>, window_id: &str) -> bool {
+        let mut should_refresh = false;
+        let wid = window_id.trim().to_string();
+        {
+            let mut st = self.state.write();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return false;
+            };
+            st.active_window_id = wid.clone();
+            if win.entries.is_empty() && !win.is_loading && !win.needs_account_setup {
+                should_refresh = true;
+            }
+            st.prefs.last_provider_type = win.provider_type.clone();
+            st.prefs.last_account_name = win.account_name.clone();
+            let _ = self.db.save_prefs(&st.prefs);
+        }
+
+        self.emit_fm_state_event("window_switched");
+
+        if should_refresh {
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
+        true
+    }
+
+    pub fn close_window(self: &Arc<Self>, window_id: &str) -> bool {
+        let wid = window_id.trim();
+        {
+            let mut st = self.state.write();
+            if st.windows.len() <= 1 {
+                // Always keep at least 1 window open
+                return false;
+            }
+            let Some(idx) = st.windows.iter().position(|w| w.window_id == wid) else {
+                return false;
+            };
+            st.windows.remove(idx);
+            if st.active_window_id == wid {
+                let next_idx = idx.min(st.windows.len().saturating_sub(1));
+                if let Some(next_win) = st.windows.get(next_idx) {
+                    st.active_window_id = next_win.window_id.clone();
+                }
+            }
+        }
+
+        self.persist_windows_locked_safe();
+        self.emit_fm_state_event("window_closed");
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Two-Sided Top-Bar Switching Logic (Right: Provider, Left: Account)
+    // -------------------------------------------------------------------------
+
+    fn account_matches_provider(acct: &RemoteAccount, provider_id: &str) -> bool {
+        let (rclone_type, sub_provider) = rclone_providers::resolve_provider_shortcut(provider_id);
+        if !acct.provider_type.eq_ignore_ascii_case(&rclone_type) {
+            return false;
+        }
+        if sub_provider.is_empty() {
+            true
+        } else if acct.sub_provider.is_empty() {
+            // Legacy remotes without explicit provider/vendor key still match generic S3/WebDAV
+            false
+        } else {
+            acct.sub_provider.eq_ignore_ascii_case(&sub_provider)
+        }
+    }
+
+    fn compute_provider_account_counts_locked(st: &FmInternalState) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for acct in &st.accounts {
+            let base = rclone_providers::normalize_rclone_type(&acct.provider_type);
+            *counts.entry(base.clone()).or_insert(0) += 1;
+            if !acct.sub_provider.is_empty() {
+                let sub_key = format!("{}:{}", base, acct.sub_provider);
+                *counts.entry(sub_key).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn pick_account_for_provider_locked(
+        st: &FmInternalState,
+        provider_type: &str,
+    ) -> (String, bool) {
+        let (base_type, _sub) = rclone_providers::resolve_provider_shortcut(provider_type);
+        if base_type == LOCAL_PROVIDER_ID {
+            return (LOCAL_ACCOUNT_NAME.to_string(), false);
+        }
+        let matching: Vec<&RemoteAccount> = st
+            .accounts
+            .iter()
+            .filter(|a| Self::account_matches_provider(a, provider_type))
+            .collect();
+        if matching.is_empty() {
+            return (String::new(), true);
+        }
+        if let Some(last) = st
+            .last_account_per_provider
+            .get(provider_type)
+            .or_else(|| st.last_account_per_provider.get(&base_type))
+        {
+            if matching.iter().any(|a| a.name == *last) {
+                return (last.clone(), false);
+            }
+        }
+        match matching.first() {
+            Some(first) => (first.name.clone(), false),
+            None => (String::new(), true),
+        }
+    }
+
+    /// Right-Side Provider Switcher: switches `window_id` to ANY provider from the full rclone
+    /// catalog (including S3/WebDAV sub-provider shortcuts such as `"s3:Cloudflare"` or
+    /// `"webdav:nextcloud"`), auto-selecting the last-used or first matching account, or
+    /// setting `needsAccountSetup: true` when 0 accounts exist for that provider.
+    pub fn select_provider(
+        self: &Arc<Self>,
+        window_id: &str,
+        provider_type: &str,
+    ) -> Value {
+        let raw_ptype = provider_type.trim();
+        let (rclone_type, sub_provider) = rclone_providers::resolve_provider_shortcut(raw_ptype);
+        let ptype = if sub_provider.is_empty() {
+            rclone_type.clone()
+        } else {
+            format!("{}:{}", rclone_type, sub_provider)
+        };
+        let target_wid = self.resolve_window_id(window_id);
+
+        let (selected_account, needs_setup, accounts_for_provider) = {
+            let mut st = self.state.write();
+            let (acct, needs) = Self::pick_account_for_provider_locked(&st, &ptype);
+            let accts: Vec<RemoteAccount> = st
+                .accounts
+                .iter()
+                .filter(|a| Self::account_matches_provider(a, &ptype))
+                .cloned()
+                .collect();
+
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == target_wid) {
+                win.provider_type = ptype.clone();
+                win.account_name = acct.clone();
+                win.current_path = if rclone_type == LOCAL_PROVIDER_ID {
+                    DEFAULT_LOCAL_ROOT.to_string()
+                } else {
+                    String::new()
+                };
+                win.back_stack.clear();
+                win.forward_stack.clear();
+                win.search_query.clear();
+                win.raw_entries.clear();
+                win.entries.clear();
+                win.quota = QuotaInfo::default();
+                win.needs_account_setup = needs;
+                win.is_loading = !needs;
+                win.error_message.clear();
+            }
+
+            st.prefs.last_provider_type = ptype.clone();
+            if !acct.is_empty() {
+                st.prefs.last_account_name = acct.clone();
+                st.last_account_per_provider.insert(ptype.clone(), acct.clone());
+                st.last_account_per_provider.insert(rclone_type.clone(), acct.clone());
+            }
+            let _ = self.db.save_prefs(&st.prefs);
+            (acct, needs, accts)
+        };
+
+        self.persist_windows_locked_safe();
+        self.emit_fm_state_event("provider_selected");
+
+        if !needs_setup {
+            let eng = Arc::clone(self);
+            let wid = target_wid.clone();
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
+
+        json!({
+            "windowId": target_wid,
+            "providerType": ptype,
+            "rcloneType": rclone_type,
+            "subProvider": sub_provider,
+            "displayName": rclone_providers::display_name_for_provider(&ptype),
+            "selectedAccount": selected_account,
+            "needsAccountSetup": needs_setup,
+            "accountsForProvider": accounts_for_provider
+        })
+    }
+
+    /// Left-Side Account Switcher: switches `window_id` to a specific configured account
+    /// (supporting unlimited accounts per provider) and loads its root immediately.
+    pub fn select_account(
+        self: &Arc<Self>,
+        window_id: &str,
+        account_name: &str,
+    ) -> Result<Value, String> {
+        let acct_name = account_name.trim().to_string();
+        if acct_name.is_empty() {
+            return Err("Account name cannot be empty".to_string());
+        }
+        let target_wid = self.resolve_window_id(window_id);
+
+        let resolved_provider = {
+            let mut st = self.state.write();
+            let Some(found) = st.accounts.iter().find(|a| a.name == acct_name).cloned() else {
+                return Err(format!("Account '{}' is not configured", acct_name));
+            };
+
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == target_wid) {
+                win.provider_type = found.provider_type.clone();
+                win.account_name = found.name.clone();
+                win.current_path = found.root_path.clone();
+                win.back_stack.clear();
+                win.forward_stack.clear();
+                win.search_query.clear();
+                win.raw_entries.clear();
+                win.entries.clear();
+                win.quota = QuotaInfo::default();
+                win.needs_account_setup = false;
+                win.is_loading = true;
+                win.error_message.clear();
+            }
+
+            st.last_account_per_provider
+                .insert(found.provider_type.clone(), found.name.clone());
+            st.prefs.last_provider_type = found.provider_type.clone();
+            st.prefs.last_account_name = found.name.clone();
+            let _ = self.db.save_prefs(&st.prefs);
+            found.provider_type
+        };
+
+        self.persist_windows_locked_safe();
+        self.emit_fm_state_event("account_selected");
+
+        let eng = Arc::clone(self);
+        let wid = target_wid.clone();
+        self.runtime.spawn(async move {
+            eng.refresh_window_async(&wid).await;
+        });
+
+        Ok(json!({
+            "windowId": target_wid,
+            "providerType": resolved_provider,
+            "accountName": acct_name
+        }))
+    }
+
+    pub fn get_accounts_for_provider(&self, provider_type: &str) -> Vec<RemoteAccount> {
+        let ptype = provider_type.trim();
+        self.state
+            .read()
+            .accounts
+            .iter()
+            .filter(|a| Self::account_matches_provider(a, ptype))
+            .cloned()
+            .collect()
+    }
+
+    /// Native query & filter over 100% of rclone providers + S3/WebDAV sub-providers
+    /// for the Top-Bar Right-Side List View.
+    pub fn query_providers_catalog_json(&self, search_query: &str, category: &str) -> String {
+        let counts = {
+            let st = self.state.read();
+            Self::compute_provider_account_counts_locked(&st)
+        };
+        rclone_providers::query_providers_json(
+            search_query,
+            category,
+            &counts,
+            rclone_bridge::is_rclone_available(),
+        )
+    }
+
+    /// Returns the exact setup option schema filtered by `sub_provider` (e.g. Cloudflare R2).
+    pub fn get_provider_schema_json(&self, provider_id: &str, sub_provider: &str) -> String {
+        rclone_providers::get_provider_schema_json(
+            provider_id,
+            sub_provider,
+            rclone_bridge::is_rclone_available(),
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Account CRUD, Interactive Config State-Machine & rclone.conf Import/Export
+    // -------------------------------------------------------------------------
+
+    pub async fn create_account(
+        self: &Arc<Self>,
+        name: &str,
+        provider_type: &str,
+        params_json: &str,
+        window_id: Option<&str>,
+    ) -> Result<Value, String> {
+        rclone_bridge::create_remote(name, provider_type, params_json).await?;
+        self.refresh_catalog_async().await;
+        let wid = window_id
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.state.read().active_window_id.clone());
+        self.select_account(&wid, name)
+    }
+
+    /// Runs one step of rclone's `config/create` non-interactive state machine.
+    /// Automatically refreshes the provider/account catalog and selects the new remote when `done == true`.
+    pub async fn config_step(
+        self: &Arc<Self>,
+        account_name: &str,
+        provider_type: &str,
+        params_json: &str,
+        state: &str,
+        result: &str,
+    ) -> Value {
+        let step_val = rclone_bridge::config_step(
+            account_name,
+            provider_type,
+            params_json,
+            state,
+            result,
+        )
+        .await;
+
+        let is_done = step_val.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_ok = step_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_ok && is_done {
+            self.refresh_catalog_async().await;
+            let active_wid = self.state.read().active_window_id.clone();
+            let _ = self.select_account(&active_wid, account_name.trim());
+        }
+        step_val
+    }
+
+    pub async fn update_account(
+        self: &Arc<Self>,
+        name: &str,
+        params_json: &str,
+    ) -> Result<Value, String> {
+        let res = rclone_bridge::update_remote(name, params_json).await?;
+        self.refresh_catalog_async().await;
+        Ok(res)
+    }
+
+    pub async fn delete_account(self: &Arc<Self>, name: &str) -> Result<Value, String> {
+        let res = rclone_bridge::delete_remote(name).await?;
+        self.refresh_catalog_async().await;
+        self.persist_windows_locked_safe();
+        Ok(res)
+    }
+
+    pub async fn import_rclone_conf(
+        self: &Arc<Self>,
+        raw_conf_text: &str,
+    ) -> Result<Vec<String>, String> {
+        let imported = rclone_bridge::import_rclone_conf(raw_conf_text).await?;
+        self.refresh_catalog_async().await;
+        Ok(imported)
+    }
+
+    pub async fn export_rclone_conf(&self) -> Result<String, String> {
+        rclone_bridge::export_rclone_conf().await
+    }
+
+    // -------------------------------------------------------------------------
+    // Navigation, Directory Listing, Search, Sort & Preferences
+    // -------------------------------------------------------------------------
+
+    fn resolve_window_id(&self, window_id: &str) -> String {
+        let trimmed = window_id.trim();
+        let st = self.state.read();
+        if !trimmed.is_empty() && st.windows.iter().any(|w| w.window_id == trimmed) {
+            return trimmed.to_string();
+        }
+        st.active_window_id.clone()
+    }
+
+    pub fn navigate_to(self: &Arc<Self>, window_id: &str, path: &str) {
+        let wid = self.resolve_window_id(window_id);
+        let next_path = path.trim().to_string();
+        {
+            let mut st = self.state.write();
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
+                if win.current_path != next_path {
+                    win.back_stack.push(win.current_path.clone());
+                    if win.back_stack.len() > 64 {
+                        win.back_stack.remove(0);
+                    }
+                    win.forward_stack.clear();
+                    win.current_path = next_path;
+                }
+                win.search_query.clear();
+                win.is_loading = true;
+                win.error_message.clear();
+            }
+        }
+        self.persist_windows_locked_safe();
+        self.emit_fm_state_event("navigated");
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            eng.refresh_window_async(&wid).await;
+        });
+    }
+
+    pub fn navigate_up(self: &Arc<Self>, window_id: &str) -> bool {
+        let wid = self.resolve_window_id(window_id);
+        let parent_opt = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return false;
+            };
+            compute_parent_path(&win.provider_type, &win.current_path)
+        };
+        match parent_opt {
+            Some(parent) => {
+                self.navigate_to(&wid, &parent);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn navigate_back(self: &Arc<Self>, window_id: &str) -> bool {
+        let wid = self.resolve_window_id(window_id);
+        let moved = {
+            let mut st = self.state.write();
+            let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) else {
+                return false;
+            };
+            let Some(prev) = win.back_stack.pop() else {
+                return false;
+            };
+            win.forward_stack.push(win.current_path.clone());
+            win.current_path = prev;
+            win.search_query.clear();
+            win.is_loading = true;
+            win.error_message.clear();
+            true
+        };
+        if moved {
+            self.persist_windows_locked_safe();
+            self.emit_fm_state_event("navigated_back");
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
+        moved
+    }
+
+    pub fn navigate_forward(self: &Arc<Self>, window_id: &str) -> bool {
+        let wid = self.resolve_window_id(window_id);
+        let moved = {
+            let mut st = self.state.write();
+            let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) else {
+                return false;
+            };
+            let Some(next) = win.forward_stack.pop() else {
+                return false;
+            };
+            win.back_stack.push(win.current_path.clone());
+            win.current_path = next;
+            win.search_query.clear();
+            win.is_loading = true;
+            win.error_message.clear();
+            true
+        };
+        if moved {
+            self.persist_windows_locked_safe();
+            self.emit_fm_state_event("navigated_forward");
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
+        moved
+    }
+
+    pub fn refresh_window(self: &Arc<Self>, window_id: &str) {
+        let wid = self.resolve_window_id(window_id);
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            eng.refresh_window_async(&wid).await;
+        });
+    }
+
+    pub async fn refresh_window_async(self: &Arc<Self>, window_id: &str) {
+        let (provider_type, account_name, current_path, search_query, needs_setup) = {
+            let mut st = self.state.write();
+            let Some(win) = st.windows.iter_mut().find(|w| w.window_id == window_id) else {
+                return;
+            };
+            if win.needs_account_setup {
+                win.is_loading = false;
+                return;
+            }
+            win.is_loading = true;
+            win.error_message.clear();
+            (
+                win.provider_type.clone(),
+                win.account_name.clone(),
+                win.current_path.clone(),
+                win.search_query.clone(),
+                win.needs_account_setup,
+            )
+        };
+        if needs_setup {
+            return;
+        }
+        self.emit_fm_state_event("loading");
+
+        let remote_target = if provider_type == LOCAL_PROVIDER_ID {
+            LOCAL_ACCOUNT_NAME.to_string()
+        } else {
+            account_name.clone()
+        };
+
+        let local_quota_path = if provider_type == LOCAL_PROVIDER_ID {
+            Some(current_path.as_str())
+        } else {
+            None
+        };
+
+        let list_fut = async {
+            if search_query.trim().is_empty() {
+                rclone_bridge::list_dir(&remote_target, &current_path).await
+            } else {
+                rclone_bridge::search_remote(&remote_target, &current_path, &search_query).await
+            }
+        };
+        let quota_fut = rclone_bridge::about_quota(&remote_target, local_quota_path);
+
+        let (list_res, quota_res) = tokio::join!(list_fut, quota_fut);
+
+        {
+            let mut st = self.state.write();
+            let prefs = st.prefs.clone();
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == window_id) {
+                // Ignore stale responses if user already switched away
+                if win.provider_type == provider_type
+                    && win.account_name == account_name
+                    && win.current_path == current_path
+                {
+                    win.is_loading = false;
+                    if let Ok(q) = quota_res {
+                        win.quota = q;
+                    }
+                    match list_res {
+                        Ok(raw) => {
+                            win.entries =
+                                apply_sort_and_filter(&raw, &prefs, &win.search_query);
+                            win.raw_entries = raw;
+                            win.error_message.clear();
+                        }
+                        Err(e) => {
+                            win.error_message = e;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.emit_fm_state_event("entries_loaded");
+    }
+
+    pub fn set_search_query(
+        self: &Arc<Self>,
+        window_id: &str,
+        query: &str,
+        deep_remote_search: bool,
+    ) {
+        let wid = self.resolve_window_id(window_id);
+        let q = query.trim().to_string();
+        {
+            let mut st = self.state.write();
+            let prefs = st.prefs.clone();
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
+                win.search_query = q.clone();
+                if !deep_remote_search {
+                    win.entries = apply_sort_and_filter(&win.raw_entries, &prefs, &q);
+                } else {
+                    win.is_loading = true;
+                }
+            }
+        }
+        self.emit_fm_state_event("search_updated");
+
+        if deep_remote_search || q.is_empty() {
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
+    }
+
+    pub fn update_view_prefs(
+        self: &Arc<Self>,
+        view_layout: Option<&str>,
+        sort_field: Option<&str>,
+        sort_asc: Option<bool>,
+        folders_first: Option<bool>,
+        show_hidden: Option<bool>,
+    ) -> FmPrefs {
+        let updated = {
+            let mut st = self.state.write();
+            if let Some(vl) = view_layout {
+                st.prefs.view_layout = sanitize_view_layout(vl).to_string();
+            }
+            if let Some(sf) = sort_field {
+                st.prefs.sort_field = sanitize_sort_field(sf).to_string();
+            }
+            if let Some(asc) = sort_asc {
+                st.prefs.sort_asc = asc;
+            }
+            if let Some(ff) = folders_first {
+                st.prefs.folders_first = ff;
+            }
+            if let Some(sh) = show_hidden {
+                st.prefs.show_hidden = sh;
+            }
+            st.prefs.updated_at_ms = HistoryDb::now_ms();
+            let prefs_snap = st.prefs.clone();
+            let _ = self.db.save_prefs(&prefs_snap);
+
+            for win in &mut st.windows {
+                win.entries =
+                    apply_sort_and_filter(&win.raw_entries, &prefs_snap, &win.search_query);
+            }
+            prefs_snap
+        };
+
+        self.emit_fm_state_event("prefs_updated");
+        updated
+    }
+
+    // -------------------------------------------------------------------------
+    // File Operations (mkdir, rename, delete, share link, properties, trash)
+    // -------------------------------------------------------------------------
+
+    pub async fn mkdir_in_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        folder_name: &str,
+    ) -> Result<(), String> {
+        let wid = self.resolve_window_id(window_id);
+        let clean_name = folder_name.trim().trim_matches('/');
+        if clean_name.is_empty() {
+            return Err("Folder name cannot be empty".to_string());
+        }
+        let (remote, target_path) = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            let rem = if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            };
+            let path = join_child_path(&win.provider_type, &win.current_path, clean_name);
+            (rem, path)
+        };
+
+        rclone_bridge::mkdir(&remote, &target_path).await?;
+        self.refresh_window_async(&wid).await;
+        Ok(())
+    }
+
+    pub async fn rename_in_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        old_path: &str,
+        new_name: &str,
+        is_dir: bool,
+    ) -> Result<(), String> {
+        let wid = self.resolve_window_id(window_id);
+        let clean_new = new_name.trim().trim_matches('/');
+        if clean_new.is_empty() {
+            return Err("New name cannot be empty".to_string());
+        }
+        let (remote, new_path) = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            let rem = if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            };
+            let parent = compute_parent_path(&win.provider_type, old_path)
+                .unwrap_or_else(|| win.current_path.clone());
+            let target = join_child_path(&win.provider_type, &parent, clean_new);
+            (rem, target)
+        };
+
+        rclone_bridge::rename_entry(&remote, old_path, &new_path, is_dir).await?;
+        self.refresh_window_async(&wid).await;
+        Ok(())
+    }
+
+    pub async fn delete_in_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        entries: Vec<(String, bool)>,
+    ) -> Result<usize, String> {
+        let wid = self.resolve_window_id(window_id);
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let remote = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            }
+        };
+
+        let count = rclone_bridge::delete_entries(&remote, &entries).await?;
+        self.refresh_window_async(&wid).await;
+        Ok(count)
+    }
+
+    pub async fn public_link_in_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        path: &str,
+    ) -> Result<String, String> {
+        let wid = self.resolve_window_id(window_id);
+        let remote = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            }
+        };
+        rclone_bridge::public_link(&remote, path).await
+    }
+
+    pub async fn empty_trash_in_window(self: &Arc<Self>, window_id: &str) -> Result<(), String> {
+        let wid = self.resolve_window_id(window_id);
+        let remote = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            }
+        };
+        rclone_bridge::empty_trash(&remote).await?;
+        self.refresh_window_async(&wid).await;
+        Ok(())
+    }
+
+    pub async fn fetch_properties_in_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        path: &str,
+        is_dir: bool,
+    ) -> Result<EntryProperties, String> {
+        let wid = self.resolve_window_id(window_id);
+        let remote = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Window not found".to_string());
+            };
+            if win.provider_type == LOCAL_PROVIDER_ID {
+                LOCAL_ACCOUNT_NAME.to_string()
+            } else {
+                win.account_name.clone()
+            }
+        };
+        rclone_bridge::fetch_entry_properties(&remote, path, is_dir).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Async Transfers (Upload, Download, Copy/Move Within or Across Windows/Clouds)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_transfer(
+        self: &Arc<Self>,
+        src_provider_type: &str,
+        src_account: &str,
+        src_path: &str,
+        dst_provider_type: &str,
+        dst_account: &str,
+        dst_path: &str,
+        display_name: &str,
+        is_dir: bool,
+        is_move: bool,
+        total_bytes_hint: u64,
+    ) -> Result<FmTransferRecord, String> {
+        let src_is_local = src_provider_type == LOCAL_PROVIDER_ID;
+        let dst_is_local = dst_provider_type == LOCAL_PROVIDER_ID;
+        let operation = if src_is_local && !dst_is_local {
+            "upload"
+        } else if !src_is_local && dst_is_local {
+            "download"
+        } else if is_move {
+            "move"
+        } else {
+            "copy"
+        };
+
+        let transfer_id = format!("fmt_{}", Uuid::new_v4());
+        let stats_group = format!("fm/{}", transfer_id);
+        let src_remote = if src_is_local {
+            LOCAL_ACCOUNT_NAME
+        } else {
+            src_account
+        };
+        let dst_remote = if dst_is_local {
+            LOCAL_ACCOUNT_NAME
+        } else {
+            dst_account
+        };
+
+        let (job_id, group_name) = rclone_bridge::copy_or_move(
+            src_remote,
+            src_path,
+            dst_remote,
+            dst_path,
+            is_dir,
+            is_move,
+            Some(&stats_group),
+        )
+        .await?;
+
+        let now = HistoryDb::now_ms();
+        let rec = FmTransferRecord {
+            id: transfer_id,
+            job_id,
+            stats_group: group_name,
+            operation: operation.to_string(),
+            src_provider_type: src_provider_type.to_string(),
+            src_account: src_account.to_string(),
+            src_path: src_path.to_string(),
+            dst_provider_type: dst_provider_type.to_string(),
+            dst_account: dst_account.to_string(),
+            dst_path: dst_path.to_string(),
+            display_name: if display_name.trim().is_empty() {
+                src_path.rsplit('/').next().unwrap_or(src_path).to_string()
+            } else {
+                display_name.trim().to_string()
+            },
+            is_dir,
+            status: "ACTIVE".to_string(),
+            bytes_transferred: 0,
+            total_bytes: total_bytes_hint,
+            speed_bps: 0,
+            eta_seconds: 0,
+            error_message: String::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        let _ = self.db.upsert_transfer(&rec);
+        {
+            let mut st = self.state.write();
+            st.transfers.insert(0, rec.clone());
+            if st.transfers.len() > 200 {
+                st.transfers.truncate(200);
+            }
+        }
+
+        self.sync_active_transfer_telemetry();
+        self.emit_fm_state_event("transfer_started");
+        self.ensure_transfer_watcher();
+
+        Ok(rec)
+    }
+
+    /// Uploads local files/folders into the target window's active cloud directory.
+    pub async fn upload_local_paths_to_window(
+        self: &Arc<Self>,
+        dst_window_id: &str,
+        local_items: Vec<TransferItemSpec>,
+    ) -> Result<Vec<FmTransferRecord>, String> {
+        let wid = self.resolve_window_id(dst_window_id);
+        let (dst_provider, dst_account, dst_dir) = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Destination window not found".to_string());
+            };
+            if win.needs_account_setup {
+                return Err("Please configure an account for this cloud provider first".to_string());
+            }
+            (
+                win.provider_type.clone(),
+                win.account_name.clone(),
+                win.current_path.clone(),
+            )
+        };
+
+        let mut started = Vec::new();
+        for item in local_items {
+            let name = if item.name.trim().is_empty() {
+                item.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&item.path)
+                    .to_string()
+            } else {
+                item.name.clone()
+            };
+            let dst_path = join_child_path(&dst_provider, &dst_dir, &name);
+            let rec = self
+                .start_transfer(
+                    LOCAL_PROVIDER_ID,
+                    LOCAL_ACCOUNT_NAME,
+                    &item.path,
+                    &dst_provider,
+                    &dst_account,
+                    &dst_path,
+                    &name,
+                    item.is_dir,
+                    false,
+                    item.size,
+                )
+                .await?;
+            started.push(rec);
+        }
+        Ok(started)
+    }
+
+    /// Downloads cloud files/folders from the source window to a local directory.
+    pub async fn download_from_window_to_local(
+        self: &Arc<Self>,
+        src_window_id: &str,
+        items: Vec<TransferItemSpec>,
+        local_dst_dir: &str,
+    ) -> Result<Vec<FmTransferRecord>, String> {
+        let wid = self.resolve_window_id(src_window_id);
+        let (src_provider, src_account) = {
+            let st = self.state.read();
+            let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
+                return Err("Source window not found".to_string());
+            };
+            (win.provider_type.clone(), win.account_name.clone())
+        };
+        let target_dir = if local_dst_dir.trim().is_empty() {
+            format!("{}/Download", DEFAULT_LOCAL_ROOT)
+        } else {
+            local_dst_dir.trim().to_string()
+        };
+        let _ = rclone_bridge::local_mkdir(&target_dir).await;
+
+        let mut started = Vec::new();
+        for item in items {
+            let name = if item.name.trim().is_empty() {
+                item.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&item.path)
+                    .to_string()
+            } else {
+                item.name.clone()
+            };
+            let dst_path = join_child_path(LOCAL_PROVIDER_ID, &target_dir, &name);
+            let rec = self
+                .start_transfer(
+                    &src_provider,
+                    &src_account,
+                    &item.path,
+                    LOCAL_PROVIDER_ID,
+                    LOCAL_ACCOUNT_NAME,
+                    &dst_path,
+                    &name,
+                    item.is_dir,
+                    false,
+                    item.size,
+                )
+                .await?;
+            started.push(rec);
+        }
+        Ok(started)
+    }
+
+    /// Copies or moves items from one open window (or account/provider) into another open window's
+    /// active directory — works for Local<->Cloud, Same-Provider Multi-Account, and Cross-Cloud.
+    pub async fn transfer_between_windows(
+        self: &Arc<Self>,
+        src_window_id: &str,
+        dst_window_id: &str,
+        items: Vec<TransferItemSpec>,
+        is_move: bool,
+    ) -> Result<Vec<FmTransferRecord>, String> {
+        let src_wid = self.resolve_window_id(src_window_id);
+        let dst_wid = self.resolve_window_id(dst_window_id);
+
+        let (src_provider, src_account, dst_provider, dst_account, dst_dir) = {
+            let st = self.state.read();
+            let Some(sw) = st.windows.iter().find(|w| w.window_id == src_wid) else {
+                return Err("Source window not found".to_string());
+            };
+            let Some(dw) = st.windows.iter().find(|w| w.window_id == dst_wid) else {
+                return Err("Destination window not found".to_string());
+            };
+            if sw.needs_account_setup || dw.needs_account_setup {
+                return Err("Both source and destination accounts must be configured".to_string());
+            }
+            (
+                sw.provider_type.clone(),
+                sw.account_name.clone(),
+                dw.provider_type.clone(),
+                dw.account_name.clone(),
+                dw.current_path.clone(),
+            )
+        };
+
+        let mut started = Vec::new();
+        for item in items {
+            let name = if item.name.trim().is_empty() {
+                item.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&item.path)
+                    .to_string()
+            } else {
+                item.name.clone()
+            };
+            let dst_path = join_child_path(&dst_provider, &dst_dir, &name);
+            let rec = self
+                .start_transfer(
+                    &src_provider,
+                    &src_account,
+                    &item.path,
+                    &dst_provider,
+                    &dst_account,
+                    &dst_path,
+                    &name,
+                    item.is_dir,
+                    is_move,
+                    item.size,
+                )
+                .await?;
+            started.push(rec);
+        }
+        Ok(started)
+    }
+
+    /// Coarse-grained FFI transfer launcher supporting `"upload"`, `"download"`, `"copy"`, and `"move"`.
+    /// Accepts `src_paths_json` as either a JSON array of path strings or a JSON array of
+    /// `{path, name, isDir, size}` objects, and returns `{ok, jobId, transferIds, error}` JSON.
+    pub async fn start_transfer_from_ffi(
+        self: &Arc<Self>,
+        mode: &str,
+        src_remote: &str,
+        src_paths_json: &str,
+        dst_remote: &str,
+        dst_dir_path: &str,
+    ) -> Value {
+        let mode_lower = mode.trim().to_ascii_lowercase();
+        let is_move = mode_lower == "move";
+        if !matches!(mode_lower.as_str(), "upload" | "download" | "copy" | "move") {
+            return json!({
+                "ok": false,
+                "jobId": "",
+                "error": format!("Unsupported transfer mode: {}", mode)
+            });
+        }
+
+        let raw_val: Value = match serde_json::from_str(src_paths_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "jobId": "",
+                    "error": format!("Invalid srcPathsJson: {}", e)
+                });
+            }
+        };
+
+        let Some(arr) = raw_val.as_array() else {
+            return json!({
+                "ok": false,
+                "jobId": "",
+                "error": "srcPathsJson must be a JSON array"
+            });
+        };
+
+        if arr.is_empty() {
+            return json!({
+                "ok": false,
+                "jobId": "",
+                "error": "No source paths selected"
+            });
+        }
+
+        let (src_provider, src_account) = self.resolve_provider_and_account(src_remote);
+        let (dst_provider, dst_account) = self.resolve_provider_and_account(dst_remote);
+
+        let target_dst_dir = if dst_provider == LOCAL_PROVIDER_ID {
+            let d = dst_dir_path.trim();
+            if d.is_empty() {
+                format!("{}/Download", DEFAULT_LOCAL_ROOT)
+            } else {
+                d.to_string()
+            }
+        } else {
+            dst_dir_path.trim().to_string()
+        };
+
+        if dst_provider == LOCAL_PROVIDER_ID {
+            let _ = rclone_bridge::local_mkdir(&target_dst_dir).await;
+        }
+
+        let mut transfer_ids = Vec::with_capacity(arr.len());
+        let mut first_job_id = String::new();
+
+        for item in arr {
+            let (src_path, explicit_name, is_dir, size_hint) = if let Some(s) = item.as_str() {
+                let p = s.trim().to_string();
+                let guess_dir = if src_provider == LOCAL_PROVIDER_ID {
+                    std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false)
+                } else {
+                    false
+                };
+                let guess_size = if src_provider == LOCAL_PROVIDER_ID && !guess_dir {
+                    std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                (p, String::new(), guess_dir, guess_size)
+            } else if let Some(obj) = item.as_object() {
+                let p = obj
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let n = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let d = obj
+                    .get("isDir")
+                    .or_else(|| obj.get("is_dir"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sz = obj
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                (p, n, d, sz)
+            } else {
+                continue;
+            };
+
+            if src_path.is_empty() {
+                continue;
+            }
+            let file_name = if !explicit_name.is_empty() {
+                explicit_name
+            } else {
+                src_path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&src_path)
+                    .to_string()
+            };
+            let dst_path = join_child_path(&dst_provider, &target_dst_dir, &file_name);
+
+            match self
+                .start_transfer(
+                    &src_provider,
+                    &src_account,
+                    &src_path,
+                    &dst_provider,
+                    &dst_account,
+                    &dst_path,
+                    &file_name,
+                    is_dir,
+                    is_move,
+                    size_hint,
+                )
+                .await
+            {
+                Ok(rec) => {
+                    if first_job_id.is_empty() {
+                        first_job_id = rec.id.clone();
+                    }
+                    transfer_ids.push(rec.id);
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "jobId": first_job_id,
+                        "transferIds": transfer_ids,
+                        "error": e
+                    });
+                }
+            }
+        }
+
+        if transfer_ids.is_empty() {
+            json!({
+                "ok": false,
+                "jobId": "",
+                "error": "No valid transfer entries found"
+            })
+        } else {
+            json!({
+                "ok": true,
+                "jobId": first_job_id,
+                "transferIds": transfer_ids,
+                "error": ""
+            })
+        }
+    }
+
+    fn resolve_provider_and_account(&self, remote_or_account: &str) -> (String, String) {
+        let trimmed = remote_or_account.trim().trim_end_matches(':');
+        if rclone_bridge::is_local_remote(trimmed) {
+            return (LOCAL_PROVIDER_ID.to_string(), LOCAL_ACCOUNT_NAME.to_string());
+        }
+        let st = self.state.read();
+        if let Some(acct) = st.accounts.iter().find(|a| a.name == trimmed) {
+            return (acct.provider_type.clone(), acct.name.clone());
+        }
+        // Fallback if account exists in rclone.conf before catalog finishes refreshing
+        (trimmed.to_string(), trimmed.to_string())
+    }
+
+    pub async fn cancel_transfer(self: &Arc<Self>, transfer_id_or_job: &str) -> bool {
+        let needle = transfer_id_or_job.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let parsed_job_num = needle.parse::<u64>().ok();
+        let job_id_opt = {
+            let mut st = self.state.write();
+            let mut jid = None;
+            if let Some(tr) = st.transfers.iter_mut().find(|t| {
+                t.id == needle || (parsed_job_num.is_some() && Some(t.job_id) == parsed_job_num)
+            }) {
+                jid = Some(tr.job_id);
+                tr.status = "CANCELLED".to_string();
+                tr.speed_bps = 0;
+                tr.eta_seconds = 0;
+                tr.updated_at_ms = HistoryDb::now_ms();
+                let _ = self.db.upsert_transfer(tr);
+            }
+            jid
+        };
+
+        if let Some(jid) = job_id_opt {
+            let _ = rclone_bridge::stop_job(jid).await;
+            self.sync_active_transfer_telemetry();
+            self.emit_fm_state_event("transfer_cancelled");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_finished_transfers(&self) {
+        let _ = self.db.clear_finished_transfers();
+        {
+            let mut st = self.state.write();
+            st.transfers.retain(|t| t.status == "ACTIVE");
+        }
+        self.sync_active_transfer_telemetry();
+        self.emit_fm_state_event("transfers_cleared");
+    }
+
+    /// Lock-free O(1) active File Manager transfer count.
+    pub fn active_transfer_count(&self) -> u32 {
+        self.active_count_atomic.load(AtomicOrdering::Acquire)
+    }
+
+    /// Combines active File Manager rclone transfers with active WebView/UploadEngine uploads
+    /// so C++20 `telemetry_engine.cpp` and `UploadForegroundService` stay alive with live notifications.
+    fn sync_active_transfer_telemetry(&self) {
+        let fm_active = self
+            .state
+            .read()
+            .transfers
+            .iter()
+            .filter(|t| t.status == "ACTIVE")
+            .count() as u32;
+        self.active_count_atomic
+            .store(fm_active, AtomicOrdering::Release);
+        let browser_active = self.uploader.get_active_upload_count();
+        let combined = browser_active.saturating_add(fm_active);
+        (self.telemetry_set_active_flags_cb)(combined, false);
+    }
+
+    /// Background Tokio watcher polling active rclone async jobs every 250 ms.
+    fn ensure_transfer_watcher(self: &Arc<Self>) {
+        if self
+            .watcher_running
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            loop {
+                let active_jobs: Vec<(String, u64, String)> = {
+                    let st = eng.state.read();
+                    st.transfers
+                        .iter()
+                        .filter(|t| t.status == "ACTIVE")
+                        .map(|t| (t.id.clone(), t.job_id, t.stats_group.clone()))
+                        .collect()
+                };
+
+                if active_jobs.is_empty() {
+                    eng.sync_active_transfer_telemetry();
+                    eng.watcher_running.store(false, AtomicOrdering::Release);
+                    break;
+                }
+
+                let mut any_completed = false;
+                let mut affected_accounts: Vec<(String, String)> = Vec::new();
+
+                for (tid, job_id, stats_group) in active_jobs {
+                    let poll_res =
+                        rclone_bridge::poll_job_stats(job_id, Some(&stats_group)).await;
+                    let now = HistoryDb::now_ms();
+                    let mut st = eng.state.write();
+                    if let Some(tr) = st.transfers.iter_mut().find(|t| t.id == tid) {
+                        if tr.status != "ACTIVE" {
+                            continue;
+                        }
+                        match poll_res {
+                            Ok(stats) => {
+                                if stats.total_bytes > 0 {
+                                    tr.total_bytes = tr.total_bytes.max(stats.total_bytes);
+                                }
+                                tr.bytes_transferred = if tr.total_bytes > 0 {
+                                    stats.bytes.min(tr.total_bytes)
+                                } else {
+                                    stats.bytes
+                                };
+                                tr.speed_bps = stats.speed_bps;
+                                tr.eta_seconds = stats.eta_seconds;
+                                tr.updated_at_ms = now;
+
+                                if stats.finished {
+                                    any_completed = true;
+                                    tr.speed_bps = 0;
+                                    tr.eta_seconds = 0;
+                                    if stats.success && stats.error.is_empty() {
+                                        tr.status = "COMPLETED".to_string();
+                                        if tr.total_bytes > 0 {
+                                            tr.bytes_transferred = tr.total_bytes;
+                                        }
+                                        *eng.last_completed_name.write() = tr.display_name.clone();
+                                        affected_accounts.push((
+                                            tr.dst_provider_type.clone(),
+                                            tr.dst_account.clone(),
+                                        ));
+                                        if tr.operation == "move" {
+                                            affected_accounts.push((
+                                                tr.src_provider_type.clone(),
+                                                tr.src_account.clone(),
+                                            ));
+                                        }
+                                    } else {
+                                        tr.status = "FAILED".to_string();
+                                        tr.error_message = if stats.error.is_empty() {
+                                            "Transfer failed".to_string()
+                                        } else {
+                                            stats.error
+                                        };
+                                    }
+                                }
+                                let _ = eng.db.upsert_transfer(tr);
+                            }
+                            Err(err_msg) => {
+                                tr.updated_at_ms = now;
+                                tr.error_message = err_msg;
+                                tr.status = "FAILED".to_string();
+                                tr.speed_bps = 0;
+                                tr.eta_seconds = 0;
+                                any_completed = true;
+                                let _ = eng.db.upsert_transfer(tr);
+                            }
+                        }
+                    }
+                }
+
+                eng.sync_active_transfer_telemetry();
+                eng.emit_fm_state_event("transfer_progress");
+
+                if any_completed && !affected_accounts.is_empty() {
+                    let window_ids_to_refresh: Vec<String> = {
+                        let st = eng.state.read();
+                        st.windows
+                            .iter()
+                            .filter(|w| {
+                                affected_accounts.iter().any(|(pt, ac)| {
+                                    w.provider_type == *pt && w.account_name == *ac
+                                })
+                            })
+                            .map(|w| w.window_id.clone())
+                            .collect()
+                    };
+                    for wid in window_ids_to_refresh {
+                        eng.refresh_window_async(&wid).await;
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+
+    /// Merges active File Manager cloud uploads/downloads/copies/moves into the
+    /// foreground notification summary JSON produced by `UploadEngine` so
+    /// `UploadForegroundService` displays live progress for both browser and FM transfers.
+    pub fn merge_into_notification_summary_json(&self, uploader_summary_json: &str) -> String {
+        let fm_last_completed = self.last_completed_name.read().clone();
+        let active_fm: Vec<FmTransferRecord> = {
+            let st = self.state.read();
+            st.transfers
+                .iter()
+                .filter(|t| t.status == "ACTIVE")
+                .cloned()
+                .collect()
+        };
+
+        let mut base: Value = serde_json::from_str(uploader_summary_json).unwrap_or_else(|_| {
+            json!({
+                "activeCount": 0u32,
+                "title": "put in air",
+                "text": "Finishing background transfer…",
+                "percent": 0i32,
+                "indeterminate": true,
+                "lastCompletedName": "",
+                "primaryUploadId": ""
+            })
+        });
+
+        let uploader_active = base
+            .get("activeCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+
+        if active_fm.is_empty() {
+            if uploader_active == 0 && !fm_last_completed.is_empty() {
+                let existing_last = base
+                    .get("lastCompletedName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if existing_last.is_empty() {
+                    if let Some(obj) = base.as_object_mut() {
+                        obj.insert(
+                            "lastCompletedName".to_string(),
+                            Value::String(fm_last_completed),
+                        );
+                    }
+                }
+            }
+            return base.to_string();
+        }
+
+        let fm_count = active_fm.len() as u32;
+        let combined_count = uploader_active.saturating_add(fm_count);
+
+        let mut fm_bytes: u64 = 0;
+        let mut fm_total: u64 = 0;
+        let mut fm_speed: u64 = 0;
+        for tr in &active_fm {
+            fm_bytes = fm_bytes.saturating_add(tr.bytes_transferred);
+            fm_total = fm_total.saturating_add(tr.total_bytes.max(tr.bytes_transferred));
+            fm_speed = fm_speed.saturating_add(tr.speed_bps);
+        }
+
+        if uploader_active > 0 {
+            if let Some(obj) = base.as_object_mut() {
+                obj.insert("activeCount".to_string(), json!(combined_count));
+                let cur_title = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("put in air")
+                    .to_string();
+                obj.insert(
+                    "title".to_string(),
+                    Value::String(format!("{} (+{} cloud)", cur_title, fm_count)),
+                );
+            }
+            return base.to_string();
+        }
+
+        let primary = active_fm.first();
+        let primary_name = primary
+            .map(|t| t.display_name.as_str())
+            .unwrap_or("Cloud transfer");
+        let primary_id = primary.map(|t| t.id.clone()).unwrap_or_default();
+        let verb = match primary.map(|t| t.operation.as_str()).unwrap_or("copy") {
+            "upload" => "Uploading",
+            "download" => "Downloading",
+            "move" => "Moving",
+            _ => "Transferring",
+        };
+        let short_name: String = if primary_name.chars().count() > 40 {
+            format!("{}…", primary_name.chars().take(39).collect::<String>())
+        } else {
+            primary_name.to_string()
+        };
+        let title = if fm_count == 1 {
+            format!("{} {}", verb, short_name)
+        } else {
+            format!("{} {} items — {}", verb, fm_count, short_name)
+        };
+
+        let indeterminate = fm_total == 0;
+        let percent = if fm_total > 0 {
+            ((fm_bytes.saturating_mul(100)) / fm_total).min(100) as i32
+        } else {
+            0
+        };
+        let remaining = fm_total.saturating_sub(fm_bytes);
+        let eta_sec = if fm_speed > 64 && remaining > 0 {
+            (remaining + fm_speed - 1) / fm_speed
+        } else {
+            0
+        };
+
+        let mut parts = Vec::with_capacity(4);
+        if !indeterminate {
+            parts.push(format!("{}%", percent));
+            parts.push(format!(
+                "{} / {}",
+                format_fm_bytes(fm_bytes),
+                format_fm_bytes(fm_total)
+            ));
+        } else if fm_bytes > 0 {
+            parts.push(format!("{} transferred", format_fm_bytes(fm_bytes)));
+        } else {
+            parts.push("Starting cloud transfer…".to_string());
+        }
+        if fm_speed > 0 {
+            parts.push(format!("{}/s", format_fm_bytes(fm_speed)));
+        }
+        if eta_sec > 0 {
+            parts.push(format!("ETA {}", format_fm_eta(eta_sec)));
+        }
+
+        json!({
+            "activeCount": combined_count,
+            "title": title,
+            "text": parts.join(" • "),
+            "percent": percent,
+            "indeterminate": indeterminate,
+            "lastCompletedName": fm_last_completed,
+            "primaryUploadId": primary_id
+        })
+        .to_string()
+    }
+
+    // -------------------------------------------------------------------------
+    // State Snapshot & Persistence Helpers
+    // -------------------------------------------------------------------------
+
+    pub fn get_state_json(&self) -> String {
+        let st = self.state.read();
+        let active_window = st
+            .windows
+            .iter()
+            .find(|w| w.window_id == st.active_window_id)
+            .or_else(|| st.windows.first());
+
+        let active_provider = active_window
+            .map(|w| w.provider_type.as_str())
+            .unwrap_or(LOCAL_PROVIDER_ID);
+
+        let (active_rclone_type, active_sub_provider) =
+            rclone_providers::resolve_provider_shortcut(active_provider);
+        let active_provider_display_name =
+            rclone_providers::display_name_for_provider(active_provider);
+        let provider_account_counts = Self::compute_provider_account_counts_locked(&st);
+
+        let accounts_for_active_provider: Vec<&RemoteAccount> = st
+            .accounts
+            .iter()
+            .filter(|a| Self::account_matches_provider(a, active_provider))
+            .collect();
+
+        let active_entries: Vec<FileEntry> = active_window
+            .map(|w| w.entries.clone())
+            .unwrap_or_default();
+
+        let active_quota: QuotaInfo = active_window
+            .map(|w| w.quota.clone())
+            .unwrap_or_default();
+
+        let active_transfer_list: Vec<&FmTransferRecord> = st
+            .transfers
+            .iter()
+            .filter(|t| t.status == "ACTIVE")
+            .collect();
+
+        let active_transfer_count = active_transfer_list.len() as u32;
+
+        json!({
+            "rcloneAvailable": rclone_bridge::is_rclone_available(),
+            "activeProviderId": active_provider,
+            "activeProviderDisplayName": active_provider_display_name,
+            "activeRcloneType": active_rclone_type,
+            "activeSubProvider": active_sub_provider,
+            "providerAccountCounts": provider_account_counts,
+            "prefs": st.prefs,
+            "providers": st.providers,
+            "allAccounts": st.accounts,
+            "accounts": st.accounts,
+            "activeWindowId": st.active_window_id,
+            "accountsForActiveProvider": accounts_for_active_provider,
+            "activeProviderAccounts": accounts_for_active_provider,
+            "entries": active_entries,
+            "quota": active_quota,
+            "windows": st.windows,
+            "activeTransfers": active_transfer_list,
+            "transfers": st.transfers,
+            "activeTransferCount": active_transfer_count
+        })
+        .to_string()
+    }
+
+    fn persist_windows_locked_safe(&self) {
+        let records: Vec<FmWindowRecord> = {
+            let st = self.state.read();
+            let now = HistoryDb::now_ms();
+            st.windows
+                .iter()
+                .enumerate()
+                .map(|(idx, w)| FmWindowRecord {
+                    window_id: w.window_id.clone(),
+                    tab_order: idx as i32,
+                    provider_type: w.provider_type.clone(),
+                    account_name: w.account_name.clone(),
+                    current_path: w.current_path.clone(),
+                    updated_at_ms: now,
+                })
+                .collect()
+        };
+        let _ = self.db.save_windows(&records);
+    }
+
+    fn emit_fm_state_event(&self, reason: &str) {
+        let active_transfers = self.active_transfer_count();
+        let active_wid = self.state.read().active_window_id.clone();
+        let payload = json!({
+            "type": "fm_state_changed",
+            "reason": reason,
+            "activeWindowId": active_wid,
+            "activeTransferCount": active_transfers
+        })
+        .to_string();
+        (self.emit_event)(&payload);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Native High-Speed Sorting, Natural Comparison & Path Utilities
+// -----------------------------------------------------------------------------
+
+fn compute_parent_path(provider_type: &str, current_path: &str) -> Option<String> {
+    if provider_type == LOCAL_PROVIDER_ID {
+        let trimmed = current_path.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return None;
+        }
+        match trimmed.rfind('/') {
+            Some(0) => Some("/".to_string()),
+            Some(idx) => Some(trimmed[..idx].to_string()),
+            None => None,
+        }
+    } else {
+        let clean = current_path.trim().trim_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        match clean.rfind('/') {
+            Some(idx) => Some(clean[..idx].to_string()),
+            None => Some(String::new()),
+        }
+    }
+}
+
+fn join_child_path(provider_type: &str, parent_path: &str, child_name: &str) -> String {
+    let clean_child = child_name.trim().trim_matches('/');
+    if provider_type == LOCAL_PROVIDER_ID {
+        let p = parent_path.trim().trim_end_matches('/');
+        if p.is_empty() || p == "/" {
+            format!("/{}", clean_child)
+        } else {
+            format!("{}/{}", p, clean_child)
+        }
+    } else {
+        let p = parent_path.trim().trim_matches('/');
+        if p.is_empty() {
+            clean_child.to_string()
+        } else {
+            format!("{}/{}", p, clean_child)
+        }
+    }
+}
+
+fn extract_extension_lower(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Case-insensitive natural alphanumeric comparator ("file2.mkv" < "file10.mkv").
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+
+    while ia < ab.len() && ib < bb.len() {
+        let ca = ab[ia];
+        let cb = bb[ib];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let start_a = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let start_b = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let num_a = &ab[start_a..ia];
+            let num_b = &bb[start_b..ib];
+            let trim_a = trim_leading_zeros(num_a);
+            let trim_b = trim_leading_zeros(num_b);
+            match trim_a.len().cmp(&trim_b.len()) {
+                Ordering::Equal => match trim_a.cmp(trim_b) {
+                    Ordering::Equal => {
+                        if num_a.len() != num_b.len() {
+                            return num_a.len().cmp(&num_b.len());
+                        }
+                    }
+                    other => return other,
+                },
+                other => return other,
+            }
+        } else {
+            let la = ca.to_ascii_lowercase();
+            let lb = cb.to_ascii_lowercase();
+            if la != lb {
+                return la.cmp(&lb);
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+}
+
+fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
+    let first_non_zero = digits
+        .iter()
+        .position(|&b| b != b'0')
+        .unwrap_or(digits.len());
+    &digits[first_non_zero..]
+}
+
+pub fn apply_sort_and_filter(
+    raw: &[FileEntry],
+    prefs: &FmPrefs,
+    search_query: &str,
+) -> Vec<FileEntry> {
+    let q_lower = search_query.trim().to_ascii_lowercase();
+
+    let mut filtered: Vec<FileEntry> = raw
+        .iter()
+        .filter(|entry| {
+            if !prefs.show_hidden && entry.name.starts_with('.') {
+                return false;
+            }
+            if !q_lower.is_empty() {
+                let name_lower = entry.name.to_ascii_lowercase();
+                let ext_lower = extract_extension_lower(&entry.name);
+                let ext_match = if let Some(dot_ext) = q_lower.strip_prefix('.') {
+                    ext_lower == dot_ext
+                } else {
+                    ext_lower == q_lower
+                };
+                if !name_lower.contains(&q_lower)
+                    && !ext_match
+                    && !entry.path.to_ascii_lowercase().contains(&q_lower)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    let sort_field = sanitize_sort_field(&prefs.sort_field);
+    let asc = prefs.sort_asc;
+    let folders_first = prefs.folders_first;
+
+    filtered.sort_by(|a, b| {
+        if folders_first && a.is_dir != b.is_dir {
+            return if a.is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+
+        let base_ord = match sort_field {
+            "size" => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
+            "date" => a
+                .mod_time_ms
+                .cmp(&b.mod_time_ms)
+                .then_with(|| natural_cmp(&a.name, &b.name)),
+            "type" => {
+                let ea = extract_extension_lower(&a.name);
+                let eb = extract_extension_lower(&b.name);
+                ea.cmp(&eb)
+                    .then_with(|| a.mime.cmp(&b.mime))
+                    .then_with(|| natural_cmp(&a.name, &b.name))
+            }
+            _ => natural_cmp(&a.name, &b.name),
+        };
+
+        if asc {
+            base_ord
+        } else {
+            base_ord.reverse()
+        }
+    });
+
+    filtered
+}
+
+fn format_fm_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn format_fm_eta(seconds: u64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let hrs = seconds / 3600;
+    let mins = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hrs > 0 {
+        format!("{}h {:02}m", hrs, mins)
+    } else if mins > 0 {
+        format!("{}m {:02}s", mins, secs)
+    } else {
+        format!("{}s", secs)
+    }
+}
+

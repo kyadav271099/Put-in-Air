@@ -283,7 +283,9 @@ pub unsafe extern "C" fn putair_get_active_upload_count() -> u32 {
         let Some(core) = PutAirCore::get() else {
             return 0;
         };
-        core.uploader.get_active_upload_count()
+        core.uploader
+            .get_active_upload_count()
+            .saturating_add(core.file_manager.active_transfer_count())
     })
     .unwrap_or(0)
 }
@@ -297,7 +299,8 @@ pub unsafe extern "C" fn putair_get_notification_summary_json() -> *mut c_char {
                     .to_string(),
             );
         };
-        string_to_cstr(core.uploader.get_notification_summary_json())
+        let base = core.uploader.get_notification_summary_json();
+        string_to_cstr(core.file_manager.merge_into_notification_summary_json(&base))
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
@@ -320,11 +323,12 @@ pub unsafe extern "C" fn putair_get_notification_summary_json_with_telemetry(
                     .to_string(),
             );
         };
-        string_to_cstr(core.uploader.get_notification_summary_json_with_telemetry(
+        let base = core.uploader.get_notification_summary_json_with_telemetry(
             cpp_live_bytes,
             cpp_total_bytes,
             cpp_speed_bps,
-        ))
+        );
+        string_to_cstr(core.file_manager.merge_into_notification_summary_json(&base))
     })
     .unwrap_or_else(|_| {
         string_to_cstr(
@@ -381,14 +385,17 @@ pub unsafe extern "C" fn putair_set_tor_mode(
             return -1;
         };
         let host = cstr_to_string(socks_host);
-        let mut cfg = core.tor_cfg.write();
-        cfg.enabled = enabled != 0;
-        if !host.is_empty() {
-            cfg.socks_host = host;
+        {
+            let mut cfg = core.tor_cfg.write();
+            cfg.enabled = enabled != 0;
+            if !host.is_empty() {
+                cfg.socks_host = host;
+            }
+            if socks_port > 0 {
+                cfg.socks_port = socks_port;
+            }
         }
-        if socks_port > 0 {
-            cfg.socks_port = socks_port;
-        }
+        core.file_manager.sync_proxy_from_tor();
         0
     })
     .unwrap_or(-2)
@@ -822,6 +829,621 @@ pub unsafe extern "C" fn putair_set_webview_host(
     .unwrap_or(-3)
 }
 
+// -----------------------------------------------------------------------------
+// Built-in rclone + POSIX File Manager FFI exports
+// -----------------------------------------------------------------------------
+
+fn fm_empty_state_fallback() -> String {
+    r#"{"rcloneAvailable":false,"activeProviderId":"local","activeProviderDisplayName":"Local Device Storage","activeRcloneType":"local","activeSubProvider":"","providerAccountCounts":{},"windows":[],"activeWindowId":"","providers":[],"accountsForActiveProvider":[],"activeProviderAccounts":[],"allAccounts":[],"accounts":[],"entries":[],"quota":{"totalBytes":0,"usedBytes":0,"freeBytes":0,"trashedBytes":0,"available":false},"prefs":{"viewLayout":"detailed_list","sortField":"name","sortAsc":true,"foldersFirst":true,"showHidden":false,"lastProviderType":"local","lastAccountName":"device","updatedAtMs":0},"activeTransfers":[],"transfers":[],"activeTransferCount":0}"#
+        .to_string()
+}
+
+fn parse_delete_entries_json(paths_json: &str) -> Result<Vec<(String, bool)>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(paths_json).map_err(|e| format!("Invalid pathsJson: {}", e))?;
+    let Some(arr) = parsed.as_array() else {
+        return Err("pathsJson must be a JSON array".to_string());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let is_dir = std::fs::metadata(trimmed)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                out.push((trimmed.to_string(), is_dir));
+            }
+        } else if let Some(obj) = item.as_object() {
+            let p = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !p.is_empty() {
+                let is_dir = obj
+                    .get("isDir")
+                    .or_else(|| obj.get("is_dir"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                out.push((p.to_string(), is_dir));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_init(
+    config_dir: *const c_char,
+    cache_dir: *const c_char,
+    proxy_url: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return false;
+        };
+        let cfg = cstr_to_string(config_dir);
+        let cache = cstr_to_string(cache_dir);
+        let proxy = cstr_to_string(proxy_url);
+        core.file_manager.init_with_dirs(&cfg, &cache, &proxy)
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_get_state_json() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_create_window(
+    provider_type: *const c_char,
+    account_name: *const c_char,
+    path: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let pt = cstr_to_string(provider_type);
+        let ac = cstr_to_string(account_name);
+        let p = cstr_to_string(path);
+        let _ = core.file_manager.create_window(
+            if pt.trim().is_empty() { None } else { Some(pt.as_str()) },
+            if ac.trim().is_empty() { None } else { Some(ac.as_str()) },
+            if p.trim().is_empty() { None } else { Some(p.as_str()) },
+        );
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_switch_window(window_id: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let _ = core.file_manager.switch_window(&wid);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_close_window(window_id: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let _ = core.file_manager.close_window(&wid);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_select_provider(
+    window_id: *const c_char,
+    provider_type: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let pt = cstr_to_string(provider_type);
+        let _ = core.file_manager.select_provider(&wid, &pt);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_select_account(
+    window_id: *const c_char,
+    account_name: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let acct = cstr_to_string(account_name);
+        let _ = core.file_manager.select_account(&wid, &acct);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_navigate(
+    window_id: *const c_char,
+    path: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let p = cstr_to_string(path);
+        core.file_manager.navigate_to(&wid, &p);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_navigate_back(window_id: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        if !core.file_manager.navigate_back(&wid) {
+            let _ = core.file_manager.navigate_up(&wid);
+        }
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_refresh(window_id: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        core.file_manager.refresh_window(&wid);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_update_view_prefs(
+    layout: *const c_char,
+    sort_field: *const c_char,
+    sort_asc: bool,
+    folders_first: bool,
+    show_hidden: bool,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let l = cstr_to_string(layout);
+        let sf = cstr_to_string(sort_field);
+        let _ = core.file_manager.update_view_prefs(
+            if l.trim().is_empty() { None } else { Some(l.as_str()) },
+            if sf.trim().is_empty() { None } else { Some(sf.as_str()) },
+            Some(sort_asc),
+            Some(folders_first),
+            Some(show_hidden),
+        );
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_set_search_query(
+    window_id: *const c_char,
+    query: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(fm_empty_state_fallback());
+        };
+        let wid = cstr_to_string(window_id);
+        let q = cstr_to_string(query);
+        core.file_manager.set_search_query(&wid, &q, false);
+        string_to_cstr(core.file_manager.get_state_json())
+    })
+    .unwrap_or_else(|_| string_to_cstr(fm_empty_state_fallback()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_create_remote(
+    account_name: *const c_char,
+    provider_type: *const c_char,
+    params_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"ok":false,"error":"Core not initialized"}"#.to_string());
+        };
+        let name = cstr_to_string(account_name);
+        let ptype = cstr_to_string(provider_type);
+        let params = cstr_to_string(params_json);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.create_account(&name, &ptype, &params, None));
+        match res {
+            Ok(_) => string_to_cstr(serde_json::json!({ "ok": true, "error": "" }).to_string()),
+            Err(e) => string_to_cstr(serde_json::json!({ "ok": false, "error": e }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"ok":false,"error":"panic in putair_fm_create_remote"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_delete_remote(account_name: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"ok":false,"error":"Core not initialized"}"#.to_string());
+        };
+        let name = cstr_to_string(account_name);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.delete_account(&name));
+        match res {
+            Ok(_) => string_to_cstr(serde_json::json!({ "ok": true, "error": "" }).to_string()),
+            Err(e) => string_to_cstr(serde_json::json!({ "ok": false, "error": e }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"ok":false,"error":"panic in putair_fm_delete_remote"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_import_rclone_conf(conf_content: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"imported":[],"error":"Core not initialized"}"#.to_string(),
+            );
+        };
+        let raw = cstr_to_string(conf_content);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.import_rclone_conf(&raw));
+        match res {
+            Ok(imported) => string_to_cstr(
+                serde_json::json!({ "ok": true, "imported": imported, "error": "" }).to_string(),
+            ),
+            Err(e) => string_to_cstr(
+                serde_json::json!({ "ok": false, "imported": [], "error": e }).to_string(),
+            ),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"imported":[],"error":"panic in putair_fm_import_rclone_conf"}"#
+                .to_string(),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_export_rclone_conf() -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(String::new());
+        };
+        match core
+            .runtime
+            .block_on(core.file_manager.export_rclone_conf())
+        {
+            Ok(text) => string_to_cstr(text),
+            Err(_) => string_to_cstr(String::new()),
+        }
+    })
+    .unwrap_or_else(|_| string_to_cstr(String::new()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_create_folder(
+    window_id: *const c_char,
+    folder_name: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"ok":false,"error":"Core not initialized"}"#.to_string());
+        };
+        let wid = cstr_to_string(window_id);
+        let name = cstr_to_string(folder_name);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.mkdir_in_window(&wid, &name));
+        match res {
+            Ok(()) => string_to_cstr(serde_json::json!({ "ok": true, "error": "" }).to_string()),
+            Err(e) => string_to_cstr(serde_json::json!({ "ok": false, "error": e }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"ok":false,"error":"panic in putair_fm_create_folder"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_rename_entry(
+    window_id: *const c_char,
+    old_path: *const c_char,
+    new_name: *const c_char,
+    is_dir: bool,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"ok":false,"error":"Core not initialized"}"#.to_string());
+        };
+        let wid = cstr_to_string(window_id);
+        let old_p = cstr_to_string(old_path);
+        let new_n = cstr_to_string(new_name);
+        let res = core.runtime.block_on(
+            core.file_manager
+                .rename_in_window(&wid, &old_p, &new_n, is_dir),
+        );
+        match res {
+            Ok(()) => string_to_cstr(serde_json::json!({ "ok": true, "error": "" }).to_string()),
+            Err(e) => string_to_cstr(serde_json::json!({ "ok": false, "error": e }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"ok":false,"error":"panic in putair_fm_rename_entry"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_delete_entries(
+    window_id: *const c_char,
+    paths_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"deleted":0,"error":"Core not initialized"}"#.to_string(),
+            );
+        };
+        let wid = cstr_to_string(window_id);
+        let raw_paths = cstr_to_string(paths_json);
+        let entries = match parse_delete_entries_json(&raw_paths) {
+            Ok(list) => list,
+            Err(e) => {
+                return string_to_cstr(
+                    serde_json::json!({ "ok": false, "deleted": 0, "error": e }).to_string(),
+                );
+            }
+        };
+        let res = core
+            .runtime
+            .block_on(core.file_manager.delete_in_window(&wid, entries));
+        match res {
+            Ok(deleted) => string_to_cstr(
+                serde_json::json!({ "ok": true, "deleted": deleted, "error": "" }).to_string(),
+            ),
+            Err(e) => string_to_cstr(
+                serde_json::json!({ "ok": false, "deleted": 0, "error": e }).to_string(),
+            ),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"deleted":0,"error":"panic in putair_fm_delete_entries"}"#.to_string(),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_start_transfer(
+    mode: *const c_char,
+    src_remote: *const c_char,
+    src_paths_json: *const c_char,
+    dst_remote: *const c_char,
+    dst_dir_path: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"jobId":"","error":"Core not initialized"}"#.to_string(),
+            );
+        };
+        let m = cstr_to_string(mode);
+        let sr = cstr_to_string(src_remote);
+        let sp = cstr_to_string(src_paths_json);
+        let dr = cstr_to_string(dst_remote);
+        let dp = cstr_to_string(dst_dir_path);
+        let val = core.runtime.block_on(
+            core.file_manager
+                .start_transfer_from_ffi(&m, &sr, &sp, &dr, &dp),
+        );
+        string_to_cstr(val.to_string())
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"jobId":"","error":"panic in putair_fm_start_transfer"}"#.to_string(),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_cancel_transfer(job_id: *const c_char) -> bool {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return false;
+        };
+        let jid = cstr_to_string(job_id);
+        core.runtime
+            .block_on(core.file_manager.cancel_transfer(&jid))
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_get_public_link(
+    window_id: *const c_char,
+    item_path: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"url":"","error":"Core not initialized"}"#.to_string(),
+            );
+        };
+        let wid = cstr_to_string(window_id);
+        let path = cstr_to_string(item_path);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.public_link_in_window(&wid, &path));
+        match res {
+            Ok(url) => string_to_cstr(
+                serde_json::json!({ "ok": true, "url": url, "error": "" }).to_string(),
+            ),
+            Err(e) => string_to_cstr(
+                serde_json::json!({ "ok": false, "url": "", "error": e }).to_string(),
+            ),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"url":"","error":"panic in putair_fm_get_public_link"}"#.to_string(),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_empty_trash(window_id: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(r#"{"ok":false,"error":"Core not initialized"}"#.to_string());
+        };
+        let wid = cstr_to_string(window_id);
+        let res = core
+            .runtime
+            .block_on(core.file_manager.empty_trash_in_window(&wid));
+        match res {
+            Ok(()) => string_to_cstr(serde_json::json!({ "ok": true, "error": "" }).to_string()),
+            Err(e) => string_to_cstr(serde_json::json!({ "ok": false, "error": e }).to_string()),
+        }
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(r#"{"ok":false,"error":"panic in putair_fm_empty_trash"}"#.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_apply_proxy(proxy_url: *const c_char) -> bool {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return false;
+        };
+        let proxy = cstr_to_string(proxy_url);
+        core.file_manager.apply_proxy_url(&proxy)
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_get_providers_catalog_json(
+    search_query: *const c_char,
+    category: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let q = cstr_to_string(search_query);
+        let cat = cstr_to_string(category);
+        if let Some(core) = PutAirCore::get() {
+            string_to_cstr(core.file_manager.query_providers_catalog_json(&q, &cat))
+        } else {
+            let empty_counts = std::collections::HashMap::new();
+            string_to_cstr(crate::rclone_providers::query_providers_json(
+                &q,
+                &cat,
+                &empty_counts,
+                crate::rclone_bridge::is_rclone_available(),
+            ))
+        }
+    })
+    .unwrap_or_else(|_| string_to_cstr("[]".to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_get_provider_schema_json(
+    provider_id: *const c_char,
+    sub_provider: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let pid = cstr_to_string(provider_id);
+        let sub = cstr_to_string(sub_provider);
+        if let Some(core) = PutAirCore::get() {
+            string_to_cstr(core.file_manager.get_provider_schema_json(&pid, &sub))
+        } else {
+            string_to_cstr(crate::rclone_providers::get_provider_schema_json(
+                &pid,
+                &sub,
+                crate::rclone_bridge::is_rclone_available(),
+            ))
+        }
+    })
+    .unwrap_or_else(|_| string_to_cstr(r#"{"fields":[],"subProviders":[]}"#.to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_config_step(
+    account_name: *const c_char,
+    provider_type: *const c_char,
+    params_json: *const c_char,
+    state: *const c_char,
+    result: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"done":false,"state":"","error":"Core not initialized","option":null}"#
+                    .to_string(),
+            );
+        };
+        let acct = cstr_to_string(account_name);
+        let ptype = cstr_to_string(provider_type);
+        let params = cstr_to_string(params_json);
+        let st = cstr_to_string(state);
+        let res_in = cstr_to_string(result);
+        let out = core.runtime.block_on(
+            core.file_manager
+                .config_step(&acct, &ptype, &params, &st, &res_in),
+        );
+        string_to_cstr(out.to_string())
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"done":false,"state":"","error":"panic in putair_fm_config_step","option":null}"#
+                .to_string(),
+        )
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn putair_free_string(ptr_in: *mut c_char) {
     let _ = catch_unwind(|| {
@@ -837,5 +1459,6 @@ pub unsafe extern "C" fn putair_shutdown() {
         if let Some(core) = PutAirCore::get() {
             core.uploader.cancel_all();
         }
+        crate::rclone_bridge::shutdown_rclone();
     });
 }
