@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -219,11 +219,11 @@ fun FmAccountSwitcherOverlay(
                     .fillMaxWidth()
                     .heightIn(max = 280.dp)
             ) {
-                items(
+                itemsIndexed(
                     items = accountsForProvider.items,
-                    key = { "${it.providerType}:${it.name}" },
-                    contentType = { "account_row" }
-                ) { acct ->
+                    key = { idx, acct -> "${acct.providerType}:${acct.name}#$idx" },
+                    contentType = { _, _ -> "account_row" }
+                ) { _, acct ->
                     val isActive = acct.name == activeAccountName
                     Row(
                         modifier = Modifier
@@ -1001,11 +1001,11 @@ fun CopyMoveDestinationOverlay(
                     .heightIn(max = 180.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(
+                itemsIndexed(
                     items = allAccounts.items,
-                    key = { "${it.providerType}:${it.name}" },
-                    contentType = { "dest_account" }
-                ) { acct ->
+                    key = { idx, acct -> "${acct.providerType}:${acct.name}#$idx" },
+                    contentType = { _, _ -> "dest_account" }
+                ) { _, acct ->
                     val isChosen = selectedRemote == acct.name
                     Row(
                         modifier = Modifier

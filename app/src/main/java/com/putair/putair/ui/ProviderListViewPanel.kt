@@ -31,7 +31,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -477,11 +477,11 @@ private fun ProviderCategoryChipStrip(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        items(
+        itemsIndexed(
             items = chips.items,
-            key = { it.key },
-            contentType = { "category_chip" }
-        ) { chip ->
+            key = { idx, chip -> "${chip.key}#$idx" },
+            contentType = { _, _ -> "category_chip" }
+        ) { _, chip ->
             val isSelected = selectedKey == chip.key
             Box(
                 modifier = Modifier
@@ -526,11 +526,11 @@ private fun ProviderCatalogList(
             .testTag("fm_provider_list_lazy"),
         contentPadding = PaddingValues(vertical = 4.dp)
     ) {
-        items(
+        itemsIndexed(
             items = items.items,
-            key = { it.key },
-            contentType = { "provider_row" }
-        ) { provider ->
+            key = { idx, provider -> "${provider.key}#$idx" },
+            contentType = { _, _ -> "provider_row" }
+        ) { _, provider ->
             ProviderRow(
                 provider = provider,
                 isSelected = provider.id.equals(activeProviderId, ignoreCase = true),

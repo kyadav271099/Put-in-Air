@@ -2946,23 +2946,51 @@ impl FileManagerEngine {
             rclone_providers::display_name_for_provider(active_provider);
         let provider_account_counts = Self::compute_provider_account_counts_locked(&st);
 
-        let accounts_for_active_provider: Vec<&RemoteAccount> = st
+        let mut seen_all_accts = std::collections::HashSet::with_capacity(st.accounts.len());
+        let dedup_all_accounts: Vec<&RemoteAccount> = st
             .accounts
             .iter()
-            .filter(|a| Self::account_matches_provider(a, active_provider))
+            .filter(|a| seen_all_accts.insert(format!("{}:{}", a.provider_type, a.name)))
             .collect();
 
-        let active_entries: Vec<FileEntry> = active_window
+        let mut seen_provider_accts = std::collections::HashSet::new();
+        let accounts_for_active_provider: Vec<&RemoteAccount> = dedup_all_accounts
+            .iter()
+            .copied()
+            .filter(|a| {
+                Self::account_matches_provider(a, active_provider)
+                    && seen_provider_accts.insert(a.name.as_str())
+            })
+            .collect();
+
+        let mut active_entries: Vec<FileEntry> = active_window
             .map(|w| w.entries.clone())
             .unwrap_or_default();
+        if active_entries.iter().any(|e| e.unique_key.is_empty()) {
+            assign_unique_keys(&mut active_entries);
+        }
 
         let active_quota: QuotaInfo = active_window
             .map(|w| w.quota.clone())
             .unwrap_or_default();
 
-        let active_transfer_list: Vec<&FmTransferRecord> = st
+        let mut seen_windows = std::collections::HashSet::with_capacity(st.windows.len());
+        let dedup_windows: Vec<&FileWindowState> = st
+            .windows
+            .iter()
+            .filter(|w| seen_windows.insert(w.window_id.as_str()))
+            .collect();
+
+        let mut seen_transfers = std::collections::HashSet::with_capacity(st.transfers.len());
+        let dedup_transfers: Vec<&FmTransferRecord> = st
             .transfers
             .iter()
+            .filter(|t| seen_transfers.insert(t.id.as_str()))
+            .collect();
+
+        let active_transfer_list: Vec<&FmTransferRecord> = dedup_transfers
+            .iter()
+            .copied()
             .filter(|t| t.status == "ACTIVE")
             .collect();
 
@@ -2979,16 +3007,16 @@ impl FileManagerEngine {
             "providerAccountCounts": provider_account_counts,
             "prefs": st.prefs,
             "providers": [],
-            "allAccounts": st.accounts,
-            "accounts": st.accounts,
+            "allAccounts": dedup_all_accounts,
+            "accounts": dedup_all_accounts,
             "activeWindowId": st.active_window_id,
             "accountsForActiveProvider": accounts_for_active_provider,
             "activeProviderAccounts": accounts_for_active_provider,
             "entries": active_entries,
             "quota": active_quota,
-            "windows": st.windows,
+            "windows": dedup_windows,
             "activeTransfers": active_transfer_list,
-            "transfers": st.transfers,
+            "transfers": dedup_transfers,
             "activeTransferCount": active_transfer_count
         })
         .to_string()
@@ -3197,7 +3225,10 @@ pub fn apply_sort_and_filter(
                     .then_with(|| natural_cmp(&a.name, &b.name))
             }
             _ => natural_cmp(&a.name, &b.name),
-        };
+        }
+        .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| a.remote_id.cmp(&b.remote_id))
+        .then_with(|| a.id.cmp(&b.id));
 
         if asc {
             base_ord
@@ -3206,7 +3237,34 @@ pub fn apply_sort_and_filter(
         }
     });
 
+    assign_unique_keys(&mut filtered);
     filtered
+}
+
+/// Assigns a guaranteed-unique `unique_key` to every `FileEntry` in a directory listing.
+/// Prevents duplicate-key crashes on cloud providers (e.g. Google Drive) where multiple
+/// files or folders can share the exact same name/path within a directory.
+fn assign_unique_keys(entries: &mut [FileEntry]) {
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for entry in entries.iter_mut() {
+        let rid = if !entry.remote_id.is_empty() {
+            entry.remote_id.as_str()
+        } else {
+            entry.id.as_str()
+        };
+        let base = if !rid.is_empty() {
+            format!("{}::{}", entry.path, rid)
+        } else {
+            format!("{}::{}::{}", entry.path, entry.is_dir, entry.size)
+        };
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            entry.unique_key = base;
+        } else {
+            entry.unique_key = format!("{}#{}", base, *count);
+        }
+    }
 }
 
 fn format_fm_bytes(bytes: u64) -> String {

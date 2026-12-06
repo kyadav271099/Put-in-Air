@@ -30,7 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1068,10 +1068,7 @@ private fun AccountConfigureSection(
                 if (form.isGoogleDrive) {
                     GoogleDriveCustomClientTipCard(
                         onOpenConsole = {
-                            val consoleUrl = "https://console.cloud.google.com/apis/credentials"
-                            if (!launchChromeCustomTabOrBrowser(context, consoleUrl)) {
-                                onOpenUrlInBrowser?.invoke(consoleUrl)
-                            }
+                            onOpenUrlInBrowser?.invoke("https://console.cloud.google.com/apis/credentials")
                         }
                     )
                 }
@@ -1546,11 +1543,7 @@ private fun OAuthPrimarySignInCard(
         }
 
         Text(
-            text = if (isGoogleProvider) {
-                "Sign in securely via Chrome Custom Tabs. Your account connects and persists automatically with zero copy-paste."
-            } else {
-                "Authorize directly in the built-in browser. Your account connects and saves automatically with zero copy-paste."
-            },
+            text = "Authorize directly in the built-in in-app browser. Your account connects and saves automatically with zero copy-paste.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant
         )
@@ -2185,11 +2178,11 @@ private fun SearchableProviderPickerOverlay(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                items(
+                itemsIndexed(
                     items = providers.items,
-                    key = { it.key },
-                    contentType = { "picker_provider_row" }
-                ) { p ->
+                    key = { idx, p -> "${p.key}#$idx" },
+                    contentType = { _, _ -> "picker_provider_row" }
+                ) { _, p ->
                     val active = p.id.equals(selectedProviderId, ignoreCase = true)
                     Row(
                         modifier = Modifier

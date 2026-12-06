@@ -33,8 +33,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -554,11 +554,11 @@ private fun FmWindowStrip(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            items(
+            itemsIndexed(
                 items = windows.items,
-                key = { it.windowId },
-                contentType = { "window_tab" }
-            ) { win ->
+                key = { idx, win -> "${win.windowId}#$idx" },
+                contentType = { _, _ -> "window_tab" }
+            ) { _, win ->
                 FmWindowChip(
                     window = win,
                     selected = win.windowId == activeWindowId,
@@ -1233,11 +1233,11 @@ private fun FmFileList(
             .testTag(if (compact) "fm_entries_compact_list" else "fm_entries_detailed_list"),
         contentPadding = PaddingValues(bottom = 88.dp)
     ) {
-        items(
+        itemsIndexed(
             items = entries.items,
-            key = { it.path },
-            contentType = { if (it.isDir) "dir_row" else "file_row" }
-        ) { entry ->
+            key = { idx, entry -> "${entry.uniqueKey.ifBlank { entry.path }}#$idx" },
+            contentType = { _, entry -> if (entry.isDir) "dir_row" else "file_row" }
+        ) { _, entry ->
             FmFileRow(
                 entry = entry,
                 compact = compact,
@@ -1388,11 +1388,11 @@ private fun FmFileGrid(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        items(
+        itemsIndexed(
             items = entries.items,
-            key = { it.path },
-            contentType = { if (it.isDir) "dir_tile" else "file_tile" }
-        ) { entry ->
+            key = { idx, entry -> "${entry.uniqueKey.ifBlank { entry.path }}#$idx" },
+            contentType = { _, entry -> if (entry.isDir) "dir_tile" else "file_tile" }
+        ) { _, entry ->
             FmFileGridTile(
                 entry = entry,
                 compact = compact,
@@ -1713,14 +1713,12 @@ private fun FmOverlaysHost(
         }
     }
 
-    // Dedicated in-window OAuth browser / Chrome Custom Tabs waiting overlay
+    // Dedicated in-window OAuth WebView overlay (100% in-app for all cloud providers)
     uiState.activeOAuthBrowser?.let { oauthReq ->
         InAppOAuthBrowserOverlay(
             request = oauthReq,
             statusMessage = uiState.oauthStatusMessage,
             onCancel = { controller.cancelOAuthLogin(context) },
-            onCustomTabLaunched = controller::markExternalOAuthBrowserLaunched,
-            onError = { err -> controller.onOAuthFailed(context, err) },
             modifier = Modifier.fillMaxSize()
         )
     }

@@ -180,6 +180,10 @@ pub struct FileEntry {
     pub writable: bool,
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub remote_id: String,
+    #[serde(default)]
+    pub unique_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1423,8 +1427,9 @@ fn parse_rclone_list_items(resp: &Value) -> Vec<FileEntry> {
                     "application/octet-stream".to_string()
                 }
             });
-        let id = item
+        let remote_id = item
             .get("ID")
+            .or_else(|| item.get("id"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -1438,7 +1443,9 @@ fn parse_rclone_list_items(resp: &Value) -> Vec<FileEntry> {
             mime,
             readable: true,
             writable: true,
-            id,
+            id: remote_id.clone(),
+            remote_id,
+            unique_key: String::new(),
         });
     }
     out

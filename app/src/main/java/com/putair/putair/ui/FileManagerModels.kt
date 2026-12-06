@@ -28,7 +28,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.putair.putair.NativeBridge
-import com.putair.putair.upload.UploadForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -133,6 +132,8 @@ data class FmFileEntryUi(
     val readable: Boolean,
     val writable: Boolean,
     val id: String,
+    val remoteId: String = "",
+    val uniqueKey: String = "",
     val fileKind: FmFileKind = FmFileKind.OTHER,
     val formattedSize: String = "",
     val formattedDate: String = "—",
@@ -490,8 +491,6 @@ class FileManagerController(
     private val oauthPollInFlight = AtomicBoolean(false)
     private var searchDebounceJob: Job? = null
     private var lastSyncedWindowId: String = ""
-    @Volatile
-    private var externalOAuthInProgress: Boolean = false
 
     private val _uiState = MutableStateFlow(
         FmScreenUiState(hasLocalAllFilesAccess = FileManagerStorageGlue.hasAllFilesAccess())
@@ -533,7 +532,6 @@ class FileManagerController(
         paramsJson: String
     ) {
         val winId = _uiState.value.activeWindowId
-        externalOAuthInProgress = false
         _uiState.update {
             it.copy(
                 oauthActive = true,
@@ -568,7 +566,6 @@ class FileManagerController(
      * the single reactive poller so any subsequent authUrl, step, or completion fires immediately.
      */
     fun continueOAuthStep(context: Context, answer: String) {
-        externalOAuthInProgress = false
         _uiState.update {
             it.copy(
                 oauthActive = true,
@@ -586,11 +583,9 @@ class FileManagerController(
     }
 
     /**
-     * Cancels any active OAuth session cleanly and releases OAuth keep-alive FGS.
+     * Cancels any active in-app OAuth session cleanly.
      */
     fun cancelOAuthLogin(context: Context) {
-        externalOAuthInProgress = false
-        UploadForegroundService.stopOAuthKeepAlive(context)
         _uiState.update {
             it.copy(
                 oauthActive = false,
@@ -624,10 +619,6 @@ class FileManagerController(
         }
     }
 
-    fun markExternalOAuthBrowserLaunched() {
-        externalOAuthInProgress = true
-    }
-
     fun clearPendingOAuthStep() {
         _uiState.update {
             if (it.pendingOAuthStep == null && it.oauthErrorNotice == null) {
@@ -639,8 +630,6 @@ class FileManagerController(
     }
 
     fun onOAuthFailed(context: Context, error: String) {
-        externalOAuthInProgress = false
-        UploadForegroundService.stopOAuthKeepAlive(context)
         val cleanErr = error.ifBlank { "OAuth sign-in failed." }
         _uiState.update {
             it.copy(
@@ -718,8 +707,6 @@ class FileManagerController(
             }
 
             "completed" -> {
-                externalOAuthInProgress = false
-                UploadForegroundService.stopOAuthKeepAlive(context)
                 scope.launch(Dispatchers.IO) {
                     runCatching { CookieManager.getInstance().flush() }
                 }
@@ -759,8 +746,6 @@ class FileManagerController(
             }
 
             "needs_step" -> {
-                externalOAuthInProgress = false
-                UploadForegroundService.stopOAuthKeepAlive(context)
                 scope.launch(Dispatchers.IO) {
                     runCatching { CookieManager.getInstance().flush() }
                 }
@@ -790,15 +775,13 @@ class FileManagerController(
             }
 
             "error" -> {
-                if (cur.oauthActive || externalOAuthInProgress || cur.activeOAuthBrowser != null) {
+                if (cur.oauthActive || cur.activeOAuthBrowser != null) {
                     onOAuthFailed(context, parsed.error)
                 }
             }
 
             "cancelled", "idle" -> {
-                if (cur.oauthActive || externalOAuthInProgress || cur.activeOAuthBrowser != null) {
-                    externalOAuthInProgress = false
-                    UploadForegroundService.stopOAuthKeepAlive(context)
+                if (cur.oauthActive || cur.activeOAuthBrowser != null) {
                     _uiState.update {
                         it.copy(
                             oauthActive = false,
@@ -814,9 +797,7 @@ class FileManagerController(
 
     fun checkOAuthStatusOnResume(context: Context) {
         val cur = _uiState.value
-        val shouldCheck = cur.oauthActive ||
-            externalOAuthInProgress ||
-            cur.activeOAuthBrowser != null
+        val shouldCheck = cur.oauthActive || cur.activeOAuthBrowser != null
         if (!shouldCheck) return
         pollOAuthStatusOnce(context)
     }
@@ -1755,6 +1736,9 @@ private fun parseEntriesArray(arr: JSONArray?): StableList<FmFileEntryUi> {
         val formattedSize = if (isDir) "Folder" else formatFmBytes(size)
         val formattedDate = formatFmDate(modTimeMs)
         val subtitle = if (modTimeMs > 0L) "$formattedSize • $formattedDate" else formattedSize
+        val id = obj.optString("id", "")
+        val remoteId = obj.optString("remoteId", "").ifBlank { id }
+        val uniqueKey = obj.optString("uniqueKey", "")
         out.add(
             FmFileEntryUi(
                 name = name,
@@ -1765,7 +1749,9 @@ private fun parseEntriesArray(arr: JSONArray?): StableList<FmFileEntryUi> {
                 mime = mime,
                 readable = obj.optBoolean("readable", true),
                 writable = obj.optBoolean("writable", true),
-                id = obj.optString("id", ""),
+                id = id,
+                remoteId = remoteId,
+                uniqueKey = uniqueKey,
                 fileKind = classifyFileKind(name, mime, isDir),
                 formattedSize = formattedSize,
                 formattedDate = formattedDate,
