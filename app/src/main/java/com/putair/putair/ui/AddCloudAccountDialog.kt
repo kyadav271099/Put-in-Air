@@ -8,23 +8,30 @@ import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -56,13 +63,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -73,7 +78,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,7 +90,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -96,8 +105,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.putair.putair.NativeBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -111,17 +118,22 @@ enum class AddAccountTab {
 }
 
 private val OAUTH_URL_REGEX = Regex("https?://[^\\s\"'<>\\])]+")
+private val LoginOverlaySheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 
 /**
- * Dynamic Material 3 Expressive setup sheet for connecting any rclone cloud storage provider
+ * In-window Material 3 Expressive overlay for connecting any rclone cloud storage provider
  * or importing/exporting `rclone.conf`.
  *
+ * Rendered directly inside `FileManagerScreen`'s root `Box` (NO `ModalBottomSheet` or separate
+ * `Dialog` window!) so it shares `MainActivity`'s `windowSoftInputMode="adjustResize"`.
+ * Minimizing the soft keyboard or pressing Back while the IME is visible ONLY hides the IME
+ * and NEVER destroys the login screen or typed credentials.
+ *
  * Strictly minimal Kotlin glue:
- * - Loads provider fields dynamically from `NativeBridge.fmGetProviderSchemaJson(providerId, subProvider)` on `Dispatchers.IO`.
+ * - Loads provider fields dynamically from `NativeBridge.fmGetProviderSchemaJson(providerId, subProvider)` on `Dispatchers.IO` and parses on `Dispatchers.Default`.
  * - Submits via `NativeBridge.fmConfigStep(...)` and handles multi-step interactive continuation
  *   (OAuth2 login URLs, 2FA TOTP prompts, OneDrive drive selection, etc.) until rclone finishes.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddCloudAccountDialog(
     initialProviderId: String,
@@ -131,11 +143,15 @@ fun AddCloudAccountDialog(
     onDismiss: () -> Unit,
     onAccountAdded: (providerType: String, accountName: String) -> Unit,
     onConfImported: (count: Int) -> Unit,
-    onMessage: (String) -> Unit
+    onMessage: (String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
 
     val cleanedInitialId = remember(initialProviderId) {
         val trimmed = initialProviderId.trim()
@@ -166,15 +182,15 @@ fun AddCloudAccountDialog(
     val passwordVisible = remember { mutableStateMapOf<String, Boolean>() }
     var showAdvanced by remember { mutableStateOf(false) }
     var subProviderMenuExpanded by remember { mutableStateOf(false) }
-    var showProviderPickerDialog by remember { mutableStateOf(false) }
+    var showProviderPickerOverlay by remember { mutableStateOf(false) }
 
     // Interactive rclone config/create state-machine continuation
     var activeConfigStep by remember { mutableStateOf<FmConfigStepResultUi?>(null) }
     var stepAnswer by remember { mutableStateOf("") }
     var stepAnswerPasswordVisible by remember { mutableStateOf(false) }
 
-    // OAuth loopback WebView helper
-    var showOAuthHelperDialog by remember { mutableStateOf(false) }
+    // OAuth loopback WebView helper (also rendered in-window)
+    var showOAuthHelperOverlay by remember { mutableStateOf(false) }
     var oauthUrlInput by remember { mutableStateOf("") }
 
     // rclone.conf import/export state
@@ -183,7 +199,26 @@ fun AddCloudAccountDialog(
     var inlineError by remember { mutableStateOf<String?>(null) }
     var inlineSuccess by remember { mutableStateOf<String?>(null) }
 
-    // Fetch exact provider schema from Rust on Dispatchers.IO whenever provider or sub-provider changes
+    // Explicit IME-first Back handling: hiding the keyboard NEVER closes the login screen!
+    BackHandler(enabled = true) {
+        when {
+            imeVisible -> {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+            }
+            showOAuthHelperOverlay -> {
+                showOAuthHelperOverlay = false
+            }
+            showProviderPickerOverlay -> {
+                showProviderPickerOverlay = false
+            }
+            else -> {
+                onDismiss()
+            }
+        }
+    }
+
+    // Fetch exact provider schema from Rust on Dispatchers.IO & parse on Dispatchers.Default
     LaunchedEffect(selectedProviderId, selectedSubProvider) {
         if (selectedProviderId.isBlank()) return@LaunchedEffect
         isLoadingSchema = true
@@ -191,10 +226,14 @@ fun AddCloudAccountDialog(
         inlineSuccess = null
         activeConfigStep = null
         stepAnswer = ""
-        val raw = withContext(Dispatchers.IO) {
-            NativeBridge.fmGetProviderSchemaJson(selectedProviderId, selectedSubProvider)
+        val provId = selectedProviderId
+        val subProv = selectedSubProvider
+        val parsed = withContext(Dispatchers.IO) {
+            val raw = NativeBridge.fmGetProviderSchemaJson(provId, subProv)
+            withContext(Dispatchers.Default) {
+                parseFmProviderSchema(raw)
+            }
         }
-        val parsed = parseFmProviderSchema(raw)
         schema = parsed
         isLoadingSchema = false
 
@@ -291,23 +330,28 @@ fun AddCloudAccountDialog(
             currentSchema.rcloneType
         }
 
+        keyboardController?.hide()
+        focusManager.clearFocus()
+
         scope.launch {
             isBusy = true
             inlineError = null
             inlineSuccess = null
             val paramsJson = buildParamsJson()
-            val raw = withContext(Dispatchers.IO) {
-                NativeBridge.fmConfigStep(
+            val res = withContext(Dispatchers.IO) {
+                val raw = NativeBridge.fmConfigStep(
                     accountName = cleanName,
                     providerType = effectiveProviderType,
                     paramsJson = paramsJson,
                     state = stateToken,
                     result = answer
                 )
+                withContext(Dispatchers.Default) {
+                    parseFmConfigStepResult(raw)
+                }
             }
             isBusy = false
 
-            val res = parseFmConfigStepResult(raw)
             when {
                 res.ok && res.done -> {
                     activeConfigStep = null
@@ -338,603 +382,673 @@ fun AddCloudAccountDialog(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp
+    // In-window overlay root sharing MainActivity's adjustResize window
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
+            // Consume scrim touches WITHOUT dismissing so users never lose typed login credentials
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .testTag("fm_add_account_overlay")
     ) {
-        Column(
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            shape = LoginOverlaySheetShape,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(top = 12.dp)
+                .navigationBarsPadding()
+                .imePadding()
+                .testTag("fm_add_account_sheet")
         ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (activeTab == AddAccountTab.CONFIGURE) {
-                        "Connect Cloud Account"
-                    } else {
-                        "rclone.conf Import / Export"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("fm_add_account_close")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close"
-                    )
-                }
-            }
-
-            // Mode switcher: Configure Account vs rclone.conf
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = activeTab == AddAccountTab.CONFIGURE,
-                    onClick = {
-                        activeTab = AddAccountTab.CONFIGURE
-                        inlineError = null
-                        inlineSuccess = null
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    modifier = Modifier.testTag("fm_tab_configure_account")
-                ) {
-                    Text("Account Setup", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = activeTab == AddAccountTab.RCLONE_CONF,
-                    onClick = {
-                        activeTab = AddAccountTab.RCLONE_CONF
-                        inlineError = null
-                        inlineSuccess = null
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    modifier = Modifier.testTag("fm_tab_rclone_conf")
-                ) {
-                    Text("rclone.conf", maxLines = 1)
-                }
-            }
-
-            if (activeTab == AddAccountTab.CONFIGURE) {
-                // Provider Picker Card (opens searchable native Rust catalog dialog)
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(14.dp),
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Sticky Header Bar (explicit Close / Cancel actions)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { showProviderPickerDialog = true }
-                        .testTag("fm_add_account_provider_picker")
+                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Text(
+                        text = if (activeTab == AddAccountTab.CONFIGURE) {
+                            "Connect Cloud Account"
+                        } else {
+                            "rclone.conf Import / Export"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onDismiss()
+                        },
+                        modifier = Modifier.testTag("fm_add_account_cancel")
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = providerDisplayIcon(schema?.providerId ?: selectedProviderId),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = schema?.displayName ?: selectedProviderId,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val subtitle = schema?.description?.takeIf { it.isNotBlank() }
-                                ?: schema?.categoryLabel
-                                ?: "Tap to choose any rclone provider"
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Text("Cancel")
+                    }
+                    IconButton(
+                        onClick = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("fm_add_account_close")
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.ExpandMore,
-                            contentDescription = "Choose cloud provider"
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close"
                         )
                     }
                 }
 
-                if (isLoadingSchema && schema == null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-                    }
-                } else {
-                    val activeSchema = schema
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
 
-                    // Account Name (supports unlimited accounts per provider)
-                    OutlinedTextField(
-                        value = accountName,
-                        onValueChange = {
-                            accountName = it
-                            accountNameEditedByUser = true
-                        },
-                        label = { Text("Account Name (e.g., gdrive_work, mega_2, r2_media)") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("fm_add_account_name_input")
-                    )
-
-                    // Optional Sub-Provider / Vendor dropdown when provider/vendor has Examples
-                    val subProviders = activeSchema?.subProviders.orEmpty()
-                    if (subProviders.isNotEmpty() && activeSchema != null) {
-                        val subKey = if (activeSchema.rcloneType == "webdav") "vendor" else "provider"
-                        val currentSubVal = selectedSubProvider.ifBlank {
-                            fieldValues[subKey].orEmpty()
+                // Scrollable Login / Setup Content (auto-resizes cleanly with IME)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Mode switcher: Configure Account vs rclone.conf
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = activeTab == AddAccountTab.CONFIGURE,
+                            onClick = {
+                                activeTab = AddAccountTab.CONFIGURE
+                                inlineError = null
+                                inlineSuccess = null
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            modifier = Modifier.testTag("fm_tab_configure_account")
+                        ) {
+                            Text("Account Setup", maxLines = 1)
                         }
-                        val currentSubLabel = subProviders
-                            .firstOrNull { it.value.equals(currentSubVal, ignoreCase = true) }
-                            ?.let { "${it.label} (${it.value})" }
-                            ?: currentSubVal.ifBlank { "Select vendor / sub-provider" }
+                        SegmentedButton(
+                            selected = activeTab == AddAccountTab.RCLONE_CONF,
+                            onClick = {
+                                activeTab = AddAccountTab.RCLONE_CONF
+                                inlineError = null
+                                inlineSuccess = null
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            modifier = Modifier.testTag("fm_tab_rclone_conf")
+                        ) {
+                            Text("rclone.conf", maxLines = 1)
+                        }
+                    }
 
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                shape = RoundedCornerShape(12.dp),
+                    if (activeTab == AddAccountTab.CONFIGURE) {
+                        // Provider Picker Card (opens in-window searchable Rust catalog overlay)
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                    showProviderPickerOverlay = true
+                                }
+                                .testTag("fm_add_account_provider_picker")
+                        ) {
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .border(
-                                        width = 1.dp,
-                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
-                                        shape = RoundedCornerShape(12.dp)
-                                    )
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { subProviderMenuExpanded = true }
-                                    .testTag("fm_sub_provider_picker")
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
+                                Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (activeSchema.rcloneType == "webdav") {
-                                                "WebDAV Vendor"
-                                            } else {
-                                                "S3 / Sub-Provider"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                        Text(
-                                            text = currentSubLabel,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
                                     Icon(
-                                        imageVector = Icons.Rounded.ArrowDropDown,
-                                        contentDescription = "Choose sub-provider"
+                                        imageVector = providerDisplayIcon(schema?.providerId ?: selectedProviderId),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(19.dp)
                                     )
                                 }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = schema?.displayName ?: selectedProviderId,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val subtitle = schema?.description?.takeIf { it.isNotBlank() }
+                                        ?: schema?.categoryLabel
+                                        ?: "Tap to choose any rclone provider"
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.ExpandMore,
+                                    contentDescription = "Choose cloud provider"
+                                )
                             }
+                        }
 
-                            DropdownMenu(
-                                expanded = subProviderMenuExpanded,
-                                onDismissRequest = { subProviderMenuExpanded = false },
-                                modifier = Modifier.heightIn(max = 320.dp)
+                        if (isLoadingSchema && schema == null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                subProviders.forEach { sp ->
-                                    val chosen = sp.value.equals(currentSubVal, ignoreCase = true)
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
+                                CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                            }
+                        } else {
+                            val activeSchema = schema
+
+                            // Account Name (supports unlimited accounts per provider)
+                            OutlinedTextField(
+                                value = accountName,
+                                onValueChange = {
+                                    accountName = it
+                                    accountNameEditedByUser = true
+                                },
+                                label = { Text("Account Name (e.g., gdrive_work, mega_2, r2_media)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("fm_add_account_name_input")
+                            )
+
+                            // Optional Sub-Provider / Vendor dropdown when provider/vendor has Examples
+                            val subProviders = activeSchema?.subProviders.orEmpty()
+                            if (subProviders.isNotEmpty() && activeSchema != null) {
+                                val subKey = if (activeSchema.rcloneType == "webdav") "vendor" else "provider"
+                                val currentSubVal = selectedSubProvider.ifBlank {
+                                    fieldValues[subKey].orEmpty()
+                                }
+                                val currentSubLabel = subProviders
+                                    .firstOrNull { it.value.equals(currentSubVal, ignoreCase = true) }
+                                    ?.let { "${it.label} (${it.value})" }
+                                    ?: currentSubVal.ifBlank { "Select vendor / sub-provider" }
+
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(
+                                                width = 1.dp,
+                                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { subProviderMenuExpanded = true }
+                                            .testTag("fm_sub_provider_picker")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = sp.label,
-                                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                    text = if (activeSchema.rcloneType == "webdav") {
+                                                        "WebDAV Vendor"
+                                                    } else {
+                                                        "S3 / Sub-Provider"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = currentSubLabel,
+                                                    style = MaterialTheme.typography.bodyMedium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                                if (!sp.label.equals(sp.value, ignoreCase = true)) {
-                                                    Text(
-                                                        text = sp.value,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowDropDown,
+                                                contentDescription = "Choose sub-provider"
+                                            )
+                                        }
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = subProviderMenuExpanded,
+                                        onDismissRequest = { subProviderMenuExpanded = false },
+                                        modifier = Modifier.heightIn(max = 320.dp)
+                                    ) {
+                                        subProviders.forEach { sp ->
+                                            val chosen = sp.value.equals(currentSubVal, ignoreCase = true)
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(
+                                                            text = sp.label,
+                                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        if (!sp.label.equals(sp.value, ignoreCase = true)) {
+                                                            Text(
+                                                                text = sp.value,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                trailingIcon = if (chosen) {
+                                                    {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                onClick = {
+                                                    subProviderMenuExpanded = false
+                                                    selectedProviderId = activeSchema.rcloneType
+                                                    selectedSubProvider = sp.value
                                                 }
-                                            }
-                                        },
-                                        trailingIcon = if (chosen) {
-                                            {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Check,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Active multi-step continuation prompt (OAuth2 URL / 2FA / OneDrive drive selection)
+                            activeConfigStep?.let { step ->
+                                InteractiveConfigStepCard(
+                                    step = step,
+                                    answer = stepAnswer,
+                                    passwordVisible = stepAnswerPasswordVisible,
+                                    isBusy = isBusy,
+                                    onAnswerChange = { stepAnswer = it },
+                                    onTogglePassword = { stepAnswerPasswordVisible = !stepAnswerPasswordVisible },
+                                    onOpenUrl = { url ->
+                                        oauthUrlInput = url
+                                        if (onOpenUrlInBrowser != null) {
+                                            onOpenUrlInBrowser(url)
                                         } else {
-                                            null
-                                        },
-                                        onClick = {
-                                            subProviderMenuExpanded = false
-                                            selectedProviderId = activeSchema.rcloneType
-                                            selectedSubProvider = sp.value
+                                            showOAuthHelperOverlay = true
+                                        }
+                                    },
+                                    onOpenLoopbackHelper = { url ->
+                                        oauthUrlInput = url
+                                        showOAuthHelperOverlay = true
+                                    },
+                                    onPasteClipboard = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                        if (clip.isNotBlank()) {
+                                            stepAnswer = clip.trim()
+                                            inlineSuccess = "Pasted response from clipboard."
+                                        }
+                                    },
+                                    onContinue = { submitConfigStep(step.state, stepAnswer.trim()) },
+                                    onResetStep = {
+                                        activeConfigStep = null
+                                        stepAnswer = ""
+                                        inlineError = null
+                                        inlineSuccess = null
+                                    }
+                                )
+                            }
+
+                            // OAuth2 Helper Card when provider uses OAuth2
+                            val isOAuthProvider = activeSchema?.authKind == "oauth2" || activeSchema?.authType == "oauth"
+                            if (isOAuthProvider && activeSchema != null) {
+                                OAuthHelperCard(
+                                    providerName = activeSchema.displayName,
+                                    providerId = activeSchema.rcloneType,
+                                    tokenValue = fieldValues["token"].orEmpty(),
+                                    onTokenChanged = { fieldValues["token"] = it },
+                                    onOpenLoopbackWebView = {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                        showOAuthHelperOverlay = true
+                                    },
+                                    onPasteClipboard = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                        if (clip.isNotBlank()) {
+                                            fieldValues["token"] = clip.trim()
+                                            inlineSuccess = "Pasted OAuth token from clipboard."
+                                        }
+                                    }
+                                )
+                            }
+
+                            // Dynamically rendered primary & advanced fields from Rust schema
+                            val hasTopSubProviderDropdown = subProviders.isNotEmpty()
+                            val allFields = activeSchema?.fields.orEmpty()
+                            val primaryFields = remember(allFields, isOAuthProvider, hasTopSubProviderDropdown) {
+                                allFields.filter { f ->
+                                    !f.isAdvanced &&
+                                        !(isOAuthProvider && f.name == "token") &&
+                                        !(hasTopSubProviderDropdown && (f.name == "provider" || f.name == "vendor"))
+                                }
+                            }
+                            val advancedFields = remember(allFields, isOAuthProvider, hasTopSubProviderDropdown) {
+                                allFields.filter { f ->
+                                    f.isAdvanced &&
+                                        !(isOAuthProvider && f.name == "token") &&
+                                        !(hasTopSubProviderDropdown && (f.name == "provider" || f.name == "vendor"))
+                                }
+                            }
+
+                            primaryFields.forEach { field ->
+                                DynamicSchemaFieldInput(
+                                    field = field,
+                                    value = fieldValues[field.name].orEmpty(),
+                                    passwordVisible = passwordVisible[field.name] == true,
+                                    onValueChange = { fieldValues[field.name] = it },
+                                    onTogglePassword = {
+                                        passwordVisible[field.name] = !(passwordVisible[field.name] == true)
+                                    }
+                                )
+                            }
+
+                            if (advancedFields.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { showAdvanced = !showAdvanced },
+                                    modifier = Modifier.testTag("fm_toggle_advanced_fields")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (showAdvanced) {
+                                            "Hide Advanced Options (${advancedFields.size})"
+                                        } else {
+                                            "Advanced Options (${advancedFields.size})"
                                         }
                                     )
                                 }
-                            }
-                        }
-                    }
 
-                    // Active multi-step continuation prompt (OAuth2 URL / 2FA / OneDrive drive selection)
-                    activeConfigStep?.let { step ->
-                        InteractiveConfigStepCard(
-                            step = step,
-                            answer = stepAnswer,
-                            passwordVisible = stepAnswerPasswordVisible,
-                            isBusy = isBusy,
-                            onAnswerChange = { stepAnswer = it },
-                            onTogglePassword = { stepAnswerPasswordVisible = !stepAnswerPasswordVisible },
-                            onOpenUrl = { url ->
-                                oauthUrlInput = url
-                                if (onOpenUrlInBrowser != null) {
-                                    onOpenUrlInBrowser(url)
-                                } else {
-                                    showOAuthHelperDialog = true
-                                }
-                            },
-                            onOpenLoopbackHelper = { url ->
-                                oauthUrlInput = url
-                                showOAuthHelperDialog = true
-                            },
-                            onPasteClipboard = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                if (clip.isNotBlank()) {
-                                    stepAnswer = clip.trim()
-                                    inlineSuccess = "Pasted response from clipboard."
-                                }
-                            },
-                            onContinue = { submitConfigStep(step.state, stepAnswer.trim()) },
-                            onResetStep = {
-                                activeConfigStep = null
-                                stepAnswer = ""
-                                inlineError = null
-                                inlineSuccess = null
-                            }
-                        )
-                    }
-
-                    // OAuth2 Helper Card when provider uses OAuth2
-                    val isOAuthProvider = activeSchema?.authKind == "oauth2" || activeSchema?.authType == "oauth"
-                    if (isOAuthProvider && activeSchema != null) {
-                        OAuthHelperCard(
-                            providerName = activeSchema.displayName,
-                            providerId = activeSchema.rcloneType,
-                            tokenValue = fieldValues["token"].orEmpty(),
-                            onTokenChanged = { fieldValues["token"] = it },
-                            onOpenLoopbackWebView = { showOAuthHelperDialog = true },
-                            onPasteClipboard = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                if (clip.isNotBlank()) {
-                                    fieldValues["token"] = clip.trim()
-                                    inlineSuccess = "Pasted OAuth token from clipboard."
+                                AnimatedVisibility(visible = showAdvanced) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        advancedFields.forEach { field ->
+                                            DynamicSchemaFieldInput(
+                                                field = field,
+                                                value = fieldValues[field.name].orEmpty(),
+                                                passwordVisible = passwordVisible[field.name] == true,
+                                                onValueChange = { fieldValues[field.name] = it },
+                                                onTogglePassword = {
+                                                    passwordVisible[field.name] = !(passwordVisible[field.name] == true)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        )
-                    }
 
-                    // Dynamically rendered primary & advanced fields from Rust schema
-                    val hasTopSubProviderDropdown = subProviders.isNotEmpty()
-                    val allFields = activeSchema?.fields.orEmpty()
-                    val primaryFields = remember(allFields, isOAuthProvider, hasTopSubProviderDropdown) {
-                        allFields.filter { f ->
-                            !f.isAdvanced &&
-                                !(isOAuthProvider && f.name == "token") &&
-                                !(hasTopSubProviderDropdown && (f.name == "provider" || f.name == "vendor"))
-                        }
-                    }
-                    val advancedFields = remember(allFields, isOAuthProvider, hasTopSubProviderDropdown) {
-                        allFields.filter { f ->
-                            f.isAdvanced &&
-                                !(isOAuthProvider && f.name == "token") &&
-                                !(hasTopSubProviderDropdown && (f.name == "provider" || f.name == "vendor"))
-                        }
-                    }
+                            InlineStatusBanners(error = inlineError, success = inlineSuccess)
 
-                    primaryFields.forEach { field ->
-                        DynamicSchemaFieldInput(
-                            field = field,
-                            value = fieldValues[field.name].orEmpty(),
-                            passwordVisible = passwordVisible[field.name] == true,
-                            onValueChange = { fieldValues[field.name] = it },
-                            onTogglePassword = {
-                                passwordVisible[field.name] = !(passwordVisible[field.name] == true)
+                            if (activeConfigStep == null) {
+                                Button(
+                                    onClick = { submitConfigStep(stateToken = "", answer = "") },
+                                    enabled = !isBusy && activeSchema != null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("fm_save_account_button")
+                                ) {
+                                    if (isBusy) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    }
+                                    Text("Save & Connect Account")
+                                }
                             }
-                        )
-                    }
-
-                    if (advancedFields.isNotEmpty()) {
-                        TextButton(
-                            onClick = { showAdvanced = !showAdvanced },
-                            modifier = Modifier.testTag("fm_toggle_advanced_fields")
+                        }
+                    } else {
+                        // rclone.conf Import / Export Mode
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (showAdvanced) {
-                                    "Hide Advanced Options (${advancedFields.size})"
-                                } else {
-                                    "Advanced Options (${advancedFields.size})"
-                                }
-                            )
-                        }
-
-                        AnimatedVisibility(visible = showAdvanced) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                advancedFields.forEach { field ->
-                                    DynamicSchemaFieldInput(
-                                        field = field,
-                                        value = fieldValues[field.name].orEmpty(),
-                                        passwordVisible = passwordVisible[field.name] == true,
-                                        onValueChange = { fieldValues[field.name] = it },
-                                        onTogglePassword = {
-                                            passwordVisible[field.name] = !(passwordVisible[field.name] == true)
+                            FilledTonalButton(
+                                onClick = { openConfFileLauncher.launch(arrayOf("*/*")) },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("fm_import_conf_file_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Pick .conf File", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        isBusy = true
+                                        inlineError = null
+                                        val exported = withContext(Dispatchers.IO) {
+                                            NativeBridge.fmExportRcloneConf()
                                         }
-                                    )
-                                }
+                                        isBusy = false
+                                        if (exported.isBlank()) {
+                                            inlineError = "No rclone.conf entries stored yet."
+                                        } else {
+                                            confText = exported
+                                            inlineSuccess = "Loaded current rclone.conf for export."
+                                        }
+                                    }
+                                },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("fm_load_export_conf_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Load Current", maxLines = 1)
                             }
                         }
-                    }
 
-                    InlineStatusBanners(error = inlineError, success = inlineSuccess)
-
-                    if (activeConfigStep == null) {
-                        Button(
-                            onClick = { submitConfigStep(stateToken = "", answer = "") },
-                            enabled = !isBusy && activeSchema != null,
+                        OutlinedTextField(
+                            value = confText,
+                            onValueChange = { confText = it },
+                            label = { Text("Paste rclone.conf contents") },
+                            placeholder = {
+                                Text(
+                                    "[gdrive_1]\ntype = drive\ntoken = {\"access_token\":\"...\"}\n\n[r2_media]\ntype = s3\nprovider = Cloudflare",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            minLines = 6,
+                            maxLines = 12,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("fm_save_account_button")
+                                .testTag("fm_rclone_conf_input")
+                        )
+
+                        InlineStatusBanners(error = inlineError, success = inlineSuccess)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (isBusy) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(18.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    val rawConf = confText.trim()
+                                    if (rawConf.isBlank()) {
+                                        inlineError = "Paste or load a valid rclone.conf first."
+                                        return@Button
+                                    }
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                    scope.launch {
+                                        isBusy = true
+                                        inlineError = null
+                                        inlineSuccess = null
+                                        val parsed = withContext(Dispatchers.IO) {
+                                            val raw = NativeBridge.fmImportRcloneConf(rawConf)
+                                            withContext(Dispatchers.Default) {
+                                                runCatching {
+                                                    val obj = JSONObject(raw)
+                                                    Triple(
+                                                        obj.optBoolean("ok", false),
+                                                        obj.optJSONArray("imported")?.length() ?: 0,
+                                                        obj.optString("error", "")
+                                                    )
+                                                }.getOrDefault(Triple(false, 0, "Import failed."))
+                                            }
+                                        }
+                                        isBusy = false
+                                        if (parsed.first) {
+                                            inlineSuccess = "Imported ${parsed.second} remote(s)."
+                                            onConfImported(parsed.second)
+                                        } else {
+                                            inlineError = parsed.third.ifBlank { "Import failed." }
+                                        }
+                                    }
+                                },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("fm_import_conf_submit")
+                            ) {
+                                Text("Import Remotes")
                             }
-                            Text("Save & Connect Account")
+
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val exported = withContext(Dispatchers.IO) {
+                                            confText.ifBlank { NativeBridge.fmExportRcloneConf() }
+                                        }
+                                        if (exported.isBlank()) {
+                                            inlineError = "Nothing to copy."
+                                        } else {
+                                            confText = exported
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("rclone.conf", exported))
+                                            inlineSuccess = "Copied rclone.conf to clipboard."
+                                            onMessage("Copied rclone.conf")
+                                        }
+                                    }
+                                },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("fm_copy_conf_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy rclone.conf",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = { saveConfFileLauncher.launch("rclone.conf") },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("fm_save_conf_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Save,
+                                    contentDescription = "Save rclone.conf file",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
-                }
-            } else {
-                // rclone.conf Import / Export Mode
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { openConfFileLauncher.launch(arrayOf("*/*")) },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("fm_import_conf_file_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Pick .conf File", maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                isBusy = true
-                                inlineError = null
-                                val exported = withContext(Dispatchers.IO) {
-                                    NativeBridge.fmExportRcloneConf()
-                                }
-                                isBusy = false
-                                if (exported.isBlank()) {
-                                    inlineError = "No rclone.conf entries stored yet."
-                                } else {
-                                    confText = exported
-                                    inlineSuccess = "Loaded current rclone.conf for export."
-                                }
-                            }
-                        },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("fm_load_export_conf_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Load Current", maxLines = 1)
-                    }
-                }
 
-                OutlinedTextField(
-                    value = confText,
-                    onValueChange = { confText = it },
-                    label = { Text("Paste rclone.conf contents") },
-                    placeholder = {
-                        Text(
-                            "[gdrive_1]\ntype = drive\ntoken = {\"access_token\":\"...\"}\n\n[r2_media]\ntype = s3\nprovider = Cloudflare",
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    },
-                    minLines = 6,
-                    maxLines = 12,
-                    textStyle = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("fm_rclone_conf_input")
-                )
-
-                InlineStatusBanners(error = inlineError, success = inlineSuccess)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            val rawConf = confText.trim()
-                            if (rawConf.isBlank()) {
-                                inlineError = "Paste or load a valid rclone.conf first."
-                                return@Button
-                            }
-                            scope.launch {
-                                isBusy = true
-                                inlineError = null
-                                inlineSuccess = null
-                                val raw = withContext(Dispatchers.IO) {
-                                    NativeBridge.fmImportRcloneConf(rawConf)
-                                }
-                                isBusy = false
-                                val resp = runCatching { JSONObject(raw) }.getOrNull()
-                                if (resp?.optBoolean("ok", false) == true) {
-                                    val count = resp.optJSONArray("imported")?.length() ?: 0
-                                    inlineSuccess = "Imported $count remote(s)."
-                                    onConfImported(count)
-                                } else {
-                                    inlineError = resp?.optString("error").orEmpty()
-                                        .ifBlank { "Import failed." }
-                                }
-                            }
-                        },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("fm_import_conf_submit")
-                    ) {
-                        Text("Import Remotes")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                val exported = withContext(Dispatchers.IO) {
-                                    confText.ifBlank { NativeBridge.fmExportRcloneConf() }
-                                }
-                                if (exported.isBlank()) {
-                                    inlineError = "Nothing to copy."
-                                } else {
-                                    confText = exported
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("rclone.conf", exported))
-                                    inlineSuccess = "Copied rclone.conf to clipboard."
-                                    onMessage("Copied rclone.conf")
-                                }
-                            }
-                        },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("fm_copy_conf_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy rclone.conf",
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = { saveConfFileLauncher.launch("rclone.conf") },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("fm_save_conf_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Save,
-                            contentDescription = "Save rclone.conf file",
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
             }
         }
-    }
 
-    if (showProviderPickerDialog) {
-        SearchableProviderPickerDialog(
-            selectedProviderId = schema?.providerId ?: selectedProviderId,
-            onSelect = { chosen ->
-                showProviderPickerDialog = false
-                selectedProviderId = chosen.rcloneType
-                selectedSubProvider = chosen.subProvider
-                accountNameEditedByUser = false
-            },
-            onDismiss = { showProviderPickerDialog = false }
-        )
-    }
+        // In-window searchable provider picker overlay (NO separate Dialog window)
+        if (showProviderPickerOverlay) {
+            SearchableProviderPickerOverlay(
+                selectedProviderId = schema?.providerId ?: selectedProviderId,
+                onSelect = { chosen ->
+                    showProviderPickerOverlay = false
+                    selectedProviderId = chosen.rcloneType
+                    selectedSubProvider = chosen.subProvider
+                    accountNameEditedByUser = false
+                },
+                onDismiss = { showProviderPickerOverlay = false }
+            )
+        }
 
-    if (showOAuthHelperDialog) {
-        OAuthLoopbackWebViewDialog(
-            initialUrl = oauthUrlInput,
-            onDismiss = { showOAuthHelperDialog = false },
-            onCapturedCallback = { captured ->
-                if (activeConfigStep != null) {
-                    stepAnswer = captured
-                    inlineSuccess = "Captured OAuth callback. Tap Continue Setup."
-                } else {
-                    fieldValues["token"] = captured
-                    inlineSuccess = "Captured OAuth callback into token field."
+        // In-window OAuth loopback WebView helper overlay (NO separate Dialog window)
+        if (showOAuthHelperOverlay) {
+            OAuthLoopbackWebViewOverlay(
+                initialUrl = oauthUrlInput,
+                onDismiss = { showOAuthHelperOverlay = false },
+                onCapturedCallback = { captured ->
+                    if (activeConfigStep != null) {
+                        stepAnswer = captured
+                        inlineSuccess = "Captured OAuth callback. Tap Continue Setup."
+                    } else {
+                        fieldValues["token"] = captured
+                        inlineSuccess = "Captured OAuth callback into token field."
+                    }
+                    showOAuthHelperOverlay = false
                 }
-                showOAuthHelperDialog = false
-            }
-        )
+            )
+        }
     }
 }
 
@@ -1434,11 +1548,12 @@ private fun DynamicSchemaFieldInput(
 }
 
 /**
- * Searchable dialog backed directly by Rust `NativeBridge.fmGetProvidersCatalogJson(query, "")`
- * so switching provider inside AddCloudAccountDialog never uses any hardcoded Kotlin list.
+ * In-window searchable provider picker backed directly by Rust
+ * `NativeBridge.fmGetProvidersCatalogJson(query, "")` (off-main-thread JSON parsing,
+ * 150ms debounce, flattened LazyColumn rows, IME-safe BackHandler, NO separate Dialog window).
  */
 @Composable
-private fun SearchableProviderPickerDialog(
+private fun SearchableProviderPickerOverlay(
     selectedProviderId: String,
     onSelect: (FmCatalogProviderUi) -> Unit,
     onDismiss: () -> Unit
@@ -1447,24 +1562,39 @@ private fun SearchableProviderPickerDialog(
     var providers by remember { mutableStateOf<List<FmCatalogProviderUi>>(emptyList()) }
 
     LaunchedEffect(query) {
-        if (query.isNotEmpty()) delay(110L)
-        val raw = withContext(Dispatchers.IO) {
-            NativeBridge.fmGetProvidersCatalogJson(query, "")
+        if (query.isNotEmpty()) delay(150L)
+        val q = query
+        val parsed = withContext(Dispatchers.IO) {
+            val raw = NativeBridge.fmGetProvidersCatalogJson(q, "")
+            withContext(Dispatchers.Default) {
+                parseFmCatalogProviders(raw).filterNot { it.id.equals("local", ignoreCase = true) }
+            }
         }
-        providers = parseFmCatalogProviders(raw).filterNot { it.id.equals("local", ignoreCase = true) }
+        providers = parsed
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 14.dp, vertical = 20.dp),
+        contentAlignment = Alignment.Center
     ) {
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(20.dp),
             tonalElevation = 4.dp,
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(min = 320.dp, max = 560.dp)
+                .fillMaxSize()
+                .testTag("fm_dialog_provider_picker_overlay")
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(
@@ -1477,7 +1607,10 @@ private fun SearchableProviderPickerDialog(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close provider picker")
                     }
                 }
@@ -1495,17 +1628,21 @@ private fun SearchableProviderPickerDialog(
                         .testTag("fm_dialog_provider_search")
                 )
 
+                val colors = MaterialTheme.colorScheme
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    items(providers, key = { it.id }) { p ->
+                    items(
+                        items = providers,
+                        key = { it.id },
+                        contentType = { "picker_provider_row" }
+                    ) { p ->
                         val active = p.id.equals(selectedProviderId, ignoreCase = true)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
                                 .clickable { onSelect(p) }
                                 .padding(horizontal = 10.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1514,7 +1651,7 @@ private fun SearchableProviderPickerDialog(
                             Icon(
                                 imageVector = providerDisplayIcon(p.id),
                                 contentDescription = null,
-                                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = if (active) colors.primary else colors.onSurfaceVariant,
                                 modifier = Modifier.size(19.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
@@ -1528,30 +1665,28 @@ private fun SearchableProviderPickerDialog(
                                 Text(
                                     text = p.description.ifBlank { p.rcloneType },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = colors.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (p.accountCount > 0) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = CircleShape
-                                ) {
-                                    Text(
-                                        text = "${p.accountCount}",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
+                                Text(
+                                    text = "${p.accountCount}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.onPrimaryContainer,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.primaryContainer)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
                             }
                             if (active) {
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = colors.primary,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -1610,12 +1745,12 @@ private fun InlineStatusBanners(
 }
 
 /**
- * Interactive OAuth loopback WebView helper intercepting `http://127.0.0.1:53682` / `localhost:53682`
- * redirects for rclone OAuth2 authorization flows.
+ * In-window interactive OAuth loopback WebView helper intercepting `http://127.0.0.1:53682` /
+ * `localhost:53682` redirects for rclone OAuth2 authorization flows (NO separate Dialog window).
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun OAuthLoopbackWebViewDialog(
+private fun OAuthLoopbackWebViewOverlay(
     initialUrl: String,
     onDismiss: () -> Unit,
     onCapturedCallback: (String) -> Unit
@@ -1626,14 +1761,22 @@ private fun OAuthLoopbackWebViewDialog(
         mutableStateOf("Paste an OAuth authorization URL (redirect_uri=http://127.0.0.1:53682/) and tap Open.")
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.65f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(10.dp)
     ) {
         Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(12.dp),
+            modifier = Modifier.fillMaxSize(),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface
         ) {
@@ -1647,7 +1790,8 @@ private fun OAuthLoopbackWebViewDialog(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AddLink,
@@ -1657,10 +1801,15 @@ private fun OAuthLoopbackWebViewDialog(
                         Text(
                             text = "OAuth Loopback Helper (127.0.0.1:53682)",
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close OAuth helper")
                     }
                 }

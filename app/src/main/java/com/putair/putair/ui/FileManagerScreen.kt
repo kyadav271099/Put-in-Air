@@ -201,10 +201,17 @@ fun FileManagerScreen(
         }
     }
 
+    suspend fun fetchAndParseState(block: () -> String): FmStateSnapshot =
+        withContext(Dispatchers.IO) {
+            val raw = block()
+            withContext(Dispatchers.Default) {
+                parseFmStateSnapshot(raw)
+            }
+        }
+
     fun dispatchStateUpdate(block: () -> String) {
         scope.launch {
-            val raw = withContext(Dispatchers.IO) { block() }
-            state = parseFmStateSnapshot(raw)
+            state = fetchAndParseState(block)
         }
     }
 
@@ -226,16 +233,17 @@ fun FileManagerScreen(
 
     // Hydrate snapshot from Rust whenever native emits fm_state_changed or on first compose
     LaunchedEffect(fmStateVersion) {
-        val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetStateJson() }
-        state = parseFmStateSnapshot(raw)
+        state = fetchAndParseState { NativeBridge.fmGetStateJson() }
     }
 
-    // Poll Rust every 500ms ONLY while active rclone transfers are running
-    LaunchedEffect(state.activeTransferCount > 0) {
-        while (state.activeTransferCount > 0) {
+    // Poll Rust every 500ms ONLY while active rclone transfers are running (zero idle polling)
+    val shouldPollActiveTransfers = state.activeTransfers.isNotEmpty() &&
+        !showProviderSwitcher &&
+        addAccountRequest == null
+    LaunchedEffect(shouldPollActiveTransfers) {
+        while (shouldPollActiveTransfers) {
             delay(500L)
-            val raw = withContext(Dispatchers.IO) { NativeBridge.fmGetStateJson() }
-            state = parseFmStateSnapshot(raw)
+            state = fetchAndParseState { NativeBridge.fmGetStateJson() }
         }
     }
 
@@ -251,16 +259,13 @@ fun FileManagerScreen(
         }
     }
 
-    // Debounced live search forwarded straight to Rust
+    // Debounced live search forwarded straight to Rust (off-main-thread parse)
     LaunchedEffect(searchInput, searchExpanded, activeWindowId) {
         if (activeWindowId.isBlank()) return@LaunchedEffect
         val currentWinQuery = activeWindow?.searchQuery.orEmpty()
         if (searchInput == currentWinQuery) return@LaunchedEffect
         delay(220L)
-        val raw = withContext(Dispatchers.IO) {
-            NativeBridge.fmSetSearchQuery(activeWindowId, searchInput)
-        }
-        state = parseFmStateSnapshot(raw)
+        state = fetchAndParseState { NativeBridge.fmSetSearchQuery(activeWindowId, searchInput) }
     }
 
     // SAF multi-file picker for Upload Files
@@ -475,7 +480,7 @@ fun FileManagerScreen(
                         CompactTopSelectorChip(
                             icon = providerDisplayIcon(activeProviderType),
                             label = activeProviderName,
-                            badgeText = if (state.providers.size > 1) "${state.providers.size}" else null,
+                            badgeText = if (state.providerCount > 1) "${state.providerCount}" else null,
                             contentDescription = stringResource(R.string.fm_switch_provider_cd),
                             highlighted = false,
                             onClick = { showProviderSwitcher = true },
@@ -1042,6 +1047,37 @@ fun FileManagerScreen(
             onDismiss = { showProviderSwitcher = false },
             modifier = Modifier.fillMaxSize()
         )
+
+        // In-Window Cloud Account Setup / Login Overlay (shares MainActivity's adjustResize window;
+        // hiding the soft keyboard or pressing Back while IME is open NEVER destroys this screen)
+        addAccountRequest?.let { req ->
+            AddCloudAccountDialog(
+                initialProviderId = req.providerId,
+                initialSubProvider = req.subProvider,
+                initialTab = req.tab,
+                onOpenUrlInBrowser = onOpenUrlInBrowser,
+                onDismiss = { addAccountRequest = null },
+                onAccountAdded = { providerType, acctName ->
+                    addAccountRequest = null
+                    showMessage("Connected $acctName")
+                    if (activeWindowId.isNotBlank()) {
+                        dispatchStateUpdate {
+                            NativeBridge.fmSelectProvider(activeWindowId, providerType)
+                            NativeBridge.fmSelectAccount(activeWindowId, acctName)
+                        }
+                    } else {
+                        dispatchStateUpdate { NativeBridge.fmGetStateJson() }
+                    }
+                },
+                onConfImported = { count ->
+                    addAccountRequest = null
+                    showMessage("Imported $count remote(s) from rclone.conf")
+                    dispatchStateUpdate { NativeBridge.fmGetStateJson() }
+                },
+                onMessage = { showMessage(it) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 
     // =========================================================================
@@ -1088,34 +1124,6 @@ fun FileManagerScreen(
                 )
             },
             onDismiss = { showAccountSwitcher = false }
-        )
-    }
-
-    addAccountRequest?.let { req ->
-        AddCloudAccountDialog(
-            initialProviderId = req.providerId,
-            initialSubProvider = req.subProvider,
-            initialTab = req.tab,
-            onOpenUrlInBrowser = onOpenUrlInBrowser,
-            onDismiss = { addAccountRequest = null },
-            onAccountAdded = { providerType, acctName ->
-                addAccountRequest = null
-                showMessage("Connected $acctName")
-                if (activeWindowId.isNotBlank()) {
-                    dispatchStateUpdate {
-                        NativeBridge.fmSelectProvider(activeWindowId, providerType)
-                        NativeBridge.fmSelectAccount(activeWindowId, acctName)
-                    }
-                } else {
-                    dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-                }
-            },
-            onConfImported = { count ->
-                addAccountRequest = null
-                showMessage("Imported $count remote(s) from rclone.conf")
-                dispatchStateUpdate { NativeBridge.fmGetStateJson() }
-            },
-            onMessage = { showMessage(it) }
         )
     }
 

@@ -16,15 +16,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -52,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,6 +66,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +81,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+@Immutable
 private data class ProviderCategoryChip(
     val key: String,
     val label: String
@@ -90,11 +97,17 @@ private val PROVIDER_CATEGORY_CHIPS = listOf(
     ProviderCategoryChip(key = "virtual", label = "Virtual")
 )
 
+private val ProviderDrawerShape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)
+private val ProviderSearchBarShape = RoundedCornerShape(24.dp)
+private val ProviderChipShape = RoundedCornerShape(10.dp)
+private val ProviderIconBadgeShape = RoundedCornerShape(11.dp)
+
 /**
  * Top-Bar Right-Side Cloud Provider List View Layout.
  *
  * Strictly minimal Kotlin UI glue over Rust's `NativeBridge.fmGetProvidersCatalogJson(query, category)`.
- * Zero hardcoded provider lists, zero Kotlin search matching, and zero Kotlin sorting.
+ * Zero hardcoded provider lists, zero Kotlin search matching, zero Kotlin sorting, and zero
+ * main-thread JSON parsing or nested `Surface` elevation per row (120fps LazyColumn scroll).
  */
 @Composable
 fun ProviderListViewPanel(
@@ -113,38 +126,39 @@ fun ProviderListViewPanel(
     var totalCatalogCount by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
 
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
     BackHandler(enabled = visible) {
-        onDismiss()
-    }
-
-    // Fetch total rclone catalog count once when panel opens or accounts refresh
-    LaunchedEffect(visible, catalogRefreshKey) {
-        if (!visible) return@LaunchedEffect
-        val allRaw = withContext(Dispatchers.IO) {
-            NativeBridge.fmGetProvidersCatalogJson("", "")
-        }
-        val allParsed = parseFmCatalogProviders(allRaw)
-        if (allParsed.isNotEmpty()) {
-            totalCatalogCount = allParsed.size
-            if (searchQuery.isEmpty() && selectedCategory.isEmpty()) {
-                catalogItems = allParsed
-            }
+        if (imeVisible) {
+            keyboardController?.hide()
+            focusManager.clearFocus()
+        } else {
+            onDismiss()
         }
     }
 
-    // Query Rust provider catalog natively on Dispatchers.IO whenever search or category changes
+    // Single coalesced off-main-thread query + JSON parse whenever panel opens, refreshes, or filters change
     LaunchedEffect(visible, searchQuery, selectedCategory, catalogRefreshKey) {
         if (!visible) return@LaunchedEffect
         if (searchQuery.isNotEmpty()) {
-            delay(110L)
+            delay(150L)
         }
-        isLoading = true
-        val raw = withContext(Dispatchers.IO) {
-            NativeBridge.fmGetProvidersCatalogJson(searchQuery, selectedCategory)
+        if (catalogItems.isEmpty()) {
+            isLoading = true
         }
-        val parsed = parseFmCatalogProviders(raw)
+        val query = searchQuery
+        val category = selectedCategory
+        val parsed = withContext(Dispatchers.IO) {
+            val raw = NativeBridge.fmGetProvidersCatalogJson(query, category)
+            withContext(Dispatchers.Default) {
+                parseFmCatalogProviders(raw)
+            }
+        }
         catalogItems = parsed
-        if (searchQuery.isEmpty() && selectedCategory.isEmpty() && parsed.isNotEmpty()) {
+        if (query.isEmpty() && category.isEmpty() && parsed.isNotEmpty()) {
             totalCatalogCount = parsed.size
         }
         isLoading = false
@@ -165,7 +179,14 @@ fun ProviderListViewPanel(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = onDismiss
+                        onClick = {
+                            if (imeVisible) {
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
+                            } else {
+                                onDismiss()
+                            }
+                        }
                     )
                     .testTag("fm_provider_panel_scrim")
             )
@@ -181,8 +202,8 @@ fun ProviderListViewPanel(
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 4.dp,
-                shadowElevation = 14.dp,
-                shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+                shadowElevation = 10.dp,
+                shape = ProviderDrawerShape,
                 modifier = Modifier
                     .fillMaxWidth(0.84f)
                     .widthIn(min = 296.dp, max = 420.dp)
@@ -194,6 +215,7 @@ fun ProviderListViewPanel(
                         .fillMaxSize()
                         .statusBarsPadding()
                         .navigationBarsPadding()
+                        .imePadding()
                 ) {
                     // ---------------------------------------------------------
                     // Compact Header: Title + Live Count Pill + Import + Close
@@ -222,19 +244,17 @@ fun ProviderListViewPanel(
                                     catalogItems.isNotEmpty() -> "${catalogItems.size} rclone"
                                     else -> "rclone"
                                 }
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = CircleShape
-                                ) {
-                                    Text(
-                                        text = countLabel,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
+                                Text(
+                                    text = countLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primaryContainer)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
                             }
                             Text(
                                 text = "Tap configured to switch or connect new",
@@ -275,71 +295,66 @@ fun ProviderListViewPanel(
                     }
 
                     // ---------------------------------------------------------
-                    // Compact Pill Search Bar (native Rust query)
+                    // Compact Pill Search Bar (native Rust query, 150ms debounce)
                     // ---------------------------------------------------------
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(24.dp),
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 4.dp)
                             .height(42.dp)
+                            .clip(ProviderSearchBarShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                if (searchQuery.isEmpty()) {
-                                    Text(
-                                        text = stringResource(R.string.fm_providers_search_placeholder),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                BasicTextField(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
-                                    singleLine = true,
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("fm_provider_panel_search_input")
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.fm_providers_search_placeholder),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (searchQuery.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .clickable { searchQuery = "" }
-                                        .testTag("fm_provider_panel_search_clear"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Clear search",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("fm_provider_panel_search_input")
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { searchQuery = "" }
+                                    .testTag("fm_provider_panel_search_clear"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear search",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }
@@ -355,7 +370,11 @@ fun ProviderListViewPanel(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        items(PROVIDER_CATEGORY_CHIPS, key = { it.key }) { chip ->
+                        items(
+                            items = PROVIDER_CATEGORY_CHIPS,
+                            key = { it.key },
+                            contentType = { "category_chip" }
+                        ) { chip ->
                             val isSelected = selectedCategory == chip.key
                             FilterChip(
                                 selected = isSelected,
@@ -368,7 +387,7 @@ fun ProviderListViewPanel(
                                         maxLines = 1
                                     )
                                 },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = ProviderChipShape,
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -386,7 +405,7 @@ fun ProviderListViewPanel(
                     )
 
                     // ---------------------------------------------------------
-                    // Pure List View Layout (LazyColumn)
+                    // Pure 120fps Flattened List View Layout (LazyColumn)
                     // ---------------------------------------------------------
                     Box(
                         modifier = Modifier
@@ -456,13 +475,18 @@ fun ProviderListViewPanel(
                             }
 
                             else -> {
+                                val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
                                 LazyColumn(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .testTag("fm_provider_list_lazy"),
                                     contentPadding = PaddingValues(vertical = 6.dp)
                                 ) {
-                                    items(catalogItems, key = { it.id }) { provider ->
+                                    items(
+                                        items = catalogItems,
+                                        key = { it.id },
+                                        contentType = { "provider_row" }
+                                    ) { provider ->
                                         val isLocal = provider.id.equals("local", ignoreCase = true)
                                         val isSelected = provider.id.equals(activeProviderId, ignoreCase = true)
                                         ProviderListItemRow(
@@ -482,7 +506,7 @@ fun ProviderListViewPanel(
                                         )
                                         HorizontalDivider(
                                             thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
+                                            color = dividerColor,
                                             modifier = Modifier.padding(start = 64.dp, end = 14.dp)
                                         )
                                     }
@@ -496,6 +520,10 @@ fun ProviderListViewPanel(
     }
 }
 
+/**
+ * Ultra-flat single-pass provider row for 120fps LazyColumn scrolling.
+ * Zero nested `Surface`/`Card`/shadows or per-frame shape allocations.
+ */
 @Composable
 private fun ProviderListItemRow(
     provider: FmCatalogProviderUi,
@@ -504,55 +532,45 @@ private fun ProviderListItemRow(
     onRowClick: () -> Unit,
     onAddAnotherAccount: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     val badgeBg = when {
-        isSelected -> MaterialTheme.colorScheme.primaryContainer
-        provider.category == "cloud_drives" -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        provider.category == "object_storage" -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
-        provider.category == "protocols" -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-        provider.category == "virtual" -> MaterialTheme.colorScheme.surfaceContainerHighest
-        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+        isSelected -> colors.primaryContainer
+        provider.category == "cloud_drives" -> colors.primaryContainer.copy(alpha = 0.55f)
+        provider.category == "object_storage" -> colors.tertiaryContainer.copy(alpha = 0.65f)
+        provider.category == "protocols" -> colors.secondaryContainer.copy(alpha = 0.65f)
+        provider.category == "virtual" -> colors.surfaceContainerHighest
+        else -> colors.surfaceContainerHigh
     }
     val badgeFg = when {
-        isSelected -> MaterialTheme.colorScheme.onPrimaryContainer
-        provider.category == "cloud_drives" -> MaterialTheme.colorScheme.primary
-        provider.category == "object_storage" -> MaterialTheme.colorScheme.onTertiaryContainer
-        provider.category == "protocols" -> MaterialTheme.colorScheme.onSecondaryContainer
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+        isSelected -> colors.onPrimaryContainer
+        provider.category == "cloud_drives" -> colors.primary
+        provider.category == "object_storage" -> colors.onTertiaryContainer
+        provider.category == "protocols" -> colors.onSecondaryContainer
+        else -> colors.onSurfaceVariant
     }
 
-    val rowBg = if (isSelected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+    val rowModifier = if (isSelected) {
+        Modifier
+            .fillMaxWidth()
+            .background(colors.primaryContainer.copy(alpha = 0.22f))
     } else {
-        Color.Transparent
+        Modifier.fillMaxWidth()
     }
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(rowBg)
+        modifier = rowModifier
             .clickable(onClick = onRowClick)
             .padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp)
             .testTag("fm_provider_row_${provider.id}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Category / Provider Icon Badge
+        // 1. Lightweight Tonal Provider Icon Badge
         Box(
             modifier = Modifier
                 .size(38.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(badgeBg)
-                .then(
-                    if (isSelected) {
-                        Modifier.border(
-                            width = 1.dp,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(11.dp)
-                        )
-                    } else {
-                        Modifier
-                    }
-                ),
+                .clip(ProviderIconBadgeShape)
+                .background(badgeBg),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -563,7 +581,7 @@ private fun ProviderListItemRow(
             )
         }
 
-        // 2. Display Name (bold, 1 line) + concise description/protocol subtitle (1 line)
+        // 2. Display Name (1 line) + concise Rust-truncated subtitle (1 line)
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(1.dp)
@@ -572,137 +590,106 @@ private fun ProviderListItemRow(
                 text = provider.displayName,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isSelected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
+                color = if (isSelected) colors.primary else colors.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val subtitle = buildString {
-                if (provider.description.isNotBlank()) {
-                    append(provider.description)
-                } else if (provider.categoryLabel.isNotBlank()) {
-                    append(provider.categoryLabel)
-                } else {
-                    append(provider.rcloneType)
-                }
-            }
             Text(
-                text = subtitle,
+                text = provider.description.ifBlank { provider.categoryLabel.ifBlank { provider.rcloneType } },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
 
-        // 3. Right-aligned Status Pill (Configured account count or "+ Connect") + Add Another + Check
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            when {
-                isLocal -> {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                        shape = CircleShape
-                    ) {
-                        Text(
-                            text = "Device",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-
-                provider.accountCount > 0 -> {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = CircleShape
-                    ) {
-                        val acctLabel = if (provider.accountCount == 1) {
-                            "1 account"
-                        } else {
-                            "${provider.accountCount} accounts"
-                        }
-                        Text(
-                            text = acctLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                    // Compact "+ Add Another Account" action right from the list
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .clickable(onClick = onAddAnotherAccount)
-                            .testTag("fm_provider_add_another_${provider.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PersonAdd,
-                            contentDescription = stringResource(
-                                R.string.fm_providers_add_another_cd,
-                                provider.displayName
-                            ),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-
-                else -> {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .border(
-                                width = 0.75.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                                shape = CircleShape
-                            )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "Connect",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Active provider",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
+        // 3. Lightweight flat status pill + optional "+ Add Another" + check icon
+        when {
+            isLocal -> {
+                Text(
+                    text = "Device",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSecondaryContainer,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.secondaryContainer.copy(alpha = 0.7f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
+
+            provider.accountCount > 0 -> {
+                Text(
+                    text = if (provider.accountCount == 1) "1 acct" else "${provider.accountCount} accts",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.onPrimaryContainer,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.primaryContainer)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceContainerHighest)
+                        .clickable(onClick = onAddAnotherAccount)
+                        .testTag("fm_provider_add_another_${provider.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PersonAdd,
+                        contentDescription = stringResource(
+                            R.string.fm_providers_add_another_cd,
+                            provider.displayName
+                        ),
+                        tint = colors.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            else -> {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.surfaceContainerHigh)
+                        .border(
+                            width = 0.75.dp,
+                            color = colors.outlineVariant.copy(alpha = 0.65f),
+                            shape = CircleShape
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = "Connect",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.primary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        if (isSelected) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = "Active provider",
+                tint = colors.primary,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }

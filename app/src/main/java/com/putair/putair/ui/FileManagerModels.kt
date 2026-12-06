@@ -216,6 +216,7 @@ data class FmConfigStepResultUi(
 @Immutable
 data class FmStateSnapshot(
     val rcloneAvailable: Boolean = false,
+    val providerCount: Int = 0,
     val activeProviderId: String = "local",
     val activeProviderDisplayName: String = "",
     val activeRcloneType: String = "local",
@@ -280,6 +281,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
         }
 
         val providers = parseProvidersArray(root.optJSONArray("providers"))
+        val providerCount = root.optInt("providerCount", providers.size).coerceAtLeast(providers.size)
         val allAccounts = parseAccountsArray(
             root.optJSONArray("allAccounts") ?: root.optJSONArray("accounts")
         )
@@ -296,6 +298,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
 
         FmStateSnapshot(
             rcloneAvailable = rcloneAvailable,
+            providerCount = providerCount,
             activeProviderId = activeProviderId.ifBlank { prefs.lastProviderType },
             activeProviderDisplayName = activeProviderDisplayName,
             activeRcloneType = activeRcloneType.ifBlank { activeProviderId.substringBefore(':').ifBlank { prefs.lastProviderType } },
@@ -327,17 +330,39 @@ fun parseFmCatalogProviders(rawJson: String): List<FmCatalogProviderUi> {
             val obj = arr.optJSONObject(i) ?: continue
             val id = obj.optString("id", "")
             if (id.isBlank()) continue
+            val category = obj.optString("category", "")
+            val authKind = obj.optString("authKind", "credentials")
+            val rcloneType = obj.optString("rcloneType", "").ifBlank { id.substringBefore(':') }
+            val authType = obj.optString("authType", "").ifBlank {
+                when (authKind) {
+                    "local" -> "local"
+                    "oauth2" -> "oauth"
+                    "s3" -> "s3"
+                    "protocol" -> "webdav"
+                    else -> "credentials"
+                }
+            }
+            val categoryLabel = obj.optString("categoryLabel", "").ifBlank {
+                when (category) {
+                    "cloud_drives" -> "Cloud Drives"
+                    "object_storage" -> "Object Storage & S3"
+                    "protocols" -> "Protocols & Self-Hosted"
+                    "file_hosts" -> "File Hosts & Media"
+                    "virtual" -> "Virtual & Encrypted"
+                    else -> ""
+                }
+            }
             out.add(
                 FmCatalogProviderUi(
                     id = id,
-                    rcloneType = obj.optString("rcloneType", id.substringBefore(':')),
+                    rcloneType = rcloneType,
                     subProvider = obj.optString("subProvider", ""),
                     displayName = obj.optString("displayName", obj.optString("name", id)),
                     description = obj.optString("description", ""),
-                    category = obj.optString("category", ""),
-                    categoryLabel = obj.optString("categoryLabel", ""),
-                    authKind = obj.optString("authKind", "credentials"),
-                    authType = obj.optString("authType", "credentials"),
+                    category = category,
+                    categoryLabel = categoryLabel,
+                    authKind = authKind,
+                    authType = authType,
                     accountCount = obj.optInt("accountCount", 0).coerceAtLeast(0),
                     rcloneReady = obj.optBoolean("rcloneReady", true)
                 )

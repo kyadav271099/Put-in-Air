@@ -4,7 +4,7 @@ use crate::file_manager_db::{
 };
 use crate::history_db::HistoryDb;
 use crate::rclone_bridge::{
-    self, EntryProperties, FileEntry, ProviderInfo, QuotaInfo, RemoteAccount, DEFAULT_LOCAL_ROOT,
+    self, EntryProperties, FileEntry, QuotaInfo, RemoteAccount, DEFAULT_LOCAL_ROOT,
     LOCAL_ACCOUNT_NAME, LOCAL_PROVIDER_ID,
 };
 use crate::rclone_providers;
@@ -57,7 +57,6 @@ pub struct TransferItemSpec {
 
 struct FmInternalState {
     prefs: FmPrefs,
-    providers: Vec<ProviderInfo>,
     accounts: Vec<RemoteAccount>,
     windows: Vec<FileWindowState>,
     active_window_id: String,
@@ -76,6 +75,7 @@ pub struct FileManagerEngine {
     cache_dir: RwLock<String>,
     state: Arc<RwLock<FmInternalState>>,
     watcher_running: Arc<AtomicBool>,
+    rclone_initialized: AtomicBool,
     active_count_atomic: AtomicU32,
     last_completed_name: RwLock<String>,
 }
@@ -176,7 +176,6 @@ impl FileManagerEngine {
             root_path: DEFAULT_LOCAL_ROOT.to_string(),
             sub_provider: String::new(),
         }];
-        let initial_providers = rclone_providers::build_provider_info_list();
 
         let engine = Arc::new(Self {
             db,
@@ -189,7 +188,6 @@ impl FileManagerEngine {
             cache_dir: RwLock::new(cache_dir),
             state: Arc::new(RwLock::new(FmInternalState {
                 prefs,
-                providers: initial_providers,
                 accounts: initial_accounts,
                 windows,
                 active_window_id,
@@ -197,6 +195,7 @@ impl FileManagerEngine {
                 last_account_per_provider,
             })),
             watcher_running: Arc::new(AtomicBool::new(false)),
+            rclone_initialized: AtomicBool::new(false),
             active_count_atomic: AtomicU32::new(0),
             last_completed_name: RwLock::new(String::new()),
         });
@@ -204,12 +203,9 @@ impl FileManagerEngine {
         let _ = FM_SINGLETON.set(Arc::clone(&engine));
         engine.persist_windows_locked_safe();
 
-        // Bootstrap librclone + providers + accounts asynchronously so native init never stalls
-        let eng_boot = Arc::clone(&engine);
-        engine.runtime.spawn(async move {
-            eng_boot.bootstrap_async().await;
-        });
-
+        // librclone.so initialization is performed strictly once via `init_with_dirs`
+        // (`PutInAirApp.warmUpNativeAsync` -> `NativeBridge.fmInit`) on Dispatchers.IO so
+        // cold start never double-initializes rclone or stalls the main thread.
         Ok(engine)
     }
 
@@ -249,24 +245,9 @@ impl FileManagerEngine {
         }
     }
 
-    async fn bootstrap_async(self: &Arc<Self>) {
-        let proxy_url = self.current_tor_proxy_url();
-        let cfg = self.config_path.read().clone();
-        let cache = self.cache_dir.read().clone();
-        let proxy_clone = proxy_url.clone();
-
-        let _ = tokio::task::spawn_blocking(move || {
-            rclone_bridge::init_rclone(&cfg, &cache, proxy_clone.as_deref())
-        })
-        .await;
-
-        self.refresh_catalog_async().await;
-
-        let active_id = self.state.read().active_window_id.clone();
-        self.refresh_window_async(&active_id).await;
-    }
-
-    /// Explicitly initializes/re-initializes rclone paths & proxy from `fmInit(configDir, cacheDir, proxyUrl)`.
+    /// Initializes `librclone.so` strictly once per process using the resolved app config/cache dirs
+    /// and proxy URL. Runs `dlopen`/`RcloneInitialize` + initial catalog sync on Tokio's blocking
+    /// pool so the caller thread never stalls and duplicate `fmInit` calls are zero-cost no-ops.
     pub fn init_with_dirs(
         self: &Arc<Self>,
         config_dir: &str,
@@ -294,23 +275,37 @@ impl FileManagerEngine {
             cache_trimmed.to_string()
         };
 
-        *self.config_path.write() = resolved_conf.clone();
-        *self.cache_dir.write() = resolved_cache.clone();
-
         let effective_proxy = if !proxy_trimmed.is_empty() {
             Some(proxy_trimmed.to_string())
         } else {
             self.current_tor_proxy_url()
         };
 
-        let _rclone_ok = rclone_bridge::init_rclone(
-            &resolved_conf,
-            &resolved_cache,
-            effective_proxy.as_deref(),
-        );
+        if self
+            .rclone_initialized
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            // Already initialized once; only update proxy asynchronously if explicitly provided
+            if !proxy_trimmed.is_empty() {
+                self.apply_proxy_url(proxy_trimmed);
+            }
+            return true;
+        }
+
+        *self.config_path.write() = resolved_conf.clone();
+        *self.cache_dir.write() = resolved_cache.clone();
 
         let eng = Arc::clone(self);
         self.runtime.spawn(async move {
+            let cfg_c = resolved_conf;
+            let cache_c = resolved_cache;
+            let proxy_c = effective_proxy;
+            let _ = tokio::task::spawn_blocking(move || {
+                rclone_bridge::init_rclone(&cfg_c, &cache_c, proxy_c.as_deref())
+            })
+            .await;
+
             eng.refresh_catalog_async().await;
             let active_id = eng.state.read().active_window_id.clone();
             eng.refresh_window_async(&active_id).await;
@@ -353,16 +348,13 @@ impl FileManagerEngine {
     }
 
     pub async fn refresh_catalog_async(self: &Arc<Self>) {
-        let (providers_res, accounts_res) = tokio::join!(
-            rclone_bridge::list_providers(),
+        let (_schema_count, accounts_res) = tokio::join!(
+            rclone_bridge::refresh_live_provider_schemas(),
             rclone_bridge::list_remotes_with_types()
         );
 
         {
             let mut st = self.state.write();
-            if let Ok(provs) = providers_res {
-                st.providers = provs;
-            }
             if let Ok(accts) = accounts_res {
                 st.accounts = accts;
                 // Reconcile any window whose account no longer exists
@@ -2115,13 +2107,14 @@ impl FileManagerEngine {
 
         json!({
             "rcloneAvailable": rclone_bridge::is_rclone_available(),
+            "providerCount": rclone_providers::cached_provider_count(),
             "activeProviderId": active_provider,
             "activeProviderDisplayName": active_provider_display_name,
             "activeRcloneType": active_rclone_type,
             "activeSubProvider": active_sub_provider,
             "providerAccountCounts": provider_account_counts,
             "prefs": st.prefs,
-            "providers": st.providers,
+            "providers": [],
             "allAccounts": st.accounts,
             "accounts": st.accounts,
             "activeWindowId": st.active_window_id,

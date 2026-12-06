@@ -10,6 +10,7 @@ use std::io::Read;
 use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 pub const LOCAL_PROVIDER_ID: &str = "local";
 pub const LOCAL_ACCOUNT_NAME: &str = "device";
@@ -51,6 +52,8 @@ static CPP_API_CACHE: Lazy<Mutex<Option<CppNativeApi>>> = Lazy::new(|| Mutex::ne
 static RCLONE_CONFIG_PATH: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 static RCLONE_CACHE_DIR: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 static RCLONE_PROXY_URL: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
+static RCLONE_INIT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static RCLONE_INITIALIZED_ONCE: AtomicBool = AtomicBool::new(false);
 
 fn make_cstring(s: &str) -> CString {
     match CString::new(s) {
@@ -265,27 +268,45 @@ fn split_fs_and_remote_for_file(remote: &str, path: &str) -> (String, String) {
 }
 
 pub fn init_rclone(config_path: &str, cache_dir: &str, proxy_url: Option<&str>) -> bool {
-    if !config_path.trim().is_empty() {
-        *RCLONE_CONFIG_PATH.write() = config_path.trim().to_string();
-        if let Some(parent) = Path::new(config_path.trim()).parent() {
+    let _init_guard = RCLONE_INIT_LOCK.lock();
+
+    let cfg_trimmed = config_path.trim();
+    let cache_trimmed = cache_dir.trim();
+    let proxy_str = proxy_url.unwrap_or("").trim().to_string();
+
+    if RCLONE_INITIALIZED_ONCE.load(AtomicOrdering::Acquire) {
+        let same_cfg = *RCLONE_CONFIG_PATH.read() == cfg_trimmed;
+        let same_cache = *RCLONE_CACHE_DIR.read() == cache_trimmed;
+        let same_proxy = *RCLONE_PROXY_URL.read() == proxy_str;
+        if same_cfg && same_cache && same_proxy {
+            return is_rclone_available();
+        }
+    }
+
+    if !cfg_trimmed.is_empty() {
+        *RCLONE_CONFIG_PATH.write() = cfg_trimmed.to_string();
+        if let Some(parent) = Path::new(cfg_trimmed).parent() {
             let _ = fs::create_dir_all(parent);
         }
     }
-    if !cache_dir.trim().is_empty() {
-        *RCLONE_CACHE_DIR.write() = cache_dir.trim().to_string();
-        let _ = fs::create_dir_all(cache_dir.trim());
+    if !cache_trimmed.is_empty() {
+        *RCLONE_CACHE_DIR.write() = cache_trimmed.to_string();
+        let _ = fs::create_dir_all(cache_trimmed);
     }
-    let proxy_str = proxy_url.unwrap_or("").trim().to_string();
     *RCLONE_PROXY_URL.write() = proxy_str.clone();
 
     let Some(api) = resolve_cpp_api() else {
         return false;
     };
 
-    let c_cfg = make_cstring(config_path.trim());
-    let c_cache = make_cstring(cache_dir.trim());
+    let c_cfg = make_cstring(cfg_trimmed);
+    let c_cache = make_cstring(cache_trimmed);
     let c_proxy = make_cstring(&proxy_str);
-    unsafe { (api.rclone_init)(c_cfg.as_ptr(), c_cache.as_ptr(), c_proxy.as_ptr()) }
+    let ok = unsafe { (api.rclone_init)(c_cfg.as_ptr(), c_cache.as_ptr(), c_proxy.as_ptr()) };
+    if ok {
+        RCLONE_INITIALIZED_ONCE.store(true, AtomicOrdering::Release);
+    }
+    ok
 }
 
 pub fn is_rclone_available() -> bool {
@@ -296,6 +317,8 @@ pub fn is_rclone_available() -> bool {
 }
 
 pub fn shutdown_rclone() {
+    let _init_guard = RCLONE_INIT_LOCK.lock();
+    RCLONE_INITIALIZED_ONCE.store(false, AtomicOrdering::Release);
     if let Some(api) = resolve_cpp_api() {
         unsafe { (api.rclone_shutdown)() };
     }
@@ -471,12 +494,21 @@ pub async fn local_stat_quota(path: &str) -> Result<QuotaInfo, String> {
 // Typed rclone RPC Operations
 // -----------------------------------------------------------------------------
 
-pub async fn list_providers() -> Result<Vec<ProviderInfo>, String> {
-    if is_rclone_available() {
-        if let Ok(resp) = rpc("config/providers", json!({})).await {
-            let _ = crate::rclone_providers::ingest_live_providers_rpc_response(&resp);
-        }
+/// Populates Rust's lazy `LIVE_PROVIDER_CACHE` + compact `STATIC_SUMMARY_CACHE`
+/// without allocating the unused legacy `Vec<ProviderInfo>` with all option schemas.
+pub async fn refresh_live_provider_schemas() -> usize {
+    if !is_rclone_available() {
+        return 0;
     }
+    match rpc("config/providers", json!({})).await {
+        Ok(resp) => crate::rclone_providers::ingest_live_providers_rpc_response(&resp),
+        Err(_) => 0,
+    }
+}
+
+#[allow(dead_code)]
+pub async fn list_providers() -> Result<Vec<ProviderInfo>, String> {
+    let _ = refresh_live_provider_schemas().await;
     Ok(crate::rclone_providers::build_provider_info_list())
 }
 
