@@ -149,6 +149,16 @@ impl FileManagerDb {
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS fm_dir_cache (
+                account_name TEXT NOT NULL,
+                dir_path TEXT NOT NULL,
+                entries_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_name, dir_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fm_dir_cache_updated
+                ON fm_dir_cache(updated_at_ms);
+
             CREATE TABLE IF NOT EXISTS fm_transfers (
                 id TEXT PRIMARY KEY NOT NULL,
                 job_id INTEGER NOT NULL DEFAULT 0,
@@ -615,6 +625,80 @@ impl FileManagerDb {
         conn.execute(
             "DELETE FROM fm_transfers WHERE status != 'ACTIVE'",
             [],
+        )
+    }
+
+    pub fn save_dir_cache(
+        &self,
+        account_name: &str,
+        dir_path: &str,
+        entries_json: &str,
+    ) -> rusqlite::Result<()> {
+        let acct = account_name.trim();
+        if acct.is_empty() {
+            return Ok(());
+        }
+        let now = HistoryDb::now_ms();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO fm_dir_cache (account_name, dir_path, entries_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_name, dir_path) DO UPDATE SET
+                entries_json = excluded.entries_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![acct, dir_path, entries_json, now],
+        )?;
+        // Cap persistent SQLite directory cache to 256 most recently accessed folders
+        let _ = conn.execute(
+            "DELETE FROM fm_dir_cache
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM fm_dir_cache ORDER BY updated_at_ms DESC LIMIT 256
+             )",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn load_dir_cache(&self, account_name: &str, dir_path: &str) -> Option<(String, i64)> {
+        let acct = account_name.trim();
+        if acct.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT entries_json, updated_at_ms FROM fm_dir_cache
+             WHERE account_name = ?1 AND dir_path = ?2",
+            params![acct, dir_path],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .ok()
+    }
+
+    pub fn invalidate_dir_cache(
+        &self,
+        account_name: &str,
+        dir_path: &str,
+    ) -> rusqlite::Result<usize> {
+        let acct = account_name.trim();
+        if acct.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM fm_dir_cache WHERE account_name = ?1 AND dir_path = ?2",
+            params![acct, dir_path],
+        )
+    }
+
+    pub fn invalidate_account_dir_cache(&self, account_name: &str) -> rusqlite::Result<usize> {
+        let acct = account_name.trim();
+        if acct.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM fm_dir_cache WHERE account_name = ?1",
+            params![acct],
         )
     }
 }

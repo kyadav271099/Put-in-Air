@@ -309,8 +309,30 @@ pub fn init_rclone(config_path: &str, cache_dir: &str, proxy_url: Option<&str>) 
     let ok = unsafe { (api.rclone_init)(c_cfg.as_ptr(), c_cache.as_ptr(), c_proxy.as_ptr()) };
     if ok {
         RCLONE_INITIALIZED_ONCE.store(true, AtomicOrdering::Release);
+        apply_fast_rclone_options();
     }
     ok
+}
+
+fn apply_fast_rclone_options() {
+    match rpc_sync(
+        "options/set",
+        &json!({
+            "main": {
+                "ConnectTimeout": 10_000_000_000i64,
+                "Timeout": 30_000_000_000i64,
+                "LowLevelRetries": 3,
+                "Retries": 2,
+                "Checkers": 8,
+                "Transfers": 4,
+                "BufferSize": 16_777_216i64,
+                "UseMmap": true
+            }
+        }),
+    ) {
+        Ok(_) => log::info!("PutAirRclone: applied high-speed global rclone options"),
+        Err(e) => log::warn!("PutAirRclone: options/set tuning skipped: {}", e),
+    }
 }
 
 pub fn get_config_path() -> String {
@@ -604,6 +626,20 @@ fn prepare_remote_params(
                 .unwrap_or(true);
             if missing_or_empty {
                 map.insert(sub_key.to_string(), Value::String(sub_provider.clone()));
+            }
+        }
+    }
+
+    // Google Drive defaults to 100 items per page; set list_chunk=1000 (API max) for 10x faster listings
+    if rclone_type == "drive" {
+        if let Some(map) = params_val.as_object_mut() {
+            let missing_chunk = map
+                .get("list_chunk")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if missing_chunk {
+                map.insert("list_chunk".to_string(), Value::String("1000".to_string()));
             }
         }
     }
@@ -1387,6 +1423,88 @@ pub fn parse_rfc3339_to_ms(raw: &str) -> i64 {
     secs.saturating_mul(1000).saturating_add(millis)
 }
 
+/// O(1) zero-allocation extension-to-MIME inference in Rust so `operations/list` can pass
+/// `"noMimeType": true` and avoid per-file server-side MIME detection overhead.
+pub fn infer_mime_from_extension(name: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "inode/directory";
+    }
+    let Some(dot_idx) = name.rfind('.') else {
+        return "application/octet-stream";
+    };
+    let ext = &name[dot_idx + 1..];
+    if ext.is_empty() || ext.len() > 12 {
+        return "application/octet-stream";
+    }
+    let mut buf = [0u8; 12];
+    let bytes = ext.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    match &buf[..bytes.len()] {
+        b"jpg" | b"jpeg" => "image/jpeg",
+        b"png" => "image/png",
+        b"webp" => "image/webp",
+        b"gif" => "image/gif",
+        b"heic" | b"heif" => "image/heic",
+        b"svg" => "image/svg+xml",
+        b"avif" => "image/avif",
+        b"bmp" => "image/bmp",
+        b"ico" => "image/x-icon",
+        b"mp4" | b"m4v" => "video/mp4",
+        b"mkv" => "video/x-matroska",
+        b"mov" => "video/quicktime",
+        b"webm" => "video/webm",
+        b"avi" => "video/x-msvideo",
+        b"ts" => "video/mp2t",
+        b"mp3" => "audio/mpeg",
+        b"flac" => "audio/flac",
+        b"wav" => "audio/wav",
+        b"ogg" => "audio/ogg",
+        b"m4a" => "audio/mp4",
+        b"opus" => "audio/opus",
+        b"aac" => "audio/aac",
+        b"pdf" => "application/pdf",
+        b"zip" => "application/zip",
+        b"tar" => "application/x-tar",
+        b"gz" | b"tgz" => "application/gzip",
+        b"7z" => "application/x-7z-compressed",
+        b"rar" => "application/vnd.rar",
+        b"xz" => "application/x-xz",
+        b"zst" => "application/zstd",
+        b"apk" => "application/vnd.android.package-archive",
+        b"json" => "application/json",
+        b"xml" => "application/xml",
+        b"html" | b"htm" => "text/html",
+        b"css" => "text/css",
+        b"js" | b"mjs" => "text/javascript",
+        b"txt" | b"log" | b"conf" | b"ini" | b"md" | b"csv" | b"yaml" | b"yml" | b"toml"
+        | b"kt" | b"rs" | b"cpp" | b"hpp" | b"c" | b"h" | b"py" | b"sh" | b"java" => "text/plain",
+        b"doc" => "application/msword",
+        b"docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        b"xls" => "application/vnd.ms-excel",
+        b"xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        b"ppt" => "application/vnd.ms-powerpoint",
+        b"pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+fn format_rclone_list_fs(remote: &str, provider_type: Option<&str>) -> String {
+    let trimmed = remote.trim().trim_end_matches(':');
+    let is_drive = provider_type
+        .map(|p| {
+            let (base, _) = crate::rclone_providers::resolve_provider_shortcut(p);
+            base == "drive"
+        })
+        .unwrap_or(false);
+    if is_drive && !trimmed.is_empty() && !trimmed.contains(',') && !trimmed.contains(':') {
+        format!("{},list_chunk=1000:", trimmed)
+    } else {
+        format_rclone_fs(remote)
+    }
+}
+
 fn parse_rclone_list_items(resp: &Value) -> Vec<FileEntry> {
     let Some(arr) = resp.get("list").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -1420,13 +1538,7 @@ fn parse_rclone_list_items(resp: &Value) -> Vec<FileEntry> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                if is_dir {
-                    "inode/directory".to_string()
-                } else {
-                    "application/octet-stream".to_string()
-                }
-            });
+            .unwrap_or_else(|| infer_mime_from_extension(&name, is_dir).to_string());
         let remote_id = item
             .get("ID")
             .or_else(|| item.get("id"))
@@ -1452,6 +1564,14 @@ fn parse_rclone_list_items(resp: &Value) -> Vec<FileEntry> {
 }
 
 pub async fn list_dir(remote: &str, path: &str) -> Result<Vec<FileEntry>, String> {
+    list_dir_for_provider(remote, None, path).await
+}
+
+pub async fn list_dir_for_provider(
+    remote: &str,
+    provider_type: Option<&str>,
+    path: &str,
+) -> Result<Vec<FileEntry>, String> {
     if is_local_remote(remote) {
         return local_list_dir(path, true).await;
     }
@@ -1459,12 +1579,14 @@ pub async fn list_dir(remote: &str, path: &str) -> Result<Vec<FileEntry>, String
     let resp = rpc(
         "operations/list",
         json!({
-            "fs": format_rclone_fs(remote),
+            "fs": format_rclone_list_fs(remote, provider_type),
             "remote": clean_remote_path(path),
             "opt": {
                 "recurse": false,
+                "noMimeType": true,
                 "noModTime": false,
-                "showEncrypted": false
+                "showEncrypted": false,
+                "showOrigIDs": false
             }
         }),
     )
@@ -1497,9 +1619,18 @@ pub async fn search_remote(
     path: &str,
     query: &str,
 ) -> Result<Vec<FileEntry>, String> {
+    search_remote_for_provider(remote, None, path, query).await
+}
+
+pub async fn search_remote_for_provider(
+    remote: &str,
+    provider_type: Option<&str>,
+    path: &str,
+    query: &str,
+) -> Result<Vec<FileEntry>, String> {
     let q_lower = query.trim().to_ascii_lowercase();
     if q_lower.is_empty() {
-        return list_dir(remote, path).await;
+        return list_dir_for_provider(remote, provider_type, path).await;
     }
 
     if is_local_remote(remote) {
@@ -1538,12 +1669,14 @@ pub async fn search_remote(
     let resp = rpc(
         "operations/list",
         json!({
-            "fs": format_rclone_fs(remote),
+            "fs": format_rclone_list_fs(remote, provider_type),
             "remote": clean_remote_path(path),
             "opt": {
                 "recurse": true,
+                "noMimeType": true,
                 "noModTime": false,
-                "showEncrypted": false
+                "showEncrypted": false,
+                "showOrigIDs": false
             }
         }),
     )

@@ -172,6 +172,8 @@ data class FmWindowUi(
     val quota: FmQuotaUi,
     val searchQuery: String,
     val isLoading: Boolean,
+    val isRevalidating: Boolean = false,
+    val loadSeq: Long = 0L,
     val needsAccountSetup: Boolean,
     val errorMessage: String
 )
@@ -314,6 +316,7 @@ data class FmOAuthBrowserRequest(
 
 @Immutable
 data class FmStateSnapshot(
+    val stateVersion: Long = 0L,
     val initialized: Boolean = false,
     val rcloneAvailable: Boolean = false,
     val providerCount: Int = 0,
@@ -443,6 +446,7 @@ data class FmScreenUiState(
     val oauthErrorNotice: String? = null,
     val confirmDialog: FmConfirmDialogState = FmConfirmDialogState.None,
     val isRefreshing: Boolean = false,
+    val refreshTargetSeq: Long = -1L,
     val message: FmTransientMessage? = null
 ) {
     val activeWindow: FmWindowUi? get() = snapshot.activeWindow
@@ -471,11 +475,13 @@ data class FmScreenUiState(
                     win.currentPath != "/") ||
                 (activeProviderType != "local" && win.currentPath.isNotBlank())
         }
-    val shouldPollTransfers: Boolean
-        get() = snapshot.activeTransfers.isNotEmpty &&
-            activeOAuthBrowser == null &&
-            overlay !is FmOverlayState.ProviderCatalog &&
-            overlay !is FmOverlayState.AddAccount
+    val shouldWatchStateVersion: Boolean
+        get() = !snapshot.initialized ||
+            activeWindow?.isLoading == true ||
+            activeWindow?.isRevalidating == true ||
+            snapshot.activeTransfers.isNotEmpty ||
+            isRefreshing ||
+            oauthActive
 }
 
 /**
@@ -489,7 +495,10 @@ class FileManagerController(
 ) {
     private val msgIdCounter = AtomicLong(1L)
     private val oauthPollInFlight = AtomicBoolean(false)
+    private val versionCheckInFlight = AtomicBoolean(false)
+    private val lastSeenStateVersion = AtomicLong(-1L)
     private var searchDebounceJob: Job? = null
+    private var refreshFailsafeJob: Job? = null
     private var lastSyncedWindowId: String = ""
 
     private val _uiState = MutableStateFlow(
@@ -877,13 +886,45 @@ class FileManagerController(
         dispatchSnapshot { NativeBridge.fmNavigateBack(winId) }
     }
 
+    /**
+     * Lock-free 80ms version check: reads the Rust `AtomicU64` version via JNI with zero string
+     * allocations and only fetches/parses the JSON snapshot when Rust has actually mutated state.
+     */
+    suspend fun checkStateVersionAndHydrateIfChanged() {
+        if (!versionCheckInFlight.compareAndSet(false, true)) return
+        try {
+            val ver = withContext(Dispatchers.IO) { NativeBridge.fmGetStateVersion() }
+            if (ver > 0L && ver != lastSeenStateVersion.get()) {
+                val snap = fetchAndParseSnapshot { NativeBridge.fmGetStateJson() }
+                lastSeenStateVersion.set(maxOf(ver, snap.stateVersion))
+                applySnapshot(snap)
+            }
+        } finally {
+            versionCheckInFlight.set(false)
+        }
+    }
+
     fun refresh(showSpinner: Boolean = true) {
-        val winId = _uiState.value.activeWindowId
+        val cur = _uiState.value
+        val winId = cur.activeWindowId
         if (winId.isBlank()) return
         if (showSpinner) {
-            _uiState.update { it.copy(isRefreshing = true) }
+            val baseSeq = cur.activeWindow?.loadSeq ?: 0L
+            _uiState.update { it.copy(isRefreshing = true, refreshTargetSeq = baseSeq) }
+            refreshFailsafeJob?.cancel()
+            refreshFailsafeJob = scope.launch {
+                delay(15_000L)
+                _uiState.update { state ->
+                    if (state.isRefreshing) {
+                        state.copy(isRefreshing = false, refreshTargetSeq = -1L)
+                    } else {
+                        state
+                    }
+                }
+                hydrateFromNative()
+            }
         }
-        dispatchSnapshot(clearRefreshing = true) { NativeBridge.fmRefresh(winId) }
+        dispatchSnapshot(clearRefreshing = false) { NativeBridge.fmRefresh(winId) }
     }
 
     fun updateViewPrefs(
@@ -1311,6 +1352,12 @@ class FileManagerController(
     }
 
     private fun applySnapshot(snap: FmStateSnapshot, clearRefreshing: Boolean = false) {
+        if (snap.stateVersion > 0L) {
+            lastSeenStateVersion.updateAndGet { prev ->
+                if (snap.stateVersion > prev) snap.stateVersion else prev
+            }
+        }
+        var stoppedRefresh = false
         _uiState.update { cur ->
             val newWin = snap.activeWindow
             val newWinId = newWin?.windowId ?: snap.activeWindowId
@@ -1319,13 +1366,29 @@ class FileManagerController(
                 lastSyncedWindowId = newWinId
             }
             val winQuery = newWin?.searchQuery.orEmpty()
+            val refreshDone = cur.isRefreshing && (
+                clearRefreshing ||
+                    windowChanged ||
+                    newWin == null ||
+                    newWin.needsAccountSetup ||
+                    (cur.refreshTargetSeq >= 0L && newWin.loadSeq > cur.refreshTargetSeq) ||
+                    (!newWin.isLoading && !newWin.isRevalidating && cur.refreshTargetSeq < 0L)
+                )
+            if (refreshDone) {
+                stoppedRefresh = true
+            }
             cur.copy(
                 snapshot = snap,
                 selectedPaths = if (windowChanged) StableSet() else cur.selectedPaths,
                 searchInput = if (windowChanged) winQuery else cur.searchInput,
                 searchExpanded = if (windowChanged && winQuery.isEmpty()) false else cur.searchExpanded,
-                isRefreshing = if (clearRefreshing) false else cur.isRefreshing
+                isRefreshing = if (refreshDone) false else cur.isRefreshing,
+                refreshTargetSeq = if (refreshDone) -1L else cur.refreshTargetSeq
             )
+        }
+        if (stoppedRefresh) {
+            refreshFailsafeJob?.cancel()
+            refreshFailsafeJob = null
         }
     }
 
@@ -1360,6 +1423,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
     if (rawJson.isBlank()) return FmStateSnapshot()
     return runCatching {
         val root = JSONObject(rawJson)
+        val stateVersion = root.optLong("stateVersion", 0L)
         val initialized = root.optBoolean("initialized", false)
         val rcloneAvailable = root.optBoolean("rcloneAvailable", false)
         val activeProviderId = root.optString("activeProviderId", "")
@@ -1399,6 +1463,7 @@ fun parseFmStateSnapshot(rawJson: String): FmStateSnapshot {
         val activeTransferCount = root.optInt("activeTransferCount", activeTransfers.size)
 
         FmStateSnapshot(
+            stateVersion = stateVersion,
             initialized = initialized,
             rcloneAvailable = rcloneAvailable,
             providerCount = providerCount,
@@ -1829,6 +1894,8 @@ private fun parseWindowsArray(arr: JSONArray?): StableList<FmWindowUi> {
                 quota = parseQuotaObject(obj.optJSONObject("quota")),
                 searchQuery = obj.optString("searchQuery", ""),
                 isLoading = obj.optBoolean("isLoading", false),
+                isRevalidating = obj.optBoolean("isRevalidating", false),
+                loadSeq = obj.optLong("loadSeq", 0L),
                 needsAccountSetup = obj.optBoolean("needsAccountSetup", false),
                 errorMessage = obj.optString("errorMessage", "")
             )

@@ -206,6 +206,7 @@ bool putair_fm_init(
     const char* cache_dir,
     const char* proxy_url
 );
+uint64_t putair_fm_get_state_version(void);
 char* putair_fm_get_state_json(void);
 char* putair_fm_create_window(
     const char* provider_type,

@@ -834,7 +834,7 @@ pub unsafe extern "C" fn putair_set_webview_host(
 // -----------------------------------------------------------------------------
 
 fn fm_empty_state_fallback() -> String {
-    r#"{"rcloneAvailable":false,"activeProviderId":"local","activeProviderDisplayName":"Local Device Storage","activeRcloneType":"local","activeSubProvider":"","providerAccountCounts":{},"windows":[],"activeWindowId":"","providers":[],"accountsForActiveProvider":[],"activeProviderAccounts":[],"allAccounts":[],"accounts":[],"entries":[],"quota":{"totalBytes":0,"usedBytes":0,"freeBytes":0,"trashedBytes":0,"available":false},"prefs":{"viewLayout":"detailed_list","sortField":"name","sortAsc":true,"foldersFirst":true,"showHidden":false,"lastProviderType":"local","lastAccountName":"device","updatedAtMs":0},"activeTransfers":[],"transfers":[],"activeTransferCount":0}"#
+    r#"{"stateVersion":0,"rcloneAvailable":false,"activeProviderId":"local","activeProviderDisplayName":"Local Device Storage","activeRcloneType":"local","activeSubProvider":"","providerAccountCounts":{},"windows":[],"activeWindowId":"","providers":[],"accountsForActiveProvider":[],"activeProviderAccounts":[],"allAccounts":[],"accounts":[],"entries":[],"quota":{"totalBytes":0,"usedBytes":0,"freeBytes":0,"trashedBytes":0,"available":false},"prefs":{"viewLayout":"detailed_list","sortField":"name","sortAsc":true,"foldersFirst":true,"showHidden":false,"lastProviderType":"local","lastAccountName":"device","updatedAtMs":0},"activeTransfers":[],"transfers":[],"activeTransferCount":0}"#
         .to_string()
 }
 
@@ -871,6 +871,11 @@ fn parse_delete_entries_json(paths_json: &str) -> Result<Vec<(String, bool)>, St
         }
     }
     Ok(out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putair_fm_get_state_version() -> u64 {
+    catch_unwind(crate::file_manager_engine::current_state_version).unwrap_or(0)
 }
 
 #[no_mangle]

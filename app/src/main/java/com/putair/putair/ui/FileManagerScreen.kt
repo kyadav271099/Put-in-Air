@@ -85,8 +85,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -182,21 +184,25 @@ fun FileManagerScreen(
         controller.hydrateFromNative()
     }
 
+    // Lock-free 80ms atomic state-version watcher strictly while loading, revalidating,
+    // transferring, refreshing, initializing, or authenticating (stops immediately when idle).
+    val shouldWatchVersion = uiState.shouldWatchStateVersion
+    LaunchedEffect(shouldWatchVersion, controller) {
+        if (shouldWatchVersion) {
+            controller.checkStateVersionAndHydrateIfChanged()
+            while (shouldWatchVersion) {
+                delay(80L)
+                controller.checkStateVersionAndHydrateIfChanged()
+            }
+        }
+    }
+
     // Single reactive 250ms OAuth status poller strictly while an OAuth flow is active
     val oauthActive = uiState.oauthActive
     LaunchedEffect(oauthActive, controller, context) {
         while (oauthActive) {
             delay(250L)
             controller.pollOAuthStatusOnce(context)
-        }
-    }
-
-    // Poll Rust every 500ms STRICTLY while active transfers are running (zero idle polling)
-    val shouldPoll = uiState.shouldPollTransfers
-    LaunchedEffect(shouldPoll, controller) {
-        while (shouldPoll) {
-            delay(500L)
-            controller.hydrateFromNative()
         }
     }
 
@@ -373,7 +379,9 @@ fun FileManagerScreen(
                     FmLocalAccessBanner(onGrantClick = openAllFilesSettings)
                 }
 
-                if (uiState.activeWindow?.isLoading == true && !uiState.isRefreshing) {
+                val showTopProgress = (uiState.activeWindow?.isRevalidating == true) ||
+                    (uiState.activeWindow?.isLoading == true && !uiState.isRefreshing)
+                if (showTopProgress) {
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1168,43 +1176,82 @@ private fun FmMainBody(
             )
         }
 
-        uiState.entries.isEmpty && win?.isLoading != true -> {
-            EmptyFolderState(
-                searchActive = uiState.searchInput.isNotBlank(),
-                onUpload = onUploadFiles,
-                onCreateFolder = { controller.openConfirmDialog(FmConfirmDialogState.CreateFolder) }
-            )
-        }
-
         else -> {
+            val pullState = rememberPullToRefreshState()
             PullToRefreshBox(
                 isRefreshing = uiState.isRefreshing,
                 onRefresh = onRefresh,
+                state = pullState,
                 modifier = Modifier.fillMaxSize()
             ) {
-                when (val layout = uiState.snapshot.prefs.viewLayout) {
-                    "grid_2", "grid_3" -> {
-                        FmFileGrid(
-                            entries = uiState.entries,
-                            columns = if (layout == "grid_3") 3 else 2,
-                            selectedPaths = uiState.selectedPaths,
-                            isMultiSelect = uiState.isMultiSelect,
-                            onEntryClick = controller::onEntryClick,
-                            onEntryLongClick = controller::onEntryLongClick,
-                            onEntryMoreClick = onOpenItemActions
-                        )
+                when {
+                    uiState.entries.isEmpty && win?.isLoading == true && !uiState.isRefreshing -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp
+                                )
+                                Text(
+                                    text = "Loading files…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    uiState.entries.isEmpty && win?.isLoading != true -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            EmptyFolderState(
+                                searchActive = uiState.searchInput.isNotBlank(),
+                                onUpload = onUploadFiles,
+                                onCreateFolder = {
+                                    controller.openConfirmDialog(FmConfirmDialogState.CreateFolder)
+                                }
+                            )
+                        }
                     }
 
                     else -> {
-                        FmFileList(
-                            entries = uiState.entries,
-                            compact = layout == "compact_list",
-                            selectedPaths = uiState.selectedPaths,
-                            isMultiSelect = uiState.isMultiSelect,
-                            onEntryClick = controller::onEntryClick,
-                            onEntryLongClick = controller::onEntryLongClick,
-                            onEntryMoreClick = onOpenItemActions
-                        )
+                        when (val layout = uiState.snapshot.prefs.viewLayout) {
+                            "grid_2", "grid_3" -> {
+                                FmFileGrid(
+                                    entries = uiState.entries,
+                                    columns = if (layout == "grid_3") 3 else 2,
+                                    selectedPaths = uiState.selectedPaths,
+                                    isMultiSelect = uiState.isMultiSelect,
+                                    onEntryClick = controller::onEntryClick,
+                                    onEntryLongClick = controller::onEntryLongClick,
+                                    onEntryMoreClick = onOpenItemActions
+                                )
+                            }
+
+                            else -> {
+                                FmFileList(
+                                    entries = uiState.entries,
+                                    compact = layout == "compact_list",
+                                    selectedPaths = uiState.selectedPaths,
+                                    isMultiSelect = uiState.isMultiSelect,
+                                    onEntryClick = controller::onEntryClick,
+                                    onEntryLongClick = controller::onEntryLongClick,
+                                    onEntryMoreClick = onOpenItemActions
+                                )
+                            }
+                        }
                     }
                 }
             }

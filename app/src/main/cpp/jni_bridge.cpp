@@ -864,6 +864,19 @@ Java_com_putair_putair_NativeBridge_putair_1fm_1init(
     }
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_putair_putair_NativeBridge_putair_1fm_1get_1state_1version(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    try {
+        return static_cast<jlong>(putair_fm_get_state_version());
+    } catch (...) {
+        LOGE("Exception in putair_fm_get_state_version");
+        return 0;
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_putair_putair_NativeBridge_putair_1fm_1get_1state_1json(
     JNIEnv* env,

@@ -340,6 +340,7 @@ object NativeBridge {
 
     // Built-in rclone + POSIX File Manager JNI methods (1:1 with jni_bridge.cpp)
     private external fun putair_fm_init(configDir: String, cacheDir: String, proxyUrl: String): Boolean
+    private external fun putair_fm_get_state_version(): Long
     private external fun putair_fm_get_state_json(): String
     private external fun putair_fm_create_window(providerType: String, accountName: String, path: String): String
     private external fun putair_fm_switch_window(windowId: String): String
@@ -1780,6 +1781,11 @@ object NativeBridge {
             _fmReadyFlow.value = true
         }
         return ok
+    }
+
+    fun fmGetStateVersion(): Long {
+        if (!isNativeLoaded) return 0L
+        return runCatching { putair_fm_get_state_version() }.getOrDefault(0L)
     }
 
     fun fmGetStateJson(): String {
