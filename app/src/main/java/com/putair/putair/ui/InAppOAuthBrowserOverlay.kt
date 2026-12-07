@@ -135,13 +135,13 @@ fun InAppOAuthBrowserOverlay(
     // Immediately wipe & destroy the ephemeral profile on terminal OAuth states
     LaunchedEffect(oauthStatus, sessionHandle) {
         if (oauthStatus == "completed" || oauthStatus == "cancelled" || oauthStatus == "error") {
-            sessionHandle.teardownAndDeleteProfile()
+            sessionHandle.teardownOAuthWebView()
         }
     }
 
     DisposableEffect(sessionHandle) {
         onDispose {
-            sessionHandle.teardownAndDeleteProfile()
+            sessionHandle.teardownOAuthWebView()
         }
     }
 
@@ -156,7 +156,7 @@ fun InAppOAuthBrowserOverlay(
                 sessionHandle.mainWebView?.goBack()
             }
             else -> {
-                sessionHandle.teardownAndDeleteProfile()
+                sessionHandle.teardownOAuthWebView()
                 currentOnCancel()
             }
         }
@@ -191,7 +191,7 @@ fun InAppOAuthBrowserOverlay(
                 onCancel = {
                     keyboardController?.hide()
                     focusManager.clearFocus()
-                    sessionHandle.teardownAndDeleteProfile()
+                    sessionHandle.teardownOAuthWebView()
                     currentOnCancel()
                 }
             )
@@ -229,6 +229,9 @@ fun InAppOAuthBrowserOverlay(
                             localStatusOverride = ctx.getString(R.string.fm_oauth_exchanging_token)
                         }
                     )
+                },
+                onRelease = {
+                    sessionHandle.teardownOAuthWebView()
                 }
             )
         }
@@ -267,64 +270,87 @@ private class EphemeralOAuthSessionHandle(
         destroySingleWebView(child)
     }
 
-    fun teardownAndDeleteProfile() {
+    fun teardownOAuthWebView() {
         if (!tornDown.compareAndSet(false, true)) return
+        val mainHandler = Handler(Looper.getMainLooper())
+        val runTeardown = Runnable {
+            // 1. Detach and destroy every popup child WebView bound to this ephemeral profile FIRST
+            val children = ArrayList(childWebViews)
+            childWebViews.clear()
+            children.forEach { destroySingleWebView(it) }
 
-        // 1. Destroy every popup child WebView bound to this ephemeral profile first
-        val children = ArrayList(childWebViews)
-        childWebViews.clear()
-        children.forEach { destroySingleWebView(it) }
-
-        // 2. Stop active loads/JS/media on main OAuth WebView
-        val mainWv = mainWebView
-        mainWebView = null
-        if (mainWv != null) {
-            runCatching {
-                mainWv.stopLoading()
-                mainWv.loadUrl("about:blank")
-                mainWv.onPause()
-            }
-        }
-
-        // 3. Wipe isolated profile cookies and WebStorage ONLY (never touch DEFAULT profile)
-        val profile = boundProfile
-        boundProfile = null
-        if (profile != null) {
-            runCatching { profile.cookieManager.removeAllCookies(null) }
-            runCatching { profile.webStorage.deleteAllData() }
-        }
-
-        // 4. Fully detach, clear, and destroy the main OAuth WebView
-        if (mainWv != null) {
-            destroySingleWebView(mainWv)
-        }
-
-        // 5. Permanently delete the ephemeral profile directory from disk right after teardown
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            val mainHandler = Handler(Looper.getMainLooper())
-            val deleteTask = Runnable {
+            // 2. Detach main OAuth WebView from ViewGroup and stop active loads/JS/media
+            //    (NEVER call global pauseTimers() because it freezes the main Browser tab!)
+            val mainWv = mainWebView
+            mainWebView = null
+            if (mainWv != null) {
                 runCatching {
-                    ProfileStore.getInstance().deleteProfile(profileName)
+                    mainWv.webViewClient = WebViewClient()
+                    mainWv.webChromeClient = null
+                    mainWv.stopLoading()
+                    mainWv.loadUrl("about:blank")
+                    mainWv.onPause()
+                    (mainWv.parent as? ViewGroup)?.removeView(mainWv)
                 }
             }
-            mainHandler.post(deleteTask)
-            // Safety retry in case Chromium finalizes native WebView handles on the next frame
-            mainHandler.postDelayed(deleteTask, 250L)
+
+            // 3. Wipe isolated profile cookies and WebStorage ONLY (never touch DEFAULT profile)
+            val profile = boundProfile
+            boundProfile = null
+            if (profile != null) {
+                runCatching { profile.cookieManager.removeAllCookies(null) }
+                runCatching { profile.webStorage.deleteAllData() }
+            }
+
+            // 4. Clear history/cache and destroy main OAuth WebView so Chromium releases the renderer
+            if (mainWv != null) {
+                runCatching {
+                    mainWv.clearHistory()
+                    mainWv.clearCache(true)
+                    mainWv.removeAllViews()
+                    mainWv.destroy()
+                }
+            }
+
+            // 5. Delete the ephemeral profile on the next main-looper tick so Chromium tears down
+            //    the child renderer process cleanly with zero OOM leaks
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                val deleteTask = Runnable {
+                    runCatching {
+                        ProfileStore.getInstance().deleteProfile(profileName)
+                    }
+                }
+                mainHandler.post(deleteTask)
+                mainHandler.postDelayed(deleteTask, 250L)
+            }
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runTeardown.run()
+        } else {
+            mainHandler.post(runTeardown)
         }
     }
 
     private fun destroySingleWebView(wv: WebView) {
-        runCatching {
-            wv.stopLoading()
-            wv.loadUrl("about:blank")
-            wv.onPause()
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.webChromeClient = null
-            wv.webViewClient = WebViewClient()
-            wv.clearHistory()
-            wv.clearCache(true)
-            wv.removeAllViews()
-            wv.destroy()
+        val runDestroy = Runnable {
+            runCatching {
+                wv.webViewClient = WebViewClient()
+                wv.webChromeClient = null
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.onPause()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.clearHistory()
+                wv.clearCache(true)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runDestroy.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(runDestroy)
         }
     }
 }
@@ -561,6 +587,10 @@ private fun createIsolatedOAuthWebView(
                     callback: GeolocationPermissions.Callback?
                 ) {
                     runCatching { callback?.invoke(origin, false, false) }
+                }
+
+                override fun onCloseWindow(window: WebView?) {
+                    sessionHandle.destroyChild(window ?: popupWebView)
                 }
             }
             sessionHandle.registerChild(popupWebView)

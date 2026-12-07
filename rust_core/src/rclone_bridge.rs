@@ -340,6 +340,10 @@ pub fn get_config_path() -> String {
     RCLONE_CONFIG_PATH.read().clone()
 }
 
+pub fn get_proxy_url() -> String {
+    RCLONE_PROXY_URL.read().clone()
+}
+
 pub fn is_rclone_available() -> bool {
     match resolve_cpp_api() {
         Some(api) => unsafe { (api.rclone_is_available)() },

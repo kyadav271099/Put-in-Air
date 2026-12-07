@@ -2,6 +2,7 @@ use crate::file_manager_db::{
     sanitize_sort_field, sanitize_view_layout, FileManagerDb, FmAccountRecord, FmPrefs,
     FmTransferRecord, FmWindowRecord,
 };
+use crate::gdrive_fast;
 use crate::history_db::HistoryDb;
 use crate::rclone_bridge::{
     self, EntryProperties, FileEntry, QuotaInfo, RemoteAccount, DEFAULT_LOCAL_ROOT,
@@ -16,7 +17,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -31,8 +32,16 @@ const DIR_CACHE_RAM_CAP: usize = 128;
 const DIR_CACHE_FRESH_TTL_MS: i64 = 15_000;
 const QUOTA_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const QUOTA_RATE_LIMIT_COOLDOWN_MS: i64 = 60_000;
-const CLOUD_LIST_TIMEOUT_SECS: u64 = 30;
-const QUOTA_TIMEOUT_SECS: u64 = 20;
+const GDRIVE_FAST_LIST_TIMEOUT_SECS: u64 = 12;
+const CLOUD_LIST_TIMEOUT_SECS: u64 = 20;
+const QUOTA_TIMEOUT_SECS: u64 = 12;
+const IN_FLIGHT_STALE_FORCE_BYPASS_SECS: u64 = 3;
+const DUPLICATE_LOAD_SUPPRESS_MS: u128 = 1000;
+
+fn is_google_drive_provider(provider_type: &str) -> bool {
+    let (base, _) = rclone_providers::resolve_provider_shortcut(provider_type);
+    base == "drive"
+}
 
 #[inline]
 pub fn current_state_version() -> u64 {
@@ -56,14 +65,36 @@ enum CacheApplyResult {
 type InFlightListOutcome = (Result<Vec<FileEntry>, String>, u32);
 type InFlightListRx = tokio::sync::watch::Receiver<Option<InFlightListOutcome>>;
 
+#[derive(Clone)]
+struct InFlightListEntry {
+    id: u64,
+    started_at: Instant,
+    rx: InFlightListRx,
+}
+
 struct InFlightListCleanup {
-    map: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
+    map: Arc<RwLock<HashMap<(String, String), InFlightListEntry>>>,
     key: (String, String),
+    id: u64,
 }
 
 impl Drop for InFlightListCleanup {
     fn drop(&mut self) {
-        self.map.write().remove(&self.key);
+        let mut guard = self.map.write();
+        if guard.get(&self.key).map(|e| e.id == self.id).unwrap_or(false) {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+struct AboutInFlightGuard {
+    set: Arc<RwLock<HashSet<String>>>,
+    account: String,
+}
+
+impl Drop for AboutInFlightGuard {
+    fn drop(&mut self) {
+        self.set.write().remove(&self.account);
     }
 }
 
@@ -96,8 +127,7 @@ fn classify_fm_error(provider_type: &str, raw: &str) -> ClassifiedFmError {
     if is_rate_limit_error_text(raw) {
         let is_drive = base_provider == "drive";
         let message = if is_drive {
-            "Google Drive is rate-limiting shared requests. Retry in a moment or use your own Client ID."
-                .to_string()
+            "Google Drive shared quota is busy — tap Retry or add your own Client ID.".to_string()
         } else {
             format!(
                 "{} is temporarily rate-limiting requests. Pull down to retry shortly.",
@@ -133,11 +163,24 @@ fn classify_fm_error(provider_type: &str, raw: &str) -> ClassifiedFmError {
 
     if lower.contains("timed out")
         || lower.contains("timeout")
-        || lower.contains("no such host")
+        || lower.contains("deadline exceeded")
+    {
+        return ClassifiedFmError {
+            code: "timeout".to_string(),
+            message: "Request timed out — tap Retry.".to_string(),
+            can_configure_client_id: false,
+            is_rate_limit: false,
+        };
+    }
+
+    if lower.contains("no such host")
         || lower.contains("connection refused")
         || lower.contains("network is unreachable")
         || lower.contains("dial tcp")
         || lower.contains("unexpected eof")
+        || lower.contains("network connection error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("dns error")
     {
         return ClassifiedFmError {
             code: "offline".to_string(),
@@ -246,6 +289,12 @@ pub struct FileWindowState {
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
     #[serde(skip)]
+    pub dir_id_stack: Vec<(String, String)>,
+    #[serde(skip)]
+    pub back_id_stacks: Vec<Vec<(String, String)>>,
+    #[serde(skip)]
+    pub forward_id_stacks: Vec<Vec<(String, String)>>,
+    #[serde(skip)]
     pub raw_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
     pub quota: QuotaInfo,
@@ -267,6 +316,23 @@ impl FileWindowState {
         self.error_message.clear();
         self.error_code.clear();
         self.error_can_configure_client_id = false;
+    }
+
+    #[inline]
+    fn active_folder_id(&self) -> Option<&str> {
+        self.dir_id_stack
+            .last()
+            .map(|(_, id)| id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    fn effective_cache_path(&self) -> String {
+        if is_google_drive_provider(&self.provider_type) {
+            if let Some(fid) = self.active_folder_id() {
+                return format!("id:{}", fid);
+            }
+        }
+        self.current_path.clone()
     }
 }
 
@@ -363,7 +429,10 @@ pub struct FileManagerEngine {
     oauth_url_seq_counter: Arc<AtomicU64>,
     dir_cache: Arc<RwLock<HashMap<(String, String), CachedDirectory>>>,
     quota_cache: Arc<RwLock<HashMap<String, CachedQuota>>>,
-    in_flight_lists: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
+    in_flight_lists: Arc<RwLock<HashMap<(String, String), InFlightListEntry>>>,
+    in_flight_id_seq: AtomicU64,
+    about_in_flight: Arc<RwLock<HashSet<String>>>,
+    recent_window_loads: Arc<RwLock<HashMap<String, (String, String, Instant)>>>,
     rate_limit_until_ms: Arc<RwLock<HashMap<String, i64>>>,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -437,6 +506,9 @@ impl FileManagerEngine {
                     current_path: path,
                     back_stack: Vec::new(),
                     forward_stack: Vec::new(),
+                    dir_id_stack: Vec::new(),
+                    back_id_stacks: Vec::new(),
+                    forward_id_stacks: Vec::new(),
                     raw_entries: Vec::new(),
                     entries: Vec::new(),
                     quota: QuotaInfo::default(),
@@ -465,6 +537,7 @@ impl FileManagerEngine {
 
         let saved_vault_accounts = db.list_accounts();
         let initial_sections = account_records_to_sections(&saved_vault_accounts);
+        gdrive_fast::sync_creds_from_sections(&initial_sections);
         let initial_accounts = sections_to_remote_accounts(&initial_sections);
 
         let engine = Arc::new(Self {
@@ -496,6 +569,9 @@ impl FileManagerEngine {
             dir_cache: Arc::new(RwLock::new(HashMap::new())),
             quota_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight_lists: Arc::new(RwLock::new(HashMap::new())),
+            in_flight_id_seq: AtomicU64::new(1),
+            about_in_flight: Arc::new(RwLock::new(HashSet::new())),
+            recent_window_loads: Arc::new(RwLock::new(HashMap::new())),
             rate_limit_until_ms: Arc::new(RwLock::new(HashMap::new())),
             config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -547,6 +623,9 @@ impl FileManagerEngine {
             },
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            dir_id_stack: Vec::new(),
+            back_id_stacks: Vec::new(),
+            forward_id_stacks: Vec::new(),
             raw_entries: Vec::new(),
             entries: Vec::new(),
             quota: QuotaInfo::default(),
@@ -719,6 +798,7 @@ impl FileManagerEngine {
         if merged.is_empty() {
             return;
         }
+        gdrive_fast::sync_creds_from_sections(&merged);
         let serialized = rclone_bridge::serialize_rclone_ini(&merged);
         if !force_write && *self.last_persisted_conf.read() == serialized {
             return;
@@ -780,6 +860,7 @@ impl FileManagerEngine {
                 needs_rclone_resync = true;
             }
         }
+        gdrive_fast::sync_creds_from_sections(&merged_sections);
 
         // If the SQLite vault contained accounts not yet visible in librclone's live config,
         // atomically rewrite `rclone.conf` and re-bind `config/setpath` so rclone loads them.
@@ -912,6 +993,9 @@ impl FileManagerEngine {
                 current_path: resolved_path,
                 back_stack: Vec::new(),
                 forward_stack: Vec::new(),
+                dir_id_stack: Vec::new(),
+                back_id_stacks: Vec::new(),
+                forward_id_stacks: Vec::new(),
                 raw_entries: Vec::new(),
                 entries: Vec::new(),
                 quota: QuotaInfo::default(),
@@ -1121,6 +1205,9 @@ impl FileManagerEngine {
                 };
                 win.back_stack.clear();
                 win.forward_stack.clear();
+                win.dir_id_stack.clear();
+                win.back_id_stacks.clear();
+                win.forward_id_stacks.clear();
                 win.search_query.clear();
                 win.raw_entries.clear();
                 win.entries.clear();
@@ -1180,11 +1267,39 @@ impl FileManagerEngine {
         }
         let target_wid = self.resolve_window_id(window_id);
 
-        let (resolved_provider, should_refresh) = {
+        let (resolved_provider, should_refresh, deduped_noop) = {
             let mut st = self.state.write();
             let Some(found) = st.accounts.iter().find(|a| a.name == acct_name).cloned() else {
                 return Err(format!("Account '{}' is not configured", acct_name));
             };
+
+            // Suppress duplicate non-forced `select_account` calls within 1000ms for the
+            // exact same `(window, account, root)` — eliminates post-OAuth double fetches.
+            if let Some(win) = st.windows.iter().find(|w| w.window_id == target_wid) {
+                let same_target = win.account_name == found.name
+                    && win.provider_type == found.provider_type
+                    && win.current_path == found.root_path
+                    && win.dir_id_stack.is_empty();
+                if same_target {
+                    let recent_match = self
+                        .recent_window_loads
+                        .read()
+                        .get(&target_wid)
+                        .map(|(a, p, ts)| {
+                            a == &found.name
+                                && p == &found.root_path
+                                && ts.elapsed().as_millis() < DUPLICATE_LOAD_SUPPRESS_MS
+                        })
+                        .unwrap_or(false);
+                    if recent_match || win.is_loading {
+                        return Ok(json!({
+                            "windowId": target_wid,
+                            "providerType": found.provider_type,
+                            "accountName": acct_name
+                        }));
+                    }
+                }
+            }
 
             let prefs_snap = st.prefs.clone();
             let mut cache_res = CacheApplyResult::Miss;
@@ -1194,6 +1309,9 @@ impl FileManagerEngine {
                 win.current_path = found.root_path.clone();
                 win.back_stack.clear();
                 win.forward_stack.clear();
+                win.dir_id_stack.clear();
+                win.back_id_stacks.clear();
+                win.forward_id_stacks.clear();
                 win.search_query.clear();
                 win.raw_entries.clear();
                 win.entries.clear();
@@ -1210,18 +1328,27 @@ impl FileManagerEngine {
             st.prefs.last_provider_type = found.provider_type.clone();
             st.prefs.last_account_name = found.name.clone();
             let _ = self.db.save_prefs(&st.prefs);
-            (found.provider_type, cache_res != CacheApplyResult::Fresh)
+            let need_refresh = cache_res != CacheApplyResult::Fresh;
+            if need_refresh {
+                self.recent_window_loads.write().insert(
+                    target_wid.clone(),
+                    (found.name.clone(), found.root_path.clone(), Instant::now()),
+                );
+            }
+            (found.provider_type, need_refresh, false)
         };
 
-        self.persist_windows_locked_safe();
-        self.emit_fm_state_event("account_selected");
+        if !deduped_noop {
+            self.persist_windows_locked_safe();
+            self.emit_fm_state_event("account_selected");
 
-        if should_refresh {
-            let eng = Arc::clone(self);
-            let wid = target_wid.clone();
-            self.runtime.spawn(async move {
-                eng.refresh_window_async(&wid).await;
-            });
+            if should_refresh {
+                let eng = Arc::clone(self);
+                let wid = target_wid.clone();
+                self.runtime.spawn(async move {
+                    eng.refresh_window_async(&wid).await;
+                });
+            }
         }
 
         Ok(json!({
@@ -1625,6 +1752,7 @@ impl FileManagerEngine {
             .save_provider_oauth_client(&rclone_type, &clean_cid, &clean_csec);
         self.rate_limit_until_ms.write().remove(&clean_account);
         self.invalidate_account_caches(&clean_account);
+        gdrive_fast::invalidate_account(&clean_account);
 
         {
             let mut st = self.state.write();
@@ -2259,6 +2387,7 @@ impl FileManagerEngine {
         };
 
         self.invalidate_account_caches(trimmed_name);
+        gdrive_fast::invalidate_account(trimmed_name);
         log::info!("PutAirRclone: deleted_account={}", trimmed_name);
         self.refresh_catalog_async().await;
         self.persist_windows_locked_safe();
@@ -2441,8 +2570,9 @@ impl FileManagerEngine {
                 win.quota = cq.quota.clone();
             }
         }
+        let cache_path = win.effective_cache_path();
         if let Some((cached, from_ram, age_ms)) =
-            self.get_cached_dir_with_meta(&win.provider_type, &win.account_name, &win.current_path)
+            self.get_cached_dir_with_meta(&win.provider_type, &win.account_name, &cache_path)
         {
             let item_count = cached.len();
             win.entries = apply_sort_and_filter(&cached, prefs, &win.search_query);
@@ -2487,14 +2617,78 @@ impl FileManagerEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_list_with_backoff(
         self: &Arc<Self>,
+        window_id: &str,
         provider_type: &str,
         account_name: &str,
         remote_target: &str,
         current_path: &str,
+        folder_id_hint: Option<&str>,
         search_query: &str,
     ) -> InFlightListOutcome {
+        // VLC-speed direct Rust HTTP/2 Google Drive REST API v3 fast-path (~150-400 ms)
+        if is_google_drive_provider(provider_type) && search_query.trim().is_empty() {
+            let proxy_str = rclone_bridge::get_proxy_url();
+            let proxy_opt = if proxy_str.trim().is_empty() {
+                self.current_tor_proxy_url()
+            } else {
+                Some(proxy_str)
+            };
+
+            let clean_path = current_path.trim().trim_matches('/');
+            let mut effective_folder_id = folder_id_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            if effective_folder_id.is_none() && !clean_path.is_empty() {
+                match gdrive_fast::resolve_path_to_folder_id(
+                    account_name,
+                    clean_path,
+                    proxy_opt.as_deref(),
+                    Some(&self.db),
+                )
+                .await
+                {
+                    Ok((resolved_id, resolved_stack)) => {
+                        effective_folder_id = Some(resolved_id);
+                        let mut st = self.state.write();
+                        if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == window_id)
+                        {
+                            if win.account_name == account_name && win.current_path == current_path
+                            {
+                                win.dir_id_stack = resolved_stack;
+                            }
+                        }
+                    }
+                    Err(err) => return (Err(err), 0),
+                }
+            }
+
+            return match gdrive_fast::list_folder_fast(
+                account_name,
+                effective_folder_id.as_deref(),
+                clean_path,
+                proxy_opt.as_deref(),
+                Some(&self.db),
+            )
+            .await
+            {
+                Ok(fast_res) => {
+                    if fast_res.token_refreshed {
+                        let eng = Arc::clone(self);
+                        self.runtime.spawn(async move {
+                            eng.persist_rclone_config_and_vault_async(false).await;
+                        });
+                    }
+                    (Ok(fast_res.entries), fast_res.retries)
+                }
+                Err(err) => (Err(err), 0),
+            };
+        }
+
         let backoff_bases_ms = [600u64, 1400u64];
         let mut attempt: usize = 0;
 
@@ -2566,6 +2760,7 @@ impl FileManagerEngine {
                 }
             }
         }
+
         let cached_opt = self.quota_cache.read().get(remote_target).cloned();
         if let Some(cq) = cached_opt {
             let is_fresh = now.saturating_sub(cq.updated_at_ms) < QUOTA_CACHE_TTL_MS;
@@ -2593,25 +2788,68 @@ impl FileManagerEngine {
             }
         }
 
+        // Strict single-flight deduplication per account: never fire 2x-4x concurrent `about` calls
+        {
+            let mut in_flight = self.about_in_flight.write();
+            if !in_flight.insert(remote_target.to_string()) {
+                if provider_type != LOCAL_PROVIDER_ID {
+                    log::info!(
+                        "PutAirRclone: about_skip account={} reason=in_flight",
+                        remote_target
+                    );
+                }
+                return;
+            }
+        }
+
         let eng = Arc::clone(self);
         let wid = window_id.to_string();
         let ptype = provider_type.to_string();
         let target = remote_target.to_string();
         let path_owned = current_path.to_string();
+        let about_guard = AboutInFlightGuard {
+            set: Arc::clone(&self.about_in_flight),
+            account: target.clone(),
+        };
+
         self.runtime.spawn(async move {
-            let local_opt = if ptype == LOCAL_PROVIDER_ID {
-                Some(path_owned.as_str())
-            } else {
-                None
-            };
-            let quota_res = tokio::time::timeout(
-                Duration::from_secs(QUOTA_TIMEOUT_SECS),
-                rclone_bridge::about_quota(&target, local_opt),
-            )
-            .await;
+            let _guard = about_guard;
+            let quota_res: Result<Result<(QuotaInfo, bool), String>, _> =
+                if is_google_drive_provider(&ptype) {
+                    let proxy_str = rclone_bridge::get_proxy_url();
+                    let proxy_opt = if proxy_str.trim().is_empty() {
+                        eng.current_tor_proxy_url()
+                    } else {
+                        Some(proxy_str)
+                    };
+                    tokio::time::timeout(
+                        Duration::from_secs(QUOTA_TIMEOUT_SECS),
+                        async {
+                            let res =
+                                gdrive_fast::about_fast(&target, proxy_opt.as_deref(), Some(&eng.db))
+                                    .await?;
+                            Ok((res.quota, res.token_refreshed))
+                        },
+                    )
+                    .await
+                } else {
+                    let local_opt = if ptype == LOCAL_PROVIDER_ID {
+                        Some(path_owned.as_str())
+                    } else {
+                        None
+                    };
+                    tokio::time::timeout(
+                        Duration::from_secs(QUOTA_TIMEOUT_SECS),
+                        async {
+                            let q = rclone_bridge::about_quota(&target, local_opt).await?;
+                            Ok((q, false))
+                        },
+                    )
+                    .await
+                };
 
             match quota_res {
-                Ok(Ok(q)) => {
+                Ok(Ok((q, token_refreshed))) => {
                     if ptype != LOCAL_PROVIDER_ID {
                         log::info!(
                             "PutAirRclone: about_ok account={} used={} total={}",
@@ -2645,6 +2883,12 @@ impl FileManagerEngine {
                     if changed {
                         eng.emit_fm_state_event("quota_updated");
                     }
+                    if token_refreshed {
+                        let eng_p = Arc::clone(&eng);
+                        eng.runtime.spawn(async move {
+                            eng_p.persist_rclone_config_and_vault_async(false).await;
+                        });
+                    }
                 }
                 Ok(Err(err_msg)) => {
                     if ptype != LOCAL_PROVIDER_ID {
@@ -2674,18 +2918,85 @@ impl FileManagerEngine {
 
     pub fn navigate_to(self: &Arc<Self>, window_id: &str, path: &str) {
         let wid = self.resolve_window_id(window_id);
-        let next_path = path.trim().to_string();
+        let (raw_path, explicit_remote_id) = match path.split_once('\u{1F}') {
+            Some((p, rid)) => (p.trim().to_string(), rid.trim().to_string()),
+            None => (path.trim().to_string(), String::new()),
+        };
+        let next_path = raw_path;
+
         let should_refresh = {
             let mut st = self.state.write();
             let prefs_snap = st.prefs.clone();
             let mut cache_res = CacheApplyResult::Miss;
             if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
-                if win.current_path != next_path {
+                let prev_folder_id = win.active_folder_id().map(|s| s.to_string());
+                let resolved_child_id = if !explicit_remote_id.is_empty() {
+                    Some(explicit_remote_id.clone())
+                } else {
+                    win.raw_entries
+                        .iter()
+                        .find(|e| e.is_dir && e.path == next_path && !e.remote_id.is_empty())
+                        .map(|e| e.remote_id.clone())
+                };
+
+                let target_differs = win.current_path != next_path
+                    || (!explicit_remote_id.is_empty()
+                        && prev_folder_id.as_deref() != Some(explicit_remote_id.as_str()));
+
+                if target_differs {
                     win.back_stack.push(win.current_path.clone());
+                    win.back_id_stacks.push(win.dir_id_stack.clone());
                     if win.back_stack.len() > 64 {
                         win.back_stack.remove(0);
                     }
+                    if win.back_id_stacks.len() > 64 {
+                        win.back_id_stacks.remove(0);
+                    }
                     win.forward_stack.clear();
+                    win.forward_id_stacks.clear();
+
+                    let clean_next = next_path.trim().trim_matches('/');
+                    let clean_prev = win.current_path.trim().trim_matches('/');
+
+                    if clean_next.is_empty() {
+                        win.dir_id_stack.clear();
+                    } else if let Some(cid) = resolved_child_id {
+                        let is_direct_child = if clean_prev.is_empty() {
+                            !clean_next.contains('/')
+                        } else {
+                            clean_next
+                                .strip_prefix(clean_prev)
+                                .and_then(|rest| rest.strip_prefix('/'))
+                                .map(|seg| !seg.is_empty() && !seg.contains('/'))
+                                .unwrap_or(false)
+                        };
+                        let seg_name = clean_next
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(clean_next)
+                            .to_string();
+                        if is_direct_child {
+                            win.dir_id_stack.push((seg_name, cid));
+                        } else {
+                            win.dir_id_stack.clear();
+                            win.dir_id_stack.push((seg_name, cid));
+                        }
+                    } else {
+                        // Check if user tapped a breadcrumb ancestor matching `dir_id_stack`
+                        let next_segs: Vec<&str> =
+                            clean_next.split('/').filter(|s| !s.is_empty()).collect();
+                        let matches_stack_prefix = next_segs.len() <= win.dir_id_stack.len()
+                            && next_segs
+                                .iter()
+                                .zip(win.dir_id_stack.iter())
+                                .all(|(seg, (stack_seg, _))| *seg == stack_seg.as_str());
+                        if matches_stack_prefix {
+                            win.dir_id_stack.truncate(next_segs.len());
+                        } else {
+                            win.dir_id_stack.clear();
+                        }
+                    }
+
                     win.current_path = next_path;
                 }
                 win.search_query.clear();
@@ -2738,8 +3049,11 @@ impl FileManagerEngine {
             let Some(prev) = win.back_stack.pop() else {
                 return false;
             };
+            let prev_ids = win.back_id_stacks.pop().unwrap_or_default();
             win.forward_stack.push(win.current_path.clone());
+            win.forward_id_stacks.push(win.dir_id_stack.clone());
             win.current_path = prev;
+            win.dir_id_stack = prev_ids;
             win.search_query.clear();
             win.clear_error();
             let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
@@ -2773,8 +3087,11 @@ impl FileManagerEngine {
             let Some(next) = win.forward_stack.pop() else {
                 return false;
             };
+            let next_ids = win.forward_id_stacks.pop().unwrap_or_default();
             win.back_stack.push(win.current_path.clone());
+            win.back_id_stacks.push(win.dir_id_stack.clone());
             win.current_path = next;
+            win.dir_id_stack = next_ids;
             win.search_query.clear();
             win.clear_error();
             let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
@@ -2827,7 +3144,15 @@ impl FileManagerEngine {
         window_id: &str,
         force_bypass_cache: bool,
     ) {
-        let (provider_type, account_name, current_path, search_query, expected_gen) = {
+        let (
+            provider_type,
+            account_name,
+            current_path,
+            cache_path,
+            folder_id_hint,
+            search_query,
+            expected_gen,
+        ) = {
             let mut st = self.state.write();
             let prefs_snap = st.prefs.clone();
             let Some(win) = st.windows.iter_mut().find(|w| w.window_id == window_id) else {
@@ -2860,10 +3185,14 @@ impl FileManagerEngine {
                 win.is_revalidating = false;
             }
 
+            let eff_cache_path = win.effective_cache_path();
+            let folder_hint = win.active_folder_id().map(|s| s.to_string());
             (
                 win.provider_type.clone(),
                 win.account_name.clone(),
                 win.current_path.clone(),
+                eff_cache_path,
+                folder_hint,
                 win.search_query.clone(),
                 gen,
             )
@@ -2884,9 +3213,18 @@ impl FileManagerEngine {
             account_name.clone()
         };
 
+        let is_drive_fast =
+            is_google_drive_provider(&provider_type) && search_query.trim().is_empty();
+        let timeout_secs = if is_drive_fast {
+            GDRIVE_FAST_LIST_TIMEOUT_SECS
+        } else {
+            CLOUD_LIST_TIMEOUT_SECS
+        };
+
         let started = Instant::now();
 
-        // Coalesce concurrent listings for the same (account, path) onto a single rclone RPC
+        // Coalesce concurrent listings for the same (account, cache_path) onto a single leader,
+        // while NEVER letting an explicit pull-to-refresh coalesce onto a stalled leader (>3s old).
         let (list_res, retries) = if search_query.trim().is_empty() {
             enum CoalesceSlot {
                 Leader(
@@ -2896,19 +3234,42 @@ impl FileManagerEngine {
                 Follower(InFlightListRx),
             }
 
-            let cache_key = Self::normalize_cache_key(&provider_type, &account_name, &current_path);
+            let cache_key = Self::normalize_cache_key(&provider_type, &account_name, &cache_path);
             let slot = {
                 let mut inflight = self.in_flight_lists.write();
-                if let Some(rx) = inflight.get(&cache_key) {
-                    CoalesceSlot::Follower(rx.clone())
+                let reusable_rx = inflight.get(&cache_key).and_then(|entry| {
+                    let is_stalled_for_force = force_bypass_cache
+                        && entry.started_at.elapsed()
+                            >= Duration::from_secs(IN_FLIGHT_STALE_FORCE_BYPASS_SECS);
+                    if is_stalled_for_force {
+                        None
+                    } else {
+                        Some(entry.rx.clone())
+                    }
+                });
+
+                if let Some(rx) = reusable_rx {
+                    CoalesceSlot::Follower(rx)
                 } else {
+                    let entry_id = self
+                        .in_flight_id_seq
+                        .fetch_add(1, AtomicOrdering::AcqRel)
+                        .wrapping_add(1);
                     let (tx, rx) = tokio::sync::watch::channel(None);
-                    inflight.insert(cache_key.clone(), rx);
+                    inflight.insert(
+                        cache_key.clone(),
+                        InFlightListEntry {
+                            id: entry_id,
+                            started_at: Instant::now(),
+                            rx,
+                        },
+                    );
                     CoalesceSlot::Leader(
                         tx,
                         InFlightListCleanup {
                             map: Arc::clone(&self.in_flight_lists),
                             key: cache_key,
+                            id: entry_id,
                         },
                     )
                 }
@@ -2917,12 +3278,14 @@ impl FileManagerEngine {
             match slot {
                 CoalesceSlot::Leader(tx, _cleanup) => {
                     let outcome = match tokio::time::timeout(
-                        Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                        Duration::from_secs(timeout_secs),
                         self.execute_list_with_backoff(
+                            window_id,
                             &provider_type,
                             &account_name,
                             &remote_target,
                             &current_path,
+                            folder_id_hint.as_deref(),
                             &search_query,
                         ),
                     )
@@ -2930,8 +3293,10 @@ impl FileManagerEngine {
                     {
                         Ok(r) => r,
                         Err(_) => (
-                            Err("Directory load timed out after 30s. Pull down to retry."
-                                .to_string()),
+                            Err(format!(
+                                "Directory load timed out after {}s. Tap Retry.",
+                                timeout_secs
+                            )),
                             0,
                         ),
                     };
@@ -2940,7 +3305,7 @@ impl FileManagerEngine {
                 }
                 CoalesceSlot::Follower(mut rx) => {
                     match tokio::time::timeout(
-                        Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                        Duration::from_secs(timeout_secs),
                         rx.wait_for(|opt| opt.is_some()),
                     )
                     .await
@@ -2952,8 +3317,10 @@ impl FileManagerEngine {
                             (Err("Coalesced directory load cancelled.".to_string()), 0)
                         }
                         Err(_) => (
-                            Err("Directory load timed out after 30s. Pull down to retry."
-                                .to_string()),
+                            Err(format!(
+                                "Directory load timed out after {}s. Tap Retry.",
+                                timeout_secs
+                            )),
                             0,
                         ),
                     }
@@ -2961,12 +3328,14 @@ impl FileManagerEngine {
             }
         } else {
             match tokio::time::timeout(
-                Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                Duration::from_secs(timeout_secs),
                 self.execute_list_with_backoff(
+                    window_id,
                     &provider_type,
                     &account_name,
                     &remote_target,
                     &current_path,
+                    folder_id_hint.as_deref(),
                     &search_query,
                 ),
             )
@@ -2974,7 +3343,10 @@ impl FileManagerEngine {
             {
                 Ok(res) => res,
                 Err(_) => (
-                    Err("Directory load timed out after 30s. Pull down to retry.".to_string()),
+                    Err(format!(
+                        "Directory load timed out after {}s. Tap Retry.",
+                        timeout_secs
+                    )),
                     0,
                 ),
             }
@@ -2988,6 +3360,7 @@ impl FileManagerEngine {
             &account_name,
             &remote_target,
             &current_path,
+            &cache_path,
             &search_query,
             list_res,
             retries,
@@ -3006,16 +3379,27 @@ impl FileManagerEngine {
         account_name: &str,
         remote_target: &str,
         current_path: &str,
+        cache_path: &str,
         search_query: &str,
         list_res: Result<Vec<FileEntry>, String>,
         retries: u32,
         elapsed_ms: u64,
         guard: &mut LoadingGuard,
     ) {
-        let cloud_rpc_succeeded = provider_type != LOCAL_PROVIDER_ID && list_res.is_ok();
+        let list_succeeded = list_res.is_ok();
+        let cloud_rpc_succeeded = provider_type != LOCAL_PROVIDER_ID && list_succeeded;
         if let Ok(ref raw) = list_res {
             if search_query.trim().is_empty() {
-                self.store_dir_cache(provider_type, account_name, current_path, raw);
+                // Re-read effective cache path in case path-to-folder-id resolved `dir_id_stack`
+                let latest_cache_path = self
+                    .state
+                    .read()
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == window_id && w.current_path == current_path)
+                    .map(|w| w.effective_cache_path())
+                    .unwrap_or_else(|| cache_path.to_string());
+                self.store_dir_cache(provider_type, account_name, &latest_cache_path, raw);
             }
         }
 
@@ -3114,8 +3498,8 @@ impl FileManagerEngine {
         guard.committed = true;
         self.emit_fm_state_event("entries_loaded");
 
-        // De-conflicted quota refresh: only fetch after directory listing succeeds and not in cooldown
-        if !hit_rate_limit {
+        // Strictly skip quota refresh whenever `list` failed or hit rate-limit cooldown
+        if list_succeeded && !hit_rate_limit {
             self.spawn_quota_refresh_if_needed(
                 window_id,
                 provider_type,
@@ -3125,9 +3509,9 @@ impl FileManagerEngine {
             );
         }
 
-        // Persist refreshed OAuth2 access/refresh tokens (Google Drive, OneDrive, Dropbox, etc.)
-        // asynchronously whenever rclone's live config changed after a successful cloud RPC.
-        if cloud_rpc_succeeded {
+        // Persist refreshed OAuth2 access/refresh tokens asynchronously whenever rclone's
+        // live config changed after a successful cloud RPC (non-Drive fast-path handles its own).
+        if cloud_rpc_succeeded && !is_google_drive_provider(provider_type) {
             let eng = Arc::clone(self);
             self.runtime.spawn(async move {
                 eng.persist_rclone_config_and_vault_async(false).await;
@@ -3219,7 +3603,7 @@ impl FileManagerEngine {
         if clean_name.is_empty() {
             return Err("Folder name cannot be empty".to_string());
         }
-        let (provider_type, remote, cur_dir, target_path) = {
+        let (provider_type, remote, cur_dir, cache_dir_key, target_path) = {
             let st = self.state.read();
             let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
                 return Err("Window not found".to_string());
@@ -3234,12 +3618,16 @@ impl FileManagerEngine {
                 win.provider_type.clone(),
                 rem,
                 win.current_path.clone(),
+                win.effective_cache_path(),
                 path,
             )
         };
 
         rclone_bridge::mkdir(&remote, &target_path).await?;
         self.invalidate_dir_cache(&provider_type, &remote, &cur_dir);
+        if cache_dir_key != cur_dir {
+            self.invalidate_dir_cache(&provider_type, &remote, &cache_dir_key);
+        }
         self.refresh_window_with_options_async(&wid, true).await;
         Ok(())
     }
@@ -3256,7 +3644,7 @@ impl FileManagerEngine {
         if clean_new.is_empty() {
             return Err("New name cannot be empty".to_string());
         }
-        let (provider_type, remote, parent_dir, new_path) = {
+        let (provider_type, remote, parent_dir, cache_dir_key, new_path) = {
             let st = self.state.read();
             let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
                 return Err("Window not found".to_string());
@@ -3269,11 +3657,20 @@ impl FileManagerEngine {
             let parent = compute_parent_path(&win.provider_type, old_path)
                 .unwrap_or_else(|| win.current_path.clone());
             let target = join_child_path(&win.provider_type, &parent, clean_new);
-            (win.provider_type.clone(), rem, parent, target)
+            (
+                win.provider_type.clone(),
+                rem,
+                parent,
+                win.effective_cache_path(),
+                target,
+            )
         };
 
         rclone_bridge::rename_entry(&remote, old_path, &new_path, is_dir).await?;
         self.invalidate_dir_cache(&provider_type, &remote, &parent_dir);
+        if cache_dir_key != parent_dir {
+            self.invalidate_dir_cache(&provider_type, &remote, &cache_dir_key);
+        }
         if is_dir {
             self.invalidate_dir_cache(&provider_type, &remote, old_path);
         }
@@ -3290,7 +3687,7 @@ impl FileManagerEngine {
         if entries.is_empty() {
             return Ok(0);
         }
-        let (provider_type, remote, cur_dir) = {
+        let (provider_type, remote, cur_dir, cache_dir_key) = {
             let st = self.state.read();
             let Some(win) = st.windows.iter().find(|w| w.window_id == wid) else {
                 return Err("Window not found".to_string());
@@ -3300,11 +3697,19 @@ impl FileManagerEngine {
             } else {
                 win.account_name.clone()
             };
-            (win.provider_type.clone(), rem, win.current_path.clone())
+            (
+                win.provider_type.clone(),
+                rem,
+                win.current_path.clone(),
+                win.effective_cache_path(),
+            )
         };
 
         let count = rclone_bridge::delete_entries(&remote, &entries).await?;
         self.invalidate_dir_cache(&provider_type, &remote, &cur_dir);
+        if cache_dir_key != cur_dir {
+            self.invalidate_dir_cache(&provider_type, &remote, &cache_dir_key);
+        }
         for (p, is_dir) in &entries {
             if *is_dir {
                 self.invalidate_dir_cache(&provider_type, &remote, p);

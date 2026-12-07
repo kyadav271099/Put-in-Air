@@ -2,6 +2,7 @@ pub mod adblock_engine;
 pub mod ffi;
 pub mod file_manager_db;
 pub mod file_manager_engine;
+pub mod gdrive_fast;
 pub mod history_db;
 pub mod inspector_fixer;
 pub mod rclone_bridge;

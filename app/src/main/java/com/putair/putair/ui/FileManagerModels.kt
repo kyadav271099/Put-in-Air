@@ -803,10 +803,6 @@ class FileManagerController(
             }
 
             "completed" -> {
-                val winId = cur.activeWindowId
-                val resolvedProvider = parsed.providerType
-                    .ifBlank { cur.activeOAuthBrowser?.providerId.orEmpty() }
-                    .ifBlank { cur.activeOAuthProviderId }
                 val resolvedAccount = parsed.accountName
                     .ifBlank { cur.activeOAuthBrowser?.accountName.orEmpty() }
                     .ifBlank { cur.activeOAuthAccountName }
@@ -829,13 +825,9 @@ class FileManagerController(
                 } else {
                     showMessage("Cloud account connected")
                 }
-                if (winId.isNotBlank() && resolvedAccount.isNotBlank()) {
-                    dispatchSnapshot {
-                        NativeBridge.fmSelectAccount(winId, resolvedAccount)
-                    }
-                } else {
-                    hydrateFromNative()
-                }
+                // Rust `run_oauth_step_loop` already selected the account and spawned the single
+                // authoritative `post_oauth_list_spawned` fetch; only hydrate the snapshot here.
+                hydrateFromNative()
             }
 
             "needs_step" -> {
@@ -913,7 +905,6 @@ class FileManagerController(
     }
 
     fun onAccountConnected(providerType: String, accountName: String) {
-        val winId = _uiState.value.activeWindowId
         _uiState.update {
             it.copy(
                 overlay = FmOverlayState.None,
@@ -923,14 +914,8 @@ class FileManagerController(
             )
         }
         showMessage("Connected $accountName")
-        if (winId.isNotBlank()) {
-            dispatchSnapshot {
-                NativeBridge.fmSelectProvider(winId, providerType)
-                NativeBridge.fmSelectAccount(winId, accountName)
-            }
-        } else {
-            hydrateFromNative()
-        }
+        // Rust `create_account`/`config_step` already selected the new account and started loading.
+        hydrateFromNative()
     }
 
     fun onRcloneConfImported(count: Int) {
@@ -1068,7 +1053,14 @@ class FileManagerController(
         val cur = _uiState.value
         when {
             cur.isMultiSelect -> toggleSelection(entry.path)
-            entry.isDir -> navigate(entry.path)
+            entry.isDir -> {
+                val target = if (entry.remoteId.isNotBlank()) {
+                    "${entry.path}\u001F${entry.remoteId}"
+                } else {
+                    entry.path
+                }
+                navigate(target)
+            }
             else -> openOverlay(FmOverlayState.Properties(entry))
         }
     }
