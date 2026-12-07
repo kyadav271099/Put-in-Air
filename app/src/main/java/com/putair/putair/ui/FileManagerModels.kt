@@ -261,6 +261,7 @@ data class FmProviderSchemaUi(
     val authKind: String,
     val authType: String,
     val requiresOAuth: Boolean = false,
+    val requiresInteractiveWizard: Boolean = false,
     val rcloneReady: Boolean,
     val fromLiveSchema: Boolean,
     val savedClientId: String = "",
@@ -1728,10 +1729,8 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
 
         val authKind = obj.optString("authKind", "credentials")
         val authType = obj.optString("authType", "credentials")
-        val requiresOAuth = obj.optBoolean(
-            "requiresOAuth",
-            authKind.equals("oauth2", ignoreCase = true) || authType.equals("oauth", ignoreCase = true)
-        )
+        val requiresOAuth = obj.optBoolean("requiresOAuth", false)
+        val requiresInteractiveWizard = obj.optBoolean("requiresInteractiveWizard", false)
         FmProviderSchemaUi(
             providerId = providerId.ifBlank { rcloneType },
             rcloneType = rcloneType,
@@ -1743,6 +1742,7 @@ fun parseFmProviderSchema(rawJson: String): FmProviderSchemaUi? {
             authKind = authKind,
             authType = authType,
             requiresOAuth = requiresOAuth,
+            requiresInteractiveWizard = requiresInteractiveWizard,
             rcloneReady = obj.optBoolean("rcloneReady", true),
             fromLiveSchema = obj.optBoolean("fromLiveSchema", false),
             savedClientId = obj.optString("savedClientId", ""),

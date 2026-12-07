@@ -400,6 +400,7 @@ fun FileManagerScreen(
                         message = errMsg,
                         errorCode = activeWin.errorCode,
                         canConfigureClientId = activeWin.errorCanConfigureClientId,
+                        isCloudAccount = activeWin.providerType != "local" && activeWin.accountName.isNotBlank(),
                         onRetry = { controller.refresh(showSpinner = true) },
                         onConfigureClientId = {
                             controller.openOverlay(
@@ -409,6 +410,20 @@ fun FileManagerScreen(
                                     providerDisplayName = uiState.activeProviderName
                                 )
                             )
+                        },
+                        onReconnect = {
+                            controller.dismissErrorBanner()
+                            controller.openOverlay(
+                                FmOverlayState.AddAccount(
+                                    tab = AddAccountTab.CONFIGURE,
+                                    providerId = activeWin.providerType.substringBefore(':'),
+                                    subProvider = activeWin.providerType.substringAfter(':', "")
+                                )
+                            )
+                        },
+                        onDeleteAccount = {
+                            controller.dismissErrorBanner()
+                            controller.deleteRemoteAccount(activeWin.accountName)
                         },
                         onDismiss = controller::dismissErrorBanner
                     )
@@ -1122,12 +1137,17 @@ private fun FmInlineErrorBanner(
     message: String,
     errorCode: String,
     canConfigureClientId: Boolean,
+    isCloudAccount: Boolean,
     onRetry: () -> Unit,
     onConfigureClientId: () -> Unit,
+    onReconnect: () -> Unit,
+    onDeleteAccount: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val isRateLimit = errorCode == "rate_limit"
+    val isAuthOrCredsError = isCloudAccount &&
+        (errorCode == "auth_expired" || errorCode == "invalid_credentials")
     val containerColor = if (isRateLimit) colors.secondaryContainer else colors.errorContainer
     val contentColor = if (isRateLimit) colors.onSecondaryContainer else colors.onErrorContainer
 
@@ -1180,6 +1200,7 @@ private fun FmInlineErrorBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(start = 26.dp, end = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1207,6 +1228,58 @@ private fun FmInlineErrorBanner(
                     color = contentColor,
                     maxLines = 1
                 )
+            }
+
+            if (isAuthOrCredsError) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.primary)
+                        .clickable(onClick = onReconnect)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("fm_error_banner_reconnect"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SettingsApplications,
+                        contentDescription = null,
+                        tint = colors.onPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Reconnect / Fix",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onPrimary,
+                        maxLines = 1
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(contentColor.copy(alpha = 0.14f))
+                        .clickable(onClick = onDeleteAccount)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("fm_error_banner_delete_account"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Delete",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor,
+                        maxLines = 1
+                    )
+                }
             }
 
             if (canConfigureClientId) {

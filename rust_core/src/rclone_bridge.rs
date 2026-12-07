@@ -1645,6 +1645,83 @@ pub async fn list_dir_for_provider(
     Ok(parse_rclone_list_items(&resp))
 }
 
+/// Lightweight 10-second verification probe run before persisting a newly created non-OAuth
+/// cloud remote. Tries `operations/list` (`recurse: false`, `noMimeType: true`, `noModTime: true`)
+/// so a successful probe also seeds the directory cache with zero extra round-trips, falling back
+/// to `operations/fsinfo` only when a backend does not support root listing.
+pub async fn probe_remote_connection(
+    remote: &str,
+    provider_type: Option<&str>,
+) -> Result<Option<Vec<FileEntry>>, String> {
+    if is_local_remote(remote) {
+        return Ok(None);
+    }
+    if !is_rclone_available() {
+        return Err("Cloud engine is not ready — please try again.".to_string());
+    }
+
+    let list_fut = rpc(
+        "operations/list",
+        json!({
+            "fs": format_rclone_list_fs(remote, provider_type),
+            "remote": "",
+            "opt": {
+                "recurse": false,
+                "noMimeType": true,
+                "noModTime": true,
+                "showEncrypted": false,
+                "showOrigIDs": false
+            }
+        }),
+    );
+
+    match tokio::time::timeout(std::time::Duration::from_secs(10), list_fut).await {
+        Ok(Ok(resp)) => Ok(Some(parse_rclone_list_items(&resp))),
+        Ok(Err(list_err)) => {
+            let low = list_err.to_ascii_lowercase();
+            let is_auth_or_config_err = low.contains("unauthenticated")
+                || low.contains("unauthorized")
+                || low.contains("username not found")
+                || low.contains("no host")
+                || low.contains("error 401")
+                || low.contains("http 401")
+                || low.contains("error 403")
+                || low.contains("http 403")
+                || low.contains("invalid_grant")
+                || low.contains("invalid api")
+                || low.contains("bad credentials")
+                || low.contains("login failed")
+                || low.contains("authentication failed")
+                || low.contains("access denied")
+                || low.contains("forbidden")
+                || low.contains("incorrect password")
+                || low.contains("invalid token")
+                || low.contains("missing required");
+
+            if is_auth_or_config_err {
+                return Err(list_err);
+            }
+
+            // Only fall back to `operations/fsinfo` when root listing itself isn't supported
+            if low.contains("unsupported")
+                || low.contains("not implemented")
+                || low.contains("directory not found")
+                || low.contains("bucket")
+            {
+                let fsinfo_fut = rpc("operations/fsinfo", json!({ "fs": format_rclone_fs(remote) }));
+                match tokio::time::timeout(std::time::Duration::from_secs(6), fsinfo_fut).await {
+                    Ok(Ok(_)) => Ok(None),
+                    Ok(Err(fs_err)) => Err(fs_err),
+                    Err(_) => Err("Connection verification timed out — check host and credentials.".to_string()),
+                }
+            } else {
+                Err(list_err)
+            }
+        }
+        Err(_) => Err("Connection verification timed out after 10s — check host, credentials, or network.".to_string()),
+    }
+}
+
 fn entry_matches_query(entry: &FileEntry, q_lower: &str) -> bool {
     if q_lower.is_empty() {
         return true;

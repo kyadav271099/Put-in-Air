@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +60,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -133,6 +135,7 @@ private data class AccountSetupFormState(
     val accountName: String = "",
     val accountNameEditedByUser: Boolean = false,
     val fieldValues: StableMap<String, String> = StableMap(),
+    val missingRequiredFields: StableSet<String> = StableSet(),
     val passwordVisible: StableSet<String> = StableSet(),
     val showAdvanced: Boolean = false,
     val showManualToken: Boolean = false,
@@ -149,9 +152,7 @@ private data class AccountSetupFormState(
     val inlineSuccess: String? = null
 ) {
     val isOAuthProvider: Boolean
-        get() = schema?.requiresOAuth == true ||
-            schema?.authKind == "oauth2" ||
-            schema?.authType == "oauth"
+        get() = schema?.requiresOAuth == true
 
     val isGoogleDrive: Boolean
         get() = schema?.rcloneType.equals("drive", ignoreCase = true)
@@ -204,7 +205,15 @@ private class AccountSetupController(
         _state.update { cur ->
             val next = HashMap(cur.fieldValues.entries)
             next[name] = value
-            cur.copy(fieldValues = next.toStableMap())
+            val nextMissing = if (name in cur.missingRequiredFields && value.isNotBlank()) {
+                (cur.missingRequiredFields.items - name).toStableSet()
+            } else {
+                cur.missingRequiredFields
+            }
+            cur.copy(
+                fieldValues = next.toStableMap(),
+                missingRequiredFields = nextMissing
+            )
         }
     }
 
@@ -347,6 +356,7 @@ private class AccountSetupController(
                     schema = parsed,
                     isLoadingSchema = false,
                     fieldValues = defaults.toStableMap(),
+                    missingRequiredFields = StableSet(),
                     passwordVisible = StableSet(),
                     showAdvanced = false,
                     showManualToken = false,
@@ -412,6 +422,33 @@ private class AccountSetupController(
             _state.update { it.copy(inlineError = "Account name is required.") }
             return
         }
+        if (stateToken.isBlank() && !cur.isOAuthProvider) {
+            val missing = currentSchema.fields.items
+                .filter { f ->
+                    f.isRequired &&
+                        !f.isAdvanced &&
+                        cur.fieldValues[f.name].orEmpty().trim().isEmpty()
+                }
+                .map { it.name }
+                .toSet()
+            if (missing.isNotEmpty()) {
+                val firstMissingLabel = currentSchema.fields.items
+                    .firstOrNull { it.name in missing }
+                    ?.let { it.label.ifBlank { it.name } }
+                    .orEmpty()
+                _state.update {
+                    it.copy(
+                        missingRequiredFields = missing.toStableSet(),
+                        inlineError = if (firstMissingLabel.isNotBlank()) {
+                            "$firstMissingLabel is required for ${currentSchema.displayName}."
+                        } else {
+                            "Please fill in all required (*) fields before connecting."
+                        }
+                    )
+                }
+                return
+            }
+        }
         val effectiveProviderType = if (currentSchema.subProvider.isNotBlank()) {
             "${currentSchema.rcloneType}:${currentSchema.subProvider}"
         } else {
@@ -420,7 +457,14 @@ private class AccountSetupController(
         val paramsJson = buildParamsJson(cur.fieldValues.entries, currentSchema)
 
         scope.launch {
-            _state.update { it.copy(isBusy = true, inlineError = null, inlineSuccess = null) }
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    missingRequiredFields = StableSet(),
+                    inlineError = null,
+                    inlineSuccess = null
+                )
+            }
             val res = withContext(Dispatchers.IO) {
                 val raw = NativeBridge.fmConfigStep(
                     accountName = cleanName,
@@ -994,24 +1038,6 @@ private fun AccountConfigureSection(
     }
 
     val isOAuth = form.isOAuthProvider
-    if (isOAuth && activeSchema != null && form.oauthPostStep == null) {
-        OAuthPrimarySignInCard(
-            providerName = activeSchema.displayName,
-            isGoogleProvider = form.isGoogleDrive ||
-                activeSchema.rcloneType.equals("googlephotos", ignoreCase = true) ||
-                activeSchema.rcloneType.equals("googlecloudstorage", ignoreCase = true),
-            hasCustomClientId = form.hasCustomClientId,
-            isStarting = oauthBusy,
-            statusText = oauthStatusMessage,
-            enabled = !form.isBusy && !oauthBusy,
-            onSignIn = {
-                keyboardController?.hide()
-                focusManager.clearFocus()
-                controller.triggerOAuthStart(onStartOAuthLogin)
-            }
-        )
-    }
-
     val hasTopSubDropdown = activeSchema?.subProviders?.isNotEmpty == true
     val primaryFields = remember(activeSchema, isOAuth, hasTopSubDropdown) {
         activeSchema?.fields?.items.orEmpty().filter { f ->
@@ -1028,13 +1054,34 @@ private fun AccountConfigureSection(
         }.toStableList()
     }
 
+    // Render primary non-advanced fields (such as Zoho region or API/credential fields) prominently
+    // ABOVE the OAuth Sign-In card so required pre-OAuth choices are visible before launching login.
     primaryFields.items.forEach { field ->
         DynamicOptionField(
             field = field,
             value = form.fieldValues[field.name].orEmpty(),
+            isError = field.name in form.missingRequiredFields,
             passwordVisible = field.name in form.passwordVisible,
             onValueChange = { controller.setFieldValue(field.name, it) },
             onTogglePassword = { controller.togglePasswordVisible(field.name) }
+        )
+    }
+
+    if (isOAuth && activeSchema != null && form.oauthPostStep == null) {
+        OAuthPrimarySignInCard(
+            providerName = activeSchema.displayName,
+            isGoogleProvider = form.isGoogleDrive ||
+                activeSchema.rcloneType.equals("googlephotos", ignoreCase = true) ||
+                activeSchema.rcloneType.equals("googlecloudstorage", ignoreCase = true),
+            hasCustomClientId = form.hasCustomClientId,
+            isStarting = oauthBusy,
+            statusText = oauthStatusMessage,
+            enabled = !form.isBusy && !oauthBusy,
+            onSignIn = {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+                controller.triggerOAuthStart(onStartOAuthLogin)
+            }
         )
     }
 
@@ -1162,8 +1209,16 @@ private fun AccountConfigureSection(
                     color = MaterialTheme.colorScheme.onPrimary
                 )
                 Spacer(modifier = Modifier.width(8.dp))
+                Text("Connecting & verifying…")
+            } else {
+                Text(
+                    if (activeSchema?.requiresInteractiveWizard == true) {
+                        "Continue Setup & Verify"
+                    } else {
+                        "Save & Connect Account"
+                    }
+                )
             }
-            Text("Save & Connect Account")
         }
     }
 }
@@ -1874,7 +1929,8 @@ private fun DynamicOptionField(
     value: String,
     passwordVisible: Boolean,
     onValueChange: (String) -> Unit,
-    onTogglePassword: () -> Unit
+    onTogglePassword: () -> Unit,
+    isError: Boolean = false
 ) {
     val isBoolField = field.fieldType.equals("bool", ignoreCase = true) ||
         (field.examples.size == 2 &&
@@ -1926,87 +1982,115 @@ private fun DynamicOptionField(
         val base = field.label.ifBlank { field.name }
         if (field.isRequired) "$base *" else base
     }
+    val showQuickChips = remember(field.examples, field.isPassword) {
+        !field.isPassword && field.examples.size in 2..6 &&
+            field.examples.items.all { it.value.isNotBlank() && it.value.length <= 20 }
+    }
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            label = { Text(labelText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            supportingText = if (field.help.isNotBlank()) {
-                { Text(text = field.help, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            } else {
-                null
-            },
-            singleLine = true,
-            visualTransformation = if (field.isPassword && !passwordVisible) {
-                PasswordVisualTransformation()
-            } else {
-                VisualTransformation.None
-            },
-            keyboardOptions = if (field.isPassword) {
-                KeyboardOptions(keyboardType = KeyboardType.Password)
-            } else {
-                KeyboardOptions.Default
-            },
-            trailingIcon = when {
-                field.isPassword -> {
-                    {
-                        IconButton(onClick = onTogglePassword) {
-                            Icon(
-                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = "Toggle password visibility"
-                            )
-                        }
-                    }
-                }
-                field.examples.isNotEmpty -> {
-                    {
-                        IconButton(onClick = { examplesExpanded = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowDropDown,
-                                contentDescription = "Choose preset value for ${field.label}"
-                            )
-                        }
-                    }
-                }
-                else -> null
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("fm_field_${field.name}")
-        )
-
-        if (field.examples.isNotEmpty) {
-            DropdownMenu(
-                expanded = examplesExpanded,
-                onDismissRequest = { examplesExpanded = false },
-                modifier = Modifier.heightIn(max = 280.dp)
-            ) {
-                field.examples.items.forEach { ex ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = ex.value.ifBlank { ex.help },
-                                    fontWeight = if (value == ex.value) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                isError = isError,
+                label = { Text(labelText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                supportingText = if (field.help.isNotBlank()) {
+                    { Text(text = field.help, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                visualTransformation = if (field.isPassword && !passwordVisible) {
+                    PasswordVisualTransformation()
+                } else {
+                    VisualTransformation.None
+                },
+                keyboardOptions = if (field.isPassword) {
+                    KeyboardOptions(keyboardType = KeyboardType.Password)
+                } else {
+                    KeyboardOptions.Default
+                },
+                trailingIcon = when {
+                    field.isPassword -> {
+                        {
+                            IconButton(onClick = onTogglePassword) {
+                                Icon(
+                                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "Toggle password visibility"
                                 )
-                                if (ex.help.isNotBlank() && ex.help != ex.value) {
+                            }
+                        }
+                    }
+                    field.examples.isNotEmpty -> {
+                        {
+                            IconButton(onClick = { examplesExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDropDown,
+                                    contentDescription = "Choose preset value for ${field.label}"
+                                )
+                            }
+                        }
+                    }
+                    else -> null
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fm_field_${field.name}")
+            )
+
+            if (field.examples.isNotEmpty) {
+                DropdownMenu(
+                    expanded = examplesExpanded,
+                    onDismissRequest = { examplesExpanded = false },
+                    modifier = Modifier.heightIn(max = 280.dp)
+                ) {
+                    field.examples.items.forEach { ex ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
                                     Text(
-                                        text = ex.help,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
+                                        text = ex.value.ifBlank { ex.help },
+                                        fontWeight = if (value == ex.value) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (ex.help.isNotBlank() && ex.help != ex.value) {
+                                        Text(
+                                            text = ex.help,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
+                            },
+                            onClick = {
+                                examplesExpanded = false
+                                onValueChange(ex.value)
                             }
-                        },
-                        onClick = {
-                            examplesExpanded = false
-                            onValueChange(ex.value)
-                        }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showQuickChips) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                field.examples.items.forEach { ex ->
+                    FilterChip(
+                        selected = value.equals(ex.value, ignoreCase = true),
+                        onClick = { onValueChange(ex.value) },
+                        label = { Text(ex.value, maxLines = 1) },
+                        modifier = Modifier.testTag("fm_field_${field.name}_opt_${ex.value}")
                     )
                 }
             }

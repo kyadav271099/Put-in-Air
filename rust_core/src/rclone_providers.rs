@@ -331,7 +331,7 @@ pub static BUILTIN_CATALOG: &[BuiltinProviderEntry] = &[
         display_name: "Jottacloud",
         description: "Norwegian personal & business cloud",
         category: CAT_CLOUD_DRIVES,
-        auth_kind: "oauth2",
+        auth_kind: "credentials",
         pin_rank: 25,
         aliases: &["jotta"],
     },
@@ -1233,10 +1233,138 @@ pub fn display_name_for_provider(provider_id: &str) -> String {
     trimmed.to_string()
 }
 
+/// Backends that NEVER use rclone's local loopback OAuth2 browser (`http://127.0.0.1:53682`).
+/// Includes API-token, username/password, personal-login-token wizard, S3, protocol, and virtual backends.
+pub fn is_non_loopback_oauth_provider(rclone_type: &str) -> bool {
+    let id = normalize_rclone_type(rclone_type);
+    matches!(
+        id.as_str(),
+        "local"
+            | "memory"
+            | "drime"
+            | "jottacloud"
+            | "protondrive"
+            | "mega"
+            | "opendrive"
+            | "filescom"
+            | "quatrix"
+            | "iclouddrive"
+            | "pixeldrain"
+            | "gofile"
+            | "ulozto"
+            | "internetarchive"
+            | "linkbox"
+            | "filen"
+            | "storj"
+            | "sia"
+            | "s3"
+            | "b2"
+            | "azureblob"
+            | "azurefiles"
+            | "oracleobjectstorage"
+            | "swift"
+            | "qingstor"
+            | "netstorage"
+            | "cloudinary"
+            | "imagekit"
+            | "hdfs"
+            | "doi"
+            | "sftp"
+            | "ftp"
+            | "webdav"
+            | "smb"
+            | "http"
+            | "fichier"
+            | "filelu"
+            | "shade"
+            | "internxt"
+            | "dosya"
+            | "seafile"
+            | "filefabric"
+            | "pikpak"
+            | "crypt"
+            | "union"
+            | "combine"
+            | "chunker"
+            | "compress"
+            | "alias"
+            | "archive"
+            | "hasher"
+    )
+}
+
+/// Backends verified to use rclone's loopback browser OAuth2 state machine (`127.0.0.1:53682`).
+pub fn is_known_loopback_oauth_provider(rclone_type: &str) -> bool {
+    let id = normalize_rclone_type(rclone_type);
+    matches!(
+        id.as_str(),
+        "drive"
+            | "dropbox"
+            | "onedrive"
+            | "box"
+            | "pcloud"
+            | "yandex"
+            | "koofr"
+            | "mailru"
+            | "googlephotos"
+            | "googlecloudstorage"
+            | "zoho"
+            | "hidrive"
+            | "huaweidrive"
+            | "putio"
+            | "sharefile"
+            | "kdrive"
+            | "premiumizeme"
+            | "sugarsync"
+    )
+}
+
+/// Providers that use rclone's multi-step interactive configuration wizard (`config_step`)
+/// rather than browser loopback OAuth2 (e.g. Jottacloud personal login token / device setup).
+pub fn provider_requires_interactive_wizard(rclone_type: &str) -> bool {
+    let id = normalize_rclone_type(rclone_type);
+    matches!(id.as_str(), "jottacloud")
+}
+
+fn is_oauth_json_token_help(help: &str) -> bool {
+    let low = help.to_ascii_lowercase();
+    low.contains("oauth access token as a json blob")
+        || (low.contains("oauth") && low.contains("json blob"))
+}
+
 fn classify_auth_kind(rclone_type: &str, options: &[Value]) -> &'static str {
     let id = normalize_rclone_type(rclone_type);
     if id == LOCAL_PROVIDER_ID {
         return "local";
+    }
+    if is_known_loopback_oauth_provider(&id) {
+        return "oauth2";
+    }
+    if is_non_loopback_oauth_provider(&id) {
+        if let Some(b) = BUILTIN_CATALOG
+            .iter()
+            .find(|e| e.rclone_type == id && e.sub_provider.is_empty())
+        {
+            if !b.auth_kind.eq_ignore_ascii_case("oauth2") {
+                return b.auth_kind;
+            }
+        }
+        if matches!(
+            id.as_str(),
+            "s3" | "b2" | "azureblob" | "azurefiles" | "oracleobjectstorage" | "storj" | "swift" | "qingstor"
+        ) {
+            return "s3";
+        }
+        if matches!(id.as_str(), "webdav" | "sftp" | "ftp" | "smb" | "http" | "hdfs" | "doi") {
+            return "protocol";
+        }
+        if matches!(
+            id.as_str(),
+            "crypt" | "union" | "combine" | "chunker" | "compress" | "alias" | "archive" | "hasher" | "memory"
+        ) {
+            return "virtual";
+        }
+        return "credentials";
     }
     if let Some(b) = BUILTIN_CATALOG
         .iter()
@@ -1259,13 +1387,19 @@ fn classify_auth_kind(rclone_type: &str, options: &[Value]) -> &'static str {
     ) {
         return "virtual";
     }
-    let has_token = options.iter().any(|opt| {
-        opt.get("Name")
+    let has_oauth_json_token = options.iter().any(|opt| {
+        let is_token = opt
+            .get("Name")
             .and_then(|v| v.as_str())
             .map(|n| n.eq_ignore_ascii_case("token"))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !is_token {
+            return false;
+        }
+        let help = opt.get("Help").and_then(|v| v.as_str()).unwrap_or("");
+        is_oauth_json_token_help(help)
     });
-    if has_token {
+    if has_oauth_json_token {
         "oauth2"
     } else {
         "credentials"
@@ -1361,19 +1495,23 @@ pub fn ingest_live_providers_rpc_response(resp: &Value) -> usize {
                 continue;
             }
             let hide = opt.get("Hide").and_then(|v| v.as_u64()).unwrap_or(0);
-            // Bit 1 (HideConfigurator) hides from interactive config, except always preserve `token`
-            // so OAuth paste works cleanly in mobile UI.
-            if (hide & 1) != 0 && !opt_name.eq_ignore_ascii_case("token") {
+            // Bit 1 (HideConfigurator) hides from interactive config, except preserve `token`
+            // for genuine OAuth2 backends so manual token paste still works if needed.
+            if (hide & 1) != 0 && !(auth_kind == "oauth2" && opt_name.eq_ignore_ascii_case("token")) {
                 continue;
             }
-            let is_advanced = opt
-                .get("Advanced")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let is_required = opt
                 .get("Required")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // Never bury a required option under the collapsed Advanced section
+            let is_advanced = if is_required {
+                false
+            } else {
+                opt.get("Advanced")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
             let is_password = opt
                 .get("IsPassword")
                 .and_then(|v| v.as_bool())
@@ -1785,11 +1923,85 @@ fn fallback_fields_for(rclone_type: &str, sub_provider: &str) -> Vec<ProviderSch
         "storj" => vec![
             make_field("access_grant", "Access Grant", "Storj DCS serialized access grant", "", true, true, false, vec![]),
         ],
+        "drime" => vec![
+            make_field(
+                "access_token",
+                "API Access Token",
+                "Drime API Access Token from your Drime account settings",
+                "",
+                true,
+                true,
+                false,
+                vec![],
+            ),
+        ],
+        "filescom" => vec![
+            make_field("username", "Username", "Files.com username (required unless using an API Key)", "", false, false, false, vec![]),
+            make_field("password", "Password", "Files.com password (required when signing in with username)", "", false, true, false, vec![]),
+            make_field("api_key", "API Key", "Files.com API Key (alternative to Username + Password)", "", false, true, false, vec![]),
+            make_field("site", "Site / Subdomain (Optional)", "Your Files.com subdomain or custom domain", "", false, false, false, vec![]),
+        ],
+        "opendrive" => vec![
+            make_field("username", "Username", "OpenDrive account username or email", "", true, false, false, vec![]),
+            make_field("password", "Password", "OpenDrive account password", "", true, true, false, vec![]),
+        ],
+        "quatrix" => vec![
+            make_field("host", "Host", "Quatrix hostname, e.g. yourcompany.quatrix.it", "", true, false, false, vec![]),
+            make_field("api_key", "API Key", "Quatrix API Key from your Maytech Quatrix profile", "", true, true, false, vec![]),
+        ],
+        "jottacloud" => vec![
+            make_field(
+                "config_type",
+                "Authentication Type",
+                "Select Standard (Personal Login Token) for personal Jottacloud accounts",
+                "standard",
+                false,
+                false,
+                false,
+                vec![
+                    ("standard", "Standard authentication (Personal Login Token)"),
+                    ("legacy", "Legacy username & password authentication"),
+                    ("telia", "Telia Cloud / white-label authentication"),
+                ],
+            ),
+            make_field(
+                "config_login_token",
+                "Personal Login Token",
+                "Generate a Personal Login Token in Jottacloud Account Settings -> Security",
+                "",
+                false,
+                true,
+                false,
+                vec![],
+            ),
+        ],
+        "zoho" => vec![
+            make_field(
+                "region",
+                "Zoho Region",
+                "Zoho data center region for your WorkDrive account",
+                "com",
+                true,
+                false,
+                false,
+                vec![
+                    ("com", "United States (zoho.com)"),
+                    ("eu", "Europe (zoho.eu)"),
+                    ("in", "India (zoho.in)"),
+                    ("jp", "Japan (zoho.jp)"),
+                    ("com.au", "Australia (zoho.com.au)"),
+                    ("com.cn", "China (zoho.com.cn)"),
+                ],
+            ),
+            make_field("token", "OAuth Token JSON", "JSON token from OAuth browser sign-in", "", false, false, false, vec![]),
+            make_field("client_id", "Client ID (Optional)", "Custom OAuth application Client ID", "", false, false, true, vec![]),
+            make_field("client_secret", "Client Secret (Optional)", "Custom OAuth application Client Secret", "", false, true, true, vec![]),
+        ],
         "pixeldrain" | "gofile" | "fichier" | "filelu" | "linkbox" | "shade" => vec![
             make_field("api_key", "API Key", "Provider API key or access token", "", true, true, false, vec![]),
         ],
-        "drive" | "onedrive" | "dropbox" | "box" | "pcloud" | "jottacloud" | "yandex"
-        | "kdrive" | "huaweidrive" | "hidrive" | "zoho" | "sharefile" | "googlecloudstorage"
+        "drive" | "onedrive" | "dropbox" | "box" | "pcloud" | "yandex"
+        | "kdrive" | "huaweidrive" | "hidrive" | "sharefile" | "googlecloudstorage"
         | "googlephotos" | "putio" | "premiumizeme" => vec![
             make_field("token", "OAuth Token JSON", "JSON token from `rclone authorize` or OAuth browser helper", "", true, false, false, vec![]),
             make_field("client_id", "Client ID (Optional)", "Custom OAuth application Client ID", "", false, false, true, vec![]),
@@ -2016,6 +2228,9 @@ pub fn get_provider_schema_json(
         }
     }
 
+    // Ensure every provider's required / primary setup fields are visible & well-labeled
+    normalize_and_augment_schema_fields(&rclone_type, &mut fields);
+
     // Collect available sub-providers (from `provider` / `vendor` field examples)
     let sub_providers: Vec<Value> = fields
         .iter()
@@ -2034,6 +2249,7 @@ pub fn get_provider_schema_json(
         .unwrap_or_default();
 
     let requires_oauth = provider_requires_oauth(&rclone_type, &auth_kind, &fields);
+    let requires_interactive_wizard = provider_requires_interactive_wizard(&rclone_type);
 
     json!({
         "providerId": if effective_sub.is_empty() { rclone_type.clone() } else { format!("{}:{}", rclone_type, effective_sub) },
@@ -2046,6 +2262,7 @@ pub fn get_provider_schema_json(
         "authKind": auth_kind,
         "authType": map_auth_kind_to_legacy_type(&auth_kind),
         "requiresOAuth": requires_oauth,
+        "requiresInteractiveWizard": requires_interactive_wizard,
         "rcloneReady": rclone_type == LOCAL_PROVIDER_ID || rclone_available,
         "fromLiveSchema": from_live,
         "subProviders": sub_providers,
@@ -2054,57 +2271,564 @@ pub fn get_provider_schema_json(
     .to_string()
 }
 
-/// Returns `true` for every rclone backend that uses OAuth2 interactive browser authentication
-/// (covering Google Drive, Dropbox, OneDrive, Box, pCloud, Koofr, Yandex, Mail.ru, Google Photos,
-/// Google Cloud Storage, Zoho, Jottacloud, Put.io, HiDrive, Huawei Drive, ShareFile, Drime,
-/// Infomaniak kDrive, Premiumize.me, plus any live `config/providers` backend exposing an OAuth
-/// `token` or `config_is_local` option).
+fn upsert_visible_field(
+    fields: &mut Vec<ProviderSchemaField>,
+    name: &str,
+    label: &str,
+    help: &str,
+    default_value: &str,
+    is_required: bool,
+    is_password: bool,
+    examples: Vec<(&str, &str)>,
+    move_to_front: bool,
+) {
+    if let Some(pos) = fields.iter().position(|f| f.name.eq_ignore_ascii_case(name)) {
+        let f = &mut fields[pos];
+        f.is_advanced = false;
+        if is_required {
+            f.is_required = true;
+        }
+        if is_password {
+            f.is_password = true;
+        }
+        if f.label.trim().is_empty() {
+            f.label = label.to_string();
+        }
+        if f.help.trim().is_empty() && !help.is_empty() {
+            f.help = help.to_string();
+        }
+        if f.default_value.trim().is_empty() && !default_value.is_empty() {
+            f.default_value = default_value.to_string();
+        }
+        if f.examples.is_empty() && !examples.is_empty() {
+            f.examples = examples
+                .into_iter()
+                .map(|(v, h)| ProviderOptionExample {
+                    value: v.to_string(),
+                    help: h.to_string(),
+                    provider: String::new(),
+                })
+                .collect();
+        }
+        if move_to_front && pos > 0 {
+            let item = fields.remove(pos);
+            fields.insert(0, item);
+        }
+    } else {
+        let item = make_field(
+            name,
+            label,
+            help,
+            default_value,
+            is_required,
+            is_password,
+            false,
+            examples,
+        );
+        if move_to_front {
+            fields.insert(0, item);
+        } else {
+            fields.push(item);
+        }
+    }
+}
+
+/// Normalizes live or fallback option schemas so required fields are NEVER hidden under Advanced
+/// and providers with known credential/region quirks (`drime`, `filescom`, `opendrive`, `quatrix`,
+/// `jottacloud`, `zoho`) always surface crisp, actionable inputs.
+fn normalize_and_augment_schema_fields(rclone_type: &str, fields: &mut Vec<ProviderSchemaField>) {
+    for f in fields.iter_mut() {
+        if f.is_required {
+            f.is_advanced = false;
+        }
+    }
+
+    match rclone_type {
+        "drime" => {
+            if let Some(pos) = fields.iter().position(|f| {
+                f.name.eq_ignore_ascii_case("access_token")
+                    || f.name.eq_ignore_ascii_case("api_key")
+                    || f.name.eq_ignore_ascii_case("token")
+            }) {
+                let f = &mut fields[pos];
+                f.is_required = true;
+                f.is_password = true;
+                f.is_advanced = false;
+                if f.help.trim().is_empty() {
+                    f.help = "Drime API Access Token from your Drime account settings".to_string();
+                }
+                if pos > 0 {
+                    let item = fields.remove(pos);
+                    fields.insert(0, item);
+                }
+            } else {
+                upsert_visible_field(
+                    fields,
+                    "access_token",
+                    "API Access Token",
+                    "Drime API Access Token from your Drime account settings",
+                    "",
+                    true,
+                    true,
+                    vec![],
+                    true,
+                );
+            }
+        }
+        "filescom" => {
+            upsert_visible_field(
+                fields,
+                "site",
+                "Site / Subdomain (Optional)",
+                "Your Files.com subdomain or custom domain",
+                "",
+                false,
+                false,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "api_key",
+                "API Key",
+                "Files.com API Key (provide either API Key OR Username + Password)",
+                "",
+                false,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "password",
+                "Password",
+                "Files.com password (required when using Username)",
+                "",
+                false,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "username",
+                "Username",
+                "Files.com username (provide either Username + Password OR API Key)",
+                "",
+                false,
+                false,
+                vec![],
+                true,
+            );
+        }
+        "opendrive" => {
+            upsert_visible_field(
+                fields,
+                "password",
+                "Password",
+                "OpenDrive account password",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "username",
+                "Username",
+                "OpenDrive account username or email",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+        }
+        "quatrix" => {
+            upsert_visible_field(
+                fields,
+                "api_key",
+                "API Key",
+                "Quatrix API Key from your Maytech Quatrix profile",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "host",
+                "Host",
+                "Quatrix hostname, e.g. yourcompany.quatrix.it",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+        }
+        "jottacloud" => {
+            upsert_visible_field(
+                fields,
+                "config_login_token",
+                "Personal Login Token",
+                "Generate a Personal Login Token in Jottacloud Account Settings -> Security",
+                "",
+                false,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "config_type",
+                "Authentication Type",
+                "Select Standard (Personal Login Token) for personal Jottacloud accounts",
+                "standard",
+                false,
+                false,
+                vec![
+                    ("standard", "Standard authentication (Personal Login Token)"),
+                    ("legacy", "Legacy username & password authentication"),
+                    ("telia", "Telia Cloud / white-label authentication"),
+                ],
+                true,
+            );
+        }
+        "zoho" => {
+            upsert_visible_field(
+                fields,
+                "region",
+                "Zoho Region",
+                "Zoho data center region for your WorkDrive account",
+                "com",
+                true,
+                false,
+                vec![
+                    ("com", "United States (zoho.com)"),
+                    ("eu", "Europe (zoho.eu)"),
+                    ("in", "India (zoho.in)"),
+                    ("jp", "Japan (zoho.jp)"),
+                    ("com.au", "Australia (zoho.com.au)"),
+                    ("com.cn", "China (zoho.com.cn)"),
+                ],
+                true,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` strictly for rclone backends that genuinely use local loopback OAuth2 browser
+/// authentication (`http://127.0.0.1:53682`). Never misclassifies API-key, credential, or
+/// interactive personal-token providers (`drime`, `jottacloud`, `filescom`, `opendrive`, `quatrix`).
 pub fn provider_requires_oauth(
     rclone_type: &str,
     auth_kind: &str,
     fields: &[ProviderSchemaField],
 ) -> bool {
     let id = normalize_rclone_type(rclone_type);
-    if id == LOCAL_PROVIDER_ID {
+    if id == LOCAL_PROVIDER_ID || is_non_loopback_oauth_provider(&id) {
         return false;
+    }
+    if is_known_loopback_oauth_provider(&id) {
+        return true;
     }
     if auth_kind.eq_ignore_ascii_case("oauth2") {
         return true;
     }
-    if matches!(
-        id.as_str(),
-        "drive"
-            | "dropbox"
-            | "onedrive"
-            | "box"
-            | "pcloud"
-            | "yandex"
-            | "koofr"
-            | "mailru"
-            | "googlephotos"
-            | "googlecloudstorage"
-            | "zoho"
-            | "jottacloud"
-            | "putio"
-            | "hidrive"
-            | "huaweidrive"
-            | "sharefile"
-            | "drime"
-            | "kdrive"
-            | "premiumizeme"
-            | "sugarsync"
-            | "amazonclouddrive"
-    ) {
+    fields.iter().any(|f| {
+        f.name.eq_ignore_ascii_case("token") && is_oauth_json_token_help(&f.help)
+    })
+}
+
+/// O(1) lookup of whether a provider uses loopback OAuth2, consulting live schema cache when loaded.
+pub fn provider_is_oauth_by_id(provider_id: &str) -> bool {
+    let (rclone_type, _) = resolve_provider_shortcut(provider_id);
+    if rclone_type == LOCAL_PROVIDER_ID || is_non_loopback_oauth_provider(&rclone_type) {
+        return false;
+    }
+    if is_known_loopback_oauth_provider(&rclone_type) {
         return true;
     }
-    fields.iter().any(|f| {
-        if f.name.eq_ignore_ascii_case("token") {
-            let h = f.help.to_ascii_lowercase();
-            h.contains("oauth") || h.contains("json blob") || h.contains("access token")
-        } else {
-            f.name.eq_ignore_ascii_case("config_is_local")
+    if let Some(live) = LIVE_PROVIDER_CACHE.read().get(&rclone_type) {
+        return provider_requires_oauth(&rclone_type, &live.auth_kind, &live.fields);
+    }
+    false
+}
+
+/// Strips `https://`, `http://`, leading/trailing slashes, and trailing path fragments from bare
+/// hostname fields such as `quatrix.host`, `sftp.host`, `ftp.host`, and `smb.host`.
+fn normalize_bare_hostname(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("HTTP://"))
+    {
+        s = rest;
+    }
+    s = s.trim_start_matches('/').trim_end_matches('/');
+    if let Some((host_part, _)) = s.split_once('/') {
+        host_part.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn get_non_empty_param<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// Authoritative Rust validation and parameter normalization run BEFORE `config/create` / OAuth.
+/// Prevents saving broken/empty remotes (e.g., empty Drime token, empty Files.com credentials,
+/// empty OpenDrive credentials, or URL-prefixed Quatrix hostnames).
+pub fn validate_and_normalize_remote_params(
+    provider_type: &str,
+    params_json: &str,
+    is_oauth_flow: bool,
+) -> Result<String, String> {
+    let (rclone_type, _sub) = resolve_provider_shortcut(provider_type);
+    if rclone_type.is_empty() || rclone_type == LOCAL_PROVIDER_ID {
+        return Err("Valid cloud storage provider is required".to_string());
+    }
+
+    let trimmed_json = params_json.trim();
+    let mut map = if trimmed_json.is_empty() || trimmed_json == "{}" {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str::<Value>(trimmed_json) {
+            Ok(Value::Object(m)) => m,
+            _ => return Err("Invalid configuration parameters payload".to_string()),
         }
-    })
+    };
+
+    // Trim whitespace on non-password scalar identifiers/URLs/tokens
+    for key in [
+        "host",
+        "url",
+        "endpoint",
+        "region",
+        "username",
+        "user",
+        "account",
+        "site",
+        "api_key",
+        "access_token",
+        "token",
+        "client_id",
+        "client_secret",
+        "config_login_token",
+        "config_type",
+        "access_grant",
+    ] {
+        if let Some(val_str) = map.get(key).and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+            map.insert(key.to_string(), Value::String(val_str));
+        }
+    }
+
+    // Normalize bare hostname fields (`quatrix.host`, `sftp.host`, `ftp.host`, `smb.host`)
+    if matches!(rclone_type.as_str(), "quatrix" | "sftp" | "ftp" | "smb") {
+        if let Some(raw_host) = map.get("host").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+            let clean_host = normalize_bare_hostname(&raw_host);
+            map.insert("host".to_string(), Value::String(clean_host));
+        }
+    }
+
+    // Provider-specific defaults
+    if rclone_type == "zoho" && get_non_empty_param(&map, "region").is_none() {
+        map.insert("region".to_string(), Value::String("com".to_string()));
+    }
+    if rclone_type == "jottacloud" && get_non_empty_param(&map, "config_type").is_none() {
+        map.insert(
+            "config_type".to_string(),
+            Value::String("standard".to_string()),
+        );
+    }
+
+    // If caller invoked OAuth flow for a non-loopback provider, fail fast with a clear message
+    if is_oauth_flow && is_non_loopback_oauth_provider(&rclone_type) {
+        return Err(format!(
+            "{} uses credentials or an API token instead of browser sign-in.",
+            display_name_for_provider(&rclone_type)
+        ));
+    }
+
+    // Validate provider-specific required parameters
+    if !is_oauth_flow {
+        match rclone_type.as_str() {
+            "drime" => {
+                // Determine exact live token field name (`access_token`, `api_key`, or `token`)
+                let live_key_name = LIVE_PROVIDER_CACHE
+                    .read()
+                    .get("drime")
+                    .and_then(|live| {
+                        live.fields
+                            .iter()
+                            .find(|f| {
+                                f.name.eq_ignore_ascii_case("access_token")
+                                    || f.name.eq_ignore_ascii_case("api_key")
+                                    || f.name.eq_ignore_ascii_case("token")
+                            })
+                            .map(|f| f.name.clone())
+                    })
+                    .unwrap_or_else(|| "access_token".to_string());
+
+                let supplied = get_non_empty_param(&map, &live_key_name)
+                    .or_else(|| get_non_empty_param(&map, "access_token"))
+                    .or_else(|| get_non_empty_param(&map, "api_key"))
+                    .or_else(|| get_non_empty_param(&map, "token"))
+                    .map(|s| s.to_string());
+
+                match supplied {
+                    Some(tok) => {
+                        map.insert(live_key_name, Value::String(tok));
+                    }
+                    None => {
+                        return Err(
+                            "Drime requires a valid API Access Token from your Drime account settings."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            "filescom" => {
+                let has_api_key = get_non_empty_param(&map, "api_key").is_some();
+                let has_user = get_non_empty_param(&map, "username").is_some();
+                let has_pass = get_non_empty_param(&map, "password").is_some();
+                if !has_api_key && !(has_user && has_pass) {
+                    return Err(
+                        "Files.com requires either an API Key, or both Username and Password."
+                            .to_string(),
+                    );
+                }
+            }
+            "opendrive" => {
+                if get_non_empty_param(&map, "username").is_none()
+                    || get_non_empty_param(&map, "password").is_none()
+                {
+                    return Err("OpenDrive requires both Username and Password.".to_string());
+                }
+            }
+            "quatrix" => {
+                let host = get_non_empty_param(&map, "host").unwrap_or("");
+                let api_key = get_non_empty_param(&map, "api_key").unwrap_or("");
+                if host.is_empty() {
+                    return Err(
+                        "Quatrix requires a valid Host (for example: yourcompany.quatrix.it)."
+                            .to_string(),
+                    );
+                }
+                if !host.contains('.') && !host.eq_ignore_ascii_case("localhost") {
+                    return Err(
+                        "Quatrix Host must be a valid hostname (for example: yourcompany.quatrix.it)."
+                            .to_string(),
+                    );
+                }
+                if api_key.is_empty() {
+                    return Err("Quatrix requires an API Key.".to_string());
+                }
+            }
+            "mega" => {
+                if get_non_empty_param(&map, "user").is_none()
+                    || get_non_empty_param(&map, "pass").is_none()
+                {
+                    return Err("MEGA requires both Email/Username and Password.".to_string());
+                }
+            }
+            "protondrive" => {
+                if get_non_empty_param(&map, "username").is_none()
+                    || get_non_empty_param(&map, "password").is_none()
+                {
+                    return Err("Proton Drive requires both Username and Password.".to_string());
+                }
+            }
+            "b2" => {
+                if get_non_empty_param(&map, "account").is_none()
+                    || get_non_empty_param(&map, "key").is_none()
+                {
+                    return Err(
+                        "Backblaze B2 requires both Application Key ID and Application Key."
+                            .to_string(),
+                    );
+                }
+            }
+            "storj" => {
+                if get_non_empty_param(&map, "access_grant").is_none() {
+                    return Err("Storj requires a serialized Access Grant.".to_string());
+                }
+            }
+            "http" | "webdav" => {
+                if get_non_empty_param(&map, "url").is_none() {
+                    return Err(format!(
+                        "{} requires a valid Server URL.",
+                        display_name_for_provider(&rclone_type)
+                    ));
+                }
+            }
+            "sftp" | "ftp" | "smb" => {
+                if get_non_empty_param(&map, "host").is_none() {
+                    return Err(format!(
+                        "{} requires a valid Server Host.",
+                        display_name_for_provider(&rclone_type)
+                    ));
+                }
+            }
+            "pixeldrain" | "gofile" | "fichier" | "filelu" | "linkbox" | "shade" => {
+                let has_key = get_non_empty_param(&map, "api_key").is_some()
+                    || get_non_empty_param(&map, "token").is_some()
+                    || get_non_empty_param(&map, "account_token").is_some()
+                    || get_non_empty_param(&map, "key").is_some();
+                if !has_key {
+                    return Err(format!(
+                        "{} requires an API Key or Access Token.",
+                        display_name_for_provider(&rclone_type)
+                    ));
+                }
+            }
+            "jottacloud" => {
+                // Jottacloud supports either pre-filled Personal Login Token or interactive wizard steps.
+            }
+            _ => {
+                // Generic check against live required options from `config/providers`
+                let missing_label: Option<String> = LIVE_PROVIDER_CACHE
+                    .read()
+                    .get(&rclone_type)
+                    .and_then(|live| {
+                        live.fields.iter().find_map(|f| {
+                            if f.is_required
+                                && !f.is_advanced
+                                && f.default_value.trim().is_empty()
+                                && get_non_empty_param(&map, &f.name).is_none()
+                            {
+                                Some(if f.label.trim().is_empty() {
+                                    f.name.clone()
+                                } else {
+                                    f.label.clone()
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                if let Some(label) = missing_label {
+                    return Err(format!(
+                        "{} is required for {}.",
+                        label,
+                        display_name_for_provider(&rclone_type)
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(Value::Object(map).to_string())
 }
 
 /// Builds the full backward-compatible `Vec<ProviderInfo>` consumed by `fmGetStateJson()`,

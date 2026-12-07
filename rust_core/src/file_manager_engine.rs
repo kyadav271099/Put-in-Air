@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrde
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 static FM_SINGLETON: OnceCell<Arc<FileManagerEngine>> = OnceCell::new();
@@ -37,6 +38,7 @@ const CLOUD_LIST_TIMEOUT_SECS: u64 = 20;
 const QUOTA_TIMEOUT_SECS: u64 = 12;
 const IN_FLIGHT_STALE_FORCE_BYPASS_SECS: u64 = 3;
 const DUPLICATE_LOAD_SUPPRESS_MS: u128 = 1000;
+const STALE_CACHE_HIT_DEBOUNCE_MS: u128 = 150;
 
 fn is_google_drive_provider(provider_type: &str) -> bool {
     let (base, _) = rclone_providers::resolve_provider_shortcut(provider_type);
@@ -142,18 +144,52 @@ fn classify_fm_error(provider_type: &str, raw: &str) -> ClassifiedFmError {
         };
     }
 
+    if lower.contains("no host in request url")
+        || lower.contains("http: no host")
+        || lower.contains("missing host")
+    {
+        return ClassifiedFmError {
+            code: "invalid_credentials".to_string(),
+            message: format!(
+                "{} is missing a valid server host. Tap Reconnect / Fix to update it.",
+                display_provider
+            ),
+            can_configure_client_id: false,
+            is_rate_limit: false,
+        };
+    }
+
     if lower.contains("invalid_grant")
         || lower.contains("token expired")
+        || lower.contains("unauthenticated")
         || lower.contains("unauthorized")
+        || lower.contains("username not found")
         || lower.contains("error 401")
         || lower.contains("http 401")
         || lower.contains("couldn't fetch token")
         || lower.contains("authentication failed")
+        || lower.contains("bad credentials")
+        || lower.contains("invalid api")
+        || lower.contains("invalid token")
+        || lower.contains("login failed")
+        || lower.contains("incorrect password")
+        || lower.contains("access denied")
     {
+        if rclone_providers::provider_is_oauth_by_id(&base_provider) {
+            return ClassifiedFmError {
+                code: "auth_expired".to_string(),
+                message: format!(
+                    "{} sign-in expired or was revoked. Reconnect this account to continue.",
+                    display_provider
+                ),
+                can_configure_client_id: false,
+                is_rate_limit: false,
+            };
+        }
         return ClassifiedFmError {
-            code: "auth_expired".to_string(),
+            code: "invalid_credentials".to_string(),
             message: format!(
-                "{} sign-in expired or was revoked. Reconnect this account to continue.",
+                "{} credentials or API token were rejected. Reconnect or update your credentials.",
                 display_provider
             ),
             can_configure_client_id: false,
@@ -433,6 +469,7 @@ pub struct FileManagerEngine {
     in_flight_id_seq: AtomicU64,
     about_in_flight: Arc<RwLock<HashSet<String>>>,
     recent_window_loads: Arc<RwLock<HashMap<String, (String, String, Instant)>>>,
+    recent_cache_hits: Arc<RwLock<HashMap<String, (String, String, Instant)>>>,
     rate_limit_until_ms: Arc<RwLock<HashMap<String, i64>>>,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -572,6 +609,7 @@ impl FileManagerEngine {
             in_flight_id_seq: AtomicU64::new(1),
             about_in_flight: Arc::new(RwLock::new(HashSet::new())),
             recent_window_loads: Arc::new(RwLock::new(HashMap::new())),
+            recent_cache_hits: Arc::new(RwLock::new(HashMap::new())),
             rate_limit_until_ms: Arc::new(RwLock::new(HashMap::new())),
             config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -1424,21 +1462,59 @@ impl FileManagerEngine {
         params_json: &str,
         window_id: Option<&str>,
     ) -> Result<Value, String> {
+        let trimmed_name = name.trim();
         let (rclone_type, _) = rclone_providers::resolve_provider_shortcut(provider_type.trim());
-        let merged_params = self.merge_and_persist_oauth_client_params(&rclone_type, params_json);
-        rclone_bridge::create_remote(name, provider_type, &merged_params).await?;
+        let validated_params = rclone_providers::validate_and_normalize_remote_params(
+            provider_type.trim(),
+            params_json,
+            false,
+        )?;
+        let merged_params =
+            self.merge_and_persist_oauth_client_params(&rclone_type, &validated_params);
+        rclone_bridge::create_remote(trimmed_name, provider_type, &merged_params).await?;
+
+        // Verify non-OAuth remote connectivity (10s timeout) BEFORE persisting to rclone.conf/vault
+        let probed_entries = match rclone_bridge::probe_remote_connection(
+            trimmed_name,
+            Some(&rclone_type),
+        )
+        .await
+        {
+            Ok(entries) => entries,
+            Err(probe_err) => {
+                let _ = rclone_bridge::delete_remote(trimmed_name).await;
+                log::warn!(
+                    "PutAirRclone: verify_failed_pruned account={} provider={} err={}",
+                    trimmed_name,
+                    rclone_type,
+                    probe_err
+                );
+                let classified = classify_fm_error(&rclone_type, &probe_err);
+                return Err(classified.message);
+            }
+        };
+
         self.persist_rclone_config_and_vault_async(true).await;
         self.refresh_catalog_async().await;
+        if let Some(entries) = probed_entries {
+            self.store_dir_cache(&rclone_type, trimmed_name, "", &entries);
+        }
+        log::info!(
+            "PutAirRclone: verified_and_saved account={} provider={}",
+            trimmed_name,
+            rclone_type
+        );
         let wid = window_id
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.state.read().active_window_id.clone());
-        self.select_account(&wid, name)
+        self.select_account(&wid, trimmed_name)
     }
 
     /// Runs one step of rclone's `config/create` non-interactive state machine.
-    /// Automatically persists to `rclone.conf` + SQLite WAL vault, refreshes the provider/account
-    /// catalog, and selects the new remote when `done == true`.
+    /// Validates required parameters on the initial step, runs a fast 10-second verification
+    /// probe before persisting to `rclone.conf` + SQLite WAL vault when `done == true`,
+    /// deletes broken unverified remotes immediately, and seeds the directory cache on success.
     pub async fn config_step(
         self: &Arc<Self>,
         account_name: &str,
@@ -1447,14 +1523,38 @@ impl FileManagerEngine {
         state: &str,
         result: &str,
     ) -> Value {
-        let (rclone_type, _) = rclone_providers::resolve_provider_shortcut(provider_type.trim());
+        let trimmed_name = account_name.trim();
+        let (rclone_type, sub_provider) =
+            rclone_providers::resolve_provider_shortcut(provider_type.trim());
         let merged_params = if state.trim().is_empty() {
-            self.merge_and_persist_oauth_client_params(&rclone_type, params_json)
+            match rclone_providers::validate_and_normalize_remote_params(
+                provider_type.trim(),
+                params_json,
+                false,
+            ) {
+                Ok(validated) => {
+                    self.merge_and_persist_oauth_client_params(&rclone_type, &validated)
+                }
+                Err(val_err) => {
+                    return json!({
+                        "ok": false,
+                        "done": false,
+                        "state": "",
+                        "error": val_err,
+                        "option": Value::Null,
+                        "accountName": trimmed_name,
+                        "providerType": provider_type.trim(),
+                        "rcloneType": rclone_type,
+                        "subProvider": sub_provider
+                    });
+                }
+            }
         } else {
             params_json.to_string()
         };
+
         let step_val = rclone_bridge::config_step(
-            account_name,
+            trimmed_name,
             provider_type,
             &merged_params,
             state,
@@ -1465,10 +1565,49 @@ impl FileManagerEngine {
         let is_done = step_val.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
         let is_ok = step_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if is_ok && is_done {
+            // Verify live connectivity before committing to disk or SQLite WAL
+            let probed_entries = match rclone_bridge::probe_remote_connection(
+                trimmed_name,
+                Some(&rclone_type),
+            )
+            .await
+            {
+                Ok(entries) => entries,
+                Err(probe_err) => {
+                    let _ = rclone_bridge::delete_remote(trimmed_name).await;
+                    log::warn!(
+                        "PutAirRclone: verify_failed_pruned account={} provider={} err={}",
+                        trimmed_name,
+                        rclone_type,
+                        probe_err
+                    );
+                    let classified = classify_fm_error(&rclone_type, &probe_err);
+                    return json!({
+                        "ok": false,
+                        "done": false,
+                        "state": "",
+                        "error": classified.message,
+                        "option": Value::Null,
+                        "accountName": trimmed_name,
+                        "providerType": provider_type.trim(),
+                        "rcloneType": rclone_type,
+                        "subProvider": sub_provider
+                    });
+                }
+            };
+
             self.persist_rclone_config_and_vault_async(true).await;
             self.refresh_catalog_async().await;
+            if let Some(entries) = probed_entries {
+                self.store_dir_cache(&rclone_type, trimmed_name, "", &entries);
+            }
+            log::info!(
+                "PutAirRclone: verified_and_saved account={} provider={}",
+                trimmed_name,
+                rclone_type
+            );
             let active_wid = self.state.read().active_window_id.clone();
-            let _ = self.select_account(&active_wid, account_name.trim());
+            let _ = self.select_account(&active_wid, trimmed_name);
         }
         step_val
     }
@@ -1612,8 +1751,29 @@ impl FileManagerEngine {
         } else {
             format!("{}:{}", rclone_type, sub_provider)
         };
+        let validated_params = match rclone_providers::validate_and_normalize_remote_params(
+            &effective_provider,
+            params_json,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                return json!({
+                    "ok": false,
+                    "status": "error",
+                    "accountName": clean_account,
+                    "providerType": effective_provider,
+                    "authUrl": "",
+                    "authUrlSeq": 0,
+                    "error": err_msg,
+                    "nextState": "",
+                    "nextOption": Value::Null
+                });
+            }
+        };
         let target_wid = self.resolve_window_id(window_id);
-        let params_owned = self.merge_and_persist_oauth_client_params(&rclone_type, params_json);
+        let params_owned =
+            self.merge_and_persist_oauth_client_params(&rclone_type, &validated_params);
 
         let my_gen = self
             .oauth_generation
@@ -1649,13 +1809,15 @@ impl FileManagerEngine {
                 return;
             }
 
-            // 2. Launch concurrent 150ms `config/oauthstatus` poller to capture every live
-            //    `authUrl` as soon as rclone binds 127.0.0.1:53682 (across initial & auto-advanced steps).
+            // 2. Launch concurrent 150ms `config/oauthstatus` poller with immediate Notify
+            //    cancellation so non-OAuth pre-steps publish `needs_step` in < 100 ms.
             let rpc_done = Arc::new(AtomicBool::new(false));
+            let rpc_notify = Arc::new(Notify::new());
             let saw_browser_url = Arc::new(AtomicBool::new(false));
             eng.spawn_oauth_url_poller(
                 my_gen,
                 Arc::clone(&rpc_done),
+                Arc::clone(&rpc_notify),
                 Arc::clone(&saw_browser_url),
                 clean_account.clone(),
                 effective_provider.clone(),
@@ -1672,6 +1834,7 @@ impl FileManagerEngine {
 
             if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
                 rpc_done.store(true, AtomicOrdering::Release);
+                rpc_notify.notify_waiters();
                 return;
             }
 
@@ -1680,6 +1843,7 @@ impl FileManagerEngine {
                     eng.run_oauth_step_loop(
                         my_gen,
                         rpc_done,
+                        rpc_notify,
                         saw_browser_url,
                         target_wid,
                         clean_account,
@@ -1691,6 +1855,7 @@ impl FileManagerEngine {
                 }
                 Err(err_msg) => {
                     rpc_done.store(true, AtomicOrdering::Release);
+                    rpc_notify.notify_waiters();
                     if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                         let stub = {
                             let mut sess = eng.oauth_session.write();
@@ -1801,10 +1966,12 @@ impl FileManagerEngine {
             }
 
             let rpc_done = Arc::new(AtomicBool::new(false));
+            let rpc_notify = Arc::new(Notify::new());
             let saw_browser_url = Arc::new(AtomicBool::new(false));
             eng.spawn_oauth_url_poller(
                 my_gen,
                 Arc::clone(&rpc_done),
+                Arc::clone(&rpc_notify),
                 Arc::clone(&saw_browser_url),
                 clean_account.clone(),
                 effective_provider.clone(),
@@ -1820,6 +1987,7 @@ impl FileManagerEngine {
 
             if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
                 rpc_done.store(true, AtomicOrdering::Release);
+                rpc_notify.notify_waiters();
                 return;
             }
 
@@ -1828,6 +1996,7 @@ impl FileManagerEngine {
                     eng.run_oauth_step_loop(
                         my_gen,
                         rpc_done,
+                        rpc_notify,
                         saw_browser_url,
                         target_wid,
                         clean_account,
@@ -1839,6 +2008,7 @@ impl FileManagerEngine {
                 }
                 Err(err_msg) => {
                     rpc_done.store(true, AtomicOrdering::Release);
+                    rpc_notify.notify_waiters();
                     if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                         {
                             let mut sess = eng.oauth_session.write();
@@ -1924,10 +2094,12 @@ impl FileManagerEngine {
             }
 
             let rpc_done = Arc::new(AtomicBool::new(false));
+            let rpc_notify = Arc::new(Notify::new());
             let saw_browser_url = Arc::new(AtomicBool::new(false));
             eng.spawn_oauth_url_poller(
                 my_gen,
                 Arc::clone(&rpc_done),
+                Arc::clone(&rpc_notify),
                 Arc::clone(&saw_browser_url),
                 account_name.clone(),
                 provider_type.clone(),
@@ -1942,6 +2114,7 @@ impl FileManagerEngine {
                         eng.run_oauth_step_loop(
                             my_gen,
                             rpc_done,
+                            rpc_notify,
                             saw_browser_url,
                             window_id,
                             account_name,
@@ -1952,10 +2125,12 @@ impl FileManagerEngine {
                         .await;
                     } else {
                         rpc_done.store(true, AtomicOrdering::Release);
+                        rpc_notify.notify_waiters();
                     }
                 }
                 Err(err_msg) => {
                     rpc_done.store(true, AtomicOrdering::Release);
+                    rpc_notify.notify_waiters();
                     if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                         let stub = {
                             let mut sess = eng.oauth_session.write();
@@ -2049,10 +2224,12 @@ impl FileManagerEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_oauth_url_poller(
         self: &Arc<Self>,
         my_gen: u64,
         rpc_done: Arc<AtomicBool>,
+        rpc_notify: Arc<Notify>,
         saw_browser_url: Arc<AtomicBool>,
         account_name: String,
         provider_type: String,
@@ -2114,7 +2291,19 @@ impl FileManagerEngine {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                if rpc_done.load(AtomicOrdering::Acquire)
+                    || eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen
+                {
+                    timed_out = false;
+                    break;
+                }
+                tokio::select! {
+                    _ = rpc_notify.notified() => {
+                        timed_out = false;
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
             }
 
             if timed_out
@@ -2147,6 +2336,7 @@ impl FileManagerEngine {
         self: &Arc<Self>,
         my_gen: u64,
         rpc_done: Arc<AtomicBool>,
+        rpc_notify: Arc<Notify>,
         saw_browser_url: Arc<AtomicBool>,
         window_id: String,
         account_name: String,
@@ -2157,6 +2347,7 @@ impl FileManagerEngine {
         for _ in 0..12 {
             if self.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
                 rpc_done.store(true, AtomicOrdering::Release);
+                rpc_notify.notify_waiters();
                 return;
             }
 
@@ -2179,6 +2370,7 @@ impl FileManagerEngine {
 
             if !step.error.is_empty() {
                 rpc_done.store(true, AtomicOrdering::Release);
+                rpc_notify.notify_waiters();
                 if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                     let fatal_stub = {
                         let mut sess = self.oauth_session.write();
@@ -2215,12 +2407,39 @@ impl FileManagerEngine {
             }
 
             if step.next_state.is_empty() {
-                // OAuth flow & post-OAuth configuration finished cleanly!
                 rpc_done.store(true, AtomicOrdering::Release);
+                rpc_notify.notify_waiters();
                 if self.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
                     return;
                 }
 
+                // False-OAuth Guard: if `config/create` exited cleanly WITHOUT opening any browser
+                // OAuth URL, verify that a non-empty OAuth `token` actually exists in `config/dump`.
+                // Otherwise reject & delete the empty stub immediately (prevents Drime-style bugs).
+                if !saw_browser_url.load(AtomicOrdering::Acquire) {
+                    let has_token = rclone_bridge::remote_has_token(&account_name).await;
+                    if !has_token {
+                        log::warn!(
+                            "PutAirRclone: false_oauth_blocked account={} provider={}",
+                            account_name,
+                            provider_type
+                        );
+                        let stub = {
+                            let mut sess = self.oauth_session.write();
+                            sess.status = "error".to_string();
+                            sess.error = "This provider requires credentials or an API token instead of browser sign-in.".to_string();
+                            sess.auth_url.clear();
+                            sess.next_state.clear();
+                            sess.next_option = None;
+                            sess.created_in_current_oauth.take()
+                        };
+                        self.cleanup_incomplete_oauth_stub(stub).await;
+                        self.emit_fm_state_event("oauth_error");
+                        return;
+                    }
+                }
+
+                // OAuth flow & post-OAuth configuration finished cleanly!
                 self.persist_rclone_config_and_vault_async(true).await;
                 self.refresh_catalog_async().await;
                 self.invalidate_account_caches(&account_name);
@@ -2270,6 +2489,7 @@ impl FileManagerEngine {
                     }
                     Err(err_msg) => {
                         rpc_done.store(true, AtomicOrdering::Release);
+                        rpc_notify.notify_waiters();
                         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                             log::warn!(
                                 "PutAirRclone: oauth_err account={} provider={} err={}",
@@ -2293,8 +2513,9 @@ impl FileManagerEngine {
                 }
             }
 
-            // Genuine multi-choice or user-input step (e.g., multiple OneDrive drives / SharePoint sites)
+            // Genuine multi-choice or user-input step (e.g., Zoho region, multiple OneDrive drives)
             rpc_done.store(true, AtomicOrdering::Release);
+            rpc_notify.notify_waiters();
             if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                 {
                     let mut sess = self.oauth_session.write();
@@ -2314,6 +2535,7 @@ impl FileManagerEngine {
 
         // Guard against unbounded auto-step loops
         rpc_done.store(true, AtomicOrdering::Release);
+        rpc_notify.notify_waiters();
         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
             log::warn!(
                 "PutAirRclone: oauth_err account={} provider={} err=max_auto_steps_exceeded",
@@ -2581,6 +2803,10 @@ impl FileManagerEngine {
             let is_fresh = from_ram && age_ms < DIR_CACHE_FRESH_TTL_MS;
             win.is_loading = false;
             win.is_revalidating = !is_fresh;
+            self.recent_cache_hits.write().insert(
+                win.window_id.clone(),
+                (win.account_name.clone(), cache_path, Instant::now()),
+            );
             if win.provider_type != LOCAL_PROVIDER_ID {
                 log::info!(
                     "PutAirRclone: list_cache_hit window={} account={} path={} items={} age_ms={} fresh={}",
@@ -3165,6 +3391,35 @@ impl FileManagerEngine {
                 bump_state_version();
                 return;
             }
+            let eff_cache_path = win.effective_cache_path();
+
+            // 150ms per-window stale-cache debounce guard when `force_bypass_cache == false`:
+            // avoids double cache-hit hydration & duplicate logging when `select_account` /
+            // `navigate_to` already hydrated the window milliseconds earlier.
+            let recent_same_cache_hit = !force_bypass_cache
+                && win.search_query.trim().is_empty()
+                && self
+                    .recent_cache_hits
+                    .read()
+                    .get(window_id)
+                    .map(|(a, p, ts)| {
+                        a == &win.account_name
+                            && p == &eff_cache_path
+                            && ts.elapsed().as_millis() < STALE_CACHE_HIT_DEBOUNCE_MS
+                    })
+                    .unwrap_or(false);
+
+            if recent_same_cache_hit {
+                let cache_key = Self::normalize_cache_key(
+                    &win.provider_type,
+                    &win.account_name,
+                    &eff_cache_path,
+                );
+                if self.in_flight_lists.read().contains_key(&cache_key) {
+                    return;
+                }
+            }
+
             win.load_gen = win.load_gen.saturating_add(1);
             let gen = win.load_gen;
             win.clear_error();
@@ -3174,18 +3429,22 @@ impl FileManagerEngine {
                 win.is_loading = true;
                 win.is_revalidating = false;
             } else if win.search_query.trim().is_empty() {
-                let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
-                if cache_res == CacheApplyResult::Fresh {
-                    win.load_seq = win.load_seq.saturating_add(1);
-                    bump_state_version();
-                    return;
+                if recent_same_cache_hit && !win.raw_entries.is_empty() {
+                    win.is_loading = false;
+                    win.is_revalidating = true;
+                } else {
+                    let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+                    if cache_res == CacheApplyResult::Fresh {
+                        win.load_seq = win.load_seq.saturating_add(1);
+                        bump_state_version();
+                        return;
+                    }
                 }
             } else {
                 win.is_loading = true;
                 win.is_revalidating = false;
             }
 
-            let eff_cache_path = win.effective_cache_path();
             let folder_hint = win.active_folder_id().map(|s| s.to_string());
             (
                 win.provider_type.clone(),
@@ -5187,6 +5446,10 @@ fn resolve_auto_oauth_step(
         || opt_low == "config_is_team_drive"
     {
         return Some("false".to_string());
+    }
+    // Box enterprise JWT config file prompt: skip (`""`) so standard OAuth proceeds cleanly
+    if rclone_type.eq_ignore_ascii_case("box") && opt_low == "box_config_file" {
+        return Some(String::new());
     }
     // OneDrive account type: default to standard personal/business OneDrive (`onedrive`)
     if rclone_type.eq_ignore_ascii_case("onedrive") && opt_low == "config_type" {
