@@ -1241,6 +1241,10 @@ pub fn is_non_loopback_oauth_provider(rclone_type: &str) -> bool {
         id.as_str(),
         "local"
             | "memory"
+            | "koofr"
+            | "mailru"
+            | "sugarsync"
+            | "iclouddrive"
             | "drime"
             | "jottacloud"
             | "protondrive"
@@ -1248,7 +1252,6 @@ pub fn is_non_loopback_oauth_provider(rclone_type: &str) -> bool {
             | "opendrive"
             | "filescom"
             | "quatrix"
-            | "iclouddrive"
             | "pixeldrain"
             | "gofile"
             | "ulozto"
@@ -1304,8 +1307,6 @@ pub fn is_known_loopback_oauth_provider(rclone_type: &str) -> bool {
             | "box"
             | "pcloud"
             | "yandex"
-            | "koofr"
-            | "mailru"
             | "googlephotos"
             | "googlecloudstorage"
             | "zoho"
@@ -1315,7 +1316,6 @@ pub fn is_known_loopback_oauth_provider(rclone_type: &str) -> bool {
             | "sharefile"
             | "kdrive"
             | "premiumizeme"
-            | "sugarsync"
     )
 }
 
@@ -1923,6 +1923,68 @@ fn fallback_fields_for(rclone_type: &str, sub_provider: &str) -> Vec<ProviderSch
         "storj" => vec![
             make_field("access_grant", "Access Grant", "Storj DCS serialized access grant", "", true, true, false, vec![]),
         ],
+        "koofr" => {
+            let default_prov = if sub_provider.is_empty() {
+                "koofr"
+            } else {
+                sub_provider
+            };
+            let mut kfields = vec![
+                make_field(
+                    "provider",
+                    "Koofr Provider",
+                    "Select your Koofr host provider",
+                    default_prov,
+                    true,
+                    false,
+                    false,
+                    vec![
+                        ("koofr", "Koofr (app.koofr.net)"),
+                        ("digistorage", "Digi Storage"),
+                        ("other", "Other Koofr-compatible host"),
+                    ],
+                ),
+                make_field("user", "Email / Username", "Your Koofr account email address", "", true, false, false, vec![]),
+                make_field(
+                    "password",
+                    "App Password",
+                    "Generate an App Password in Koofr Web -> Preferences -> Password",
+                    "",
+                    true,
+                    true,
+                    false,
+                    vec![],
+                ),
+            ];
+            if default_prov.eq_ignore_ascii_case("other") {
+                kfields.push(make_field(
+                    "endpoint",
+                    "Server Endpoint URL",
+                    "Custom Koofr-compatible endpoint URL (e.g. https://app.example.com)",
+                    "",
+                    true,
+                    false,
+                    false,
+                    vec![],
+                ));
+            }
+            kfields
+        }
+        "mailru" => vec![
+            make_field("user", "Email / Username", "Your Mail.ru account email", "", true, false, false, vec![]),
+            make_field("pass", "Password", "Mail.ru password or app password", "", true, true, false, vec![]),
+        ],
+        "sugarsync" => vec![
+            make_field("user", "Username / Email", "Your SugarSync account email", "", true, false, false, vec![]),
+            make_field("password", "Password", "Your SugarSync account password", "", true, true, false, vec![]),
+            make_field("app_id", "App ID", "SugarSync developer App ID", "", true, false, false, vec![]),
+            make_field("access_key_id", "Access Key ID", "SugarSync API Access Key ID", "", true, false, false, vec![]),
+            make_field("private_access_key", "Private Access Key", "SugarSync API Private Access Key", "", true, true, false, vec![]),
+        ],
+        "iclouddrive" => vec![
+            make_field("apple_id", "Apple ID", "Your Apple ID email address", "", true, false, false, vec![]),
+            make_field("password", "Password", "Your Apple ID password (2FA prompt supported)", "", true, true, false, vec![]),
+        ],
         "drime" => vec![
             make_field(
                 "access_token",
@@ -2229,7 +2291,7 @@ pub fn get_provider_schema_json(
     }
 
     // Ensure every provider's required / primary setup fields are visible & well-labeled
-    normalize_and_augment_schema_fields(&rclone_type, &mut fields);
+    normalize_and_augment_schema_fields(&rclone_type, &effective_sub, &mut fields);
 
     // Collect available sub-providers (from `provider` / `vendor` field examples)
     let sub_providers: Vec<Value> = fields
@@ -2334,9 +2396,13 @@ fn upsert_visible_field(
 }
 
 /// Normalizes live or fallback option schemas so required fields are NEVER hidden under Advanced
-/// and providers with known credential/region quirks (`drime`, `filescom`, `opendrive`, `quatrix`,
-/// `jottacloud`, `zoho`) always surface crisp, actionable inputs.
-fn normalize_and_augment_schema_fields(rclone_type: &str, fields: &mut Vec<ProviderSchemaField>) {
+/// and providers with known credential/region quirks (`koofr`, `mailru`, `sugarsync`, `iclouddrive`,
+/// `drime`, `filescom`, `opendrive`, `quatrix`, `jottacloud`, `zoho`) always surface crisp inputs.
+fn normalize_and_augment_schema_fields(
+    rclone_type: &str,
+    effective_sub: &str,
+    fields: &mut Vec<ProviderSchemaField>,
+) {
     for f in fields.iter_mut() {
         if f.is_required {
             f.is_advanced = false;
@@ -2344,6 +2410,174 @@ fn normalize_and_augment_schema_fields(rclone_type: &str, fields: &mut Vec<Provi
     }
 
     match rclone_type {
+        "koofr" => {
+            let active_provider = if effective_sub.trim().is_empty() {
+                "koofr"
+            } else {
+                effective_sub.trim()
+            };
+            if active_provider.eq_ignore_ascii_case("other") {
+                upsert_visible_field(
+                    fields,
+                    "endpoint",
+                    "Server Endpoint URL",
+                    "Custom Koofr-compatible endpoint URL (e.g. https://app.example.com)",
+                    "",
+                    true,
+                    false,
+                    vec![],
+                    true,
+                );
+            } else {
+                fields.retain(|f| !f.name.eq_ignore_ascii_case("endpoint"));
+            }
+            upsert_visible_field(
+                fields,
+                "password",
+                "App Password",
+                "Generate an App Password in Koofr Web -> Preferences -> Password",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            // Always surface the clear Koofr App Password instruction even if live help is brief
+            if let Some(pf) = fields.iter_mut().find(|f| f.name.eq_ignore_ascii_case("password")) {
+                pf.help = "Generate an App Password in Koofr Web -> Preferences -> Password".to_string();
+            }
+            upsert_visible_field(
+                fields,
+                "user",
+                "Email / Username",
+                "Your Koofr account email address",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "provider",
+                "Koofr Provider",
+                "Select your Koofr host provider",
+                active_provider,
+                true,
+                false,
+                vec![
+                    ("koofr", "Koofr (app.koofr.net)"),
+                    ("digistorage", "Digi Storage"),
+                    ("other", "Other Koofr-compatible host"),
+                ],
+                true,
+            );
+        }
+        "mailru" => {
+            upsert_visible_field(
+                fields,
+                "pass",
+                "Password",
+                "Mail.ru password or app password",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "user",
+                "Email / Username",
+                "Your Mail.ru account email",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+        }
+        "sugarsync" => {
+            upsert_visible_field(
+                fields,
+                "private_access_key",
+                "Private Access Key",
+                "SugarSync API Private Access Key",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "access_key_id",
+                "Access Key ID",
+                "SugarSync API Access Key ID",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "app_id",
+                "App ID",
+                "SugarSync developer App ID",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "password",
+                "Password",
+                "Your SugarSync account password",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "user",
+                "Username / Email",
+                "Your SugarSync account email",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+        }
+        "iclouddrive" => {
+            upsert_visible_field(
+                fields,
+                "password",
+                "Password",
+                "Your Apple ID password (2FA prompt supported)",
+                "",
+                true,
+                true,
+                vec![],
+                true,
+            );
+            upsert_visible_field(
+                fields,
+                "apple_id",
+                "Apple ID",
+                "Your Apple ID email address",
+                "",
+                true,
+                false,
+                vec![],
+                true,
+            );
+        }
         "drime" => {
             if let Some(pos) = fields.iter().position(|f| {
                 f.name.eq_ignore_ascii_case("access_token")
@@ -2594,7 +2828,7 @@ pub fn validate_and_normalize_remote_params(
     params_json: &str,
     is_oauth_flow: bool,
 ) -> Result<String, String> {
-    let (rclone_type, _sub) = resolve_provider_shortcut(provider_type);
+    let (rclone_type, sub_provider) = resolve_provider_shortcut(provider_type);
     if rclone_type.is_empty() || rclone_type == LOCAL_PROVIDER_ID {
         return Err("Valid cloud storage provider is required".to_string());
     }
@@ -2611,12 +2845,18 @@ pub fn validate_and_normalize_remote_params(
 
     // Trim whitespace on non-password scalar identifiers/URLs/tokens
     for key in [
+        "provider",
+        "vendor",
         "host",
         "url",
         "endpoint",
         "region",
         "username",
         "user",
+        "apple_id",
+        "app_id",
+        "access_key_id",
+        "private_access_key",
         "account",
         "site",
         "api_key",
@@ -2651,11 +2891,19 @@ pub fn validate_and_normalize_remote_params(
             Value::String("standard".to_string()),
         );
     }
+    if rclone_type == "koofr" && get_non_empty_param(&map, "provider").is_none() {
+        let default_koofr = if sub_provider.trim().is_empty() {
+            "koofr".to_string()
+        } else {
+            sub_provider.trim().to_string()
+        };
+        map.insert("provider".to_string(), Value::String(default_koofr));
+    }
 
     // If caller invoked OAuth flow for a non-loopback provider, fail fast with a clear message
     if is_oauth_flow && is_non_loopback_oauth_provider(&rclone_type) {
         return Err(format!(
-            "{} uses credentials or an API token instead of browser sign-in.",
+            "{} uses credentials/API keys instead of browser OAuth. Fill the required fields and tap Connect.",
             display_name_for_provider(&rclone_type)
         ));
     }
@@ -2663,6 +2911,51 @@ pub fn validate_and_normalize_remote_params(
     // Validate provider-specific required parameters
     if !is_oauth_flow {
         match rclone_type.as_str() {
+            "koofr" => {
+                let koofr_provider = get_non_empty_param(&map, "provider").unwrap_or("koofr");
+                if get_non_empty_param(&map, "user").is_none()
+                    || get_non_empty_param(&map, "password").is_none()
+                {
+                    return Err(
+                        "Koofr requires your email and a Koofr App Password (Preferences -> Password)."
+                            .to_string(),
+                    );
+                }
+                if koofr_provider.eq_ignore_ascii_case("other")
+                    && get_non_empty_param(&map, "endpoint").is_none()
+                {
+                    return Err(
+                        "Koofr 'other' provider requires a Server Endpoint URL.".to_string(),
+                    );
+                }
+            }
+            "mailru" => {
+                if get_non_empty_param(&map, "user").is_none()
+                    || get_non_empty_param(&map, "pass").is_none()
+                {
+                    return Err("Mail.ru Cloud requires both Email/Username and Password.".to_string());
+                }
+            }
+            "sugarsync" => {
+                if get_non_empty_param(&map, "user").is_none()
+                    || get_non_empty_param(&map, "password").is_none()
+                    || get_non_empty_param(&map, "app_id").is_none()
+                    || get_non_empty_param(&map, "access_key_id").is_none()
+                    || get_non_empty_param(&map, "private_access_key").is_none()
+                {
+                    return Err(
+                        "SugarSync requires Username, Password, App ID, Access Key ID, and Private Access Key."
+                            .to_string(),
+                    );
+                }
+            }
+            "iclouddrive" => {
+                if get_non_empty_param(&map, "apple_id").is_none()
+                    || get_non_empty_param(&map, "password").is_none()
+                {
+                    return Err("iCloud Drive requires both Apple ID and Password.".to_string());
+                }
+            }
             "drime" => {
                 // Determine exact live token field name (`access_token`, `api_key`, or `token`)
                 let live_key_name = LIVE_PROVIDER_CACHE

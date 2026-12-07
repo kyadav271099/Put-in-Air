@@ -57,8 +57,6 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -946,8 +944,8 @@ private fun AccountConfigureSection(
             ?: form.schema?.categoryLabel
             ?: "Tap to choose any rclone provider",
         onClick = {
+            focusManager.clearFocus(force = true)
             keyboardController?.hide()
-            focusManager.clearFocus()
             controller.setShowProviderPicker(true)
         }
     )
@@ -979,8 +977,13 @@ private fun AccountConfigureSection(
     if (activeSchema != null && activeSchema.subProviders.isNotEmpty) {
         val subKey = if (activeSchema.rcloneType == "webdav") "vendor" else "provider"
         val currentSubVal = form.selectedSubProvider.ifBlank { form.fieldValues[subKey].orEmpty() }
+        val selectorTitle = when (activeSchema.rcloneType.lowercase()) {
+            "webdav" -> "WebDAV Vendor"
+            "koofr" -> "Koofr Provider"
+            else -> "S3 / Sub-Provider"
+        }
         SubProviderSelector(
-            isWebDav = activeSchema.rcloneType == "webdav",
+            titleLabel = selectorTitle,
             subProviders = activeSchema.subProviders,
             currentSubValue = currentSubVal,
             onSelectSubProvider = { value ->
@@ -1278,28 +1281,43 @@ private fun ProviderPickerBanner(
 
 @Composable
 private fun SubProviderSelector(
-    isWebDav: Boolean,
+    titleLabel: String,
     subProviders: StableList<FmSubProviderOptionUi>,
     currentSubValue: String,
     onSelectSubProvider: (String) -> Unit
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(titleLabel, subProviders) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val currentSubLabel = remember(subProviders, currentSubValue) {
         subProviders.items
             .firstOrNull { it.value.equals(currentSubValue, ignoreCase = true) }
-            ?.let { "${it.label} (${it.value})" }
-            ?: currentSubValue.ifBlank { "Select vendor / sub-provider" }
+            ?.let {
+                if (it.label.equals(it.value, ignoreCase = true)) it.label else "${it.label} (${it.value})"
+            }
+            ?: currentSubValue.ifBlank { "Select option" }
     }
 
-    Box(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(colors.surfaceContainerLow)
-                .border(1.dp, colors.outline.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                .clickable { expanded = true }
+                .border(
+                    width = 1.dp,
+                    color = if (expanded) colors.primary else colors.outline.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clickable {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    expanded = !expanded
+                }
                 .padding(horizontal = 12.dp, vertical = 10.dp)
                 .testTag("fm_sub_provider_picker"),
             verticalAlignment = Alignment.CenterVertically,
@@ -1307,7 +1325,7 @@ private fun SubProviderSelector(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (isWebDav) "WebDAV Vendor" else "S3 / Sub-Provider",
+                    text = titleLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.primary
                 )
@@ -1318,22 +1336,51 @@ private fun SubProviderSelector(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Icon(imageVector = Icons.Rounded.ArrowDropDown, contentDescription = "Choose sub-provider")
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = "Choose $titleLabel"
+            )
         }
 
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier.heightIn(max = 320.dp)
-        ) {
-            subProviders.items.forEach { sp ->
-                val chosen = sp.value.equals(currentSubValue, ignoreCase = true)
-                DropdownMenuItem(
-                    text = {
-                        Column {
+        // In-window expandable selector card (zero PopupWindow / zero IME focus bounce)
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceContainer)
+                    .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 4.dp)
+                    .testTag("fm_sub_provider_inline_list")
+            ) {
+                subProviders.items.forEachIndexed { idx, sp ->
+                    val chosen = sp.value.equals(currentSubValue, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (chosen) colors.primaryContainer.copy(alpha = 0.45f)
+                                else Color.Transparent
+                            )
+                            .clickable {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                expanded = false
+                                onSelectSubProvider(sp.value)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("fm_sub_provider_opt_${sp.value}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = sp.label,
+                                style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chosen) colors.primary else colors.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1341,13 +1388,13 @@ private fun SubProviderSelector(
                                 Text(
                                     text = sp.value,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                    },
-                    trailingIcon = if (chosen) {
-                        {
+                        if (chosen) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = null,
@@ -1355,14 +1402,11 @@ private fun SubProviderSelector(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
-                    } else {
-                        null
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelectSubProvider(sp.value)
                     }
-                )
+                    if (idx < subProviders.size - 1) {
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f))
+                    }
+                }
             }
         }
     }
@@ -1932,6 +1976,9 @@ private fun DynamicOptionField(
     onTogglePassword: () -> Unit,
     isError: Boolean = false
 ) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val colors = MaterialTheme.colorScheme
     val isBoolField = field.fieldType.equals("bool", ignoreCase = true) ||
         (field.examples.size == 2 &&
             field.examples.items.all {
@@ -1946,8 +1993,12 @@ private fun DynamicOptionField(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .clickable { onValueChange(if (checked) "false" else "true") }
+                .background(colors.surfaceContainerLow)
+                .clickable {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    onValueChange(if (checked) "false" else "true")
+                }
                 .padding(horizontal = 12.dp, vertical = 10.dp)
                 .testTag("fm_field_${field.name}"),
             verticalAlignment = Alignment.CenterVertically,
@@ -1963,7 +2014,7 @@ private fun DynamicOptionField(
                     Text(
                         text = field.help,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1971,7 +2022,11 @@ private fun DynamicOptionField(
             }
             Switch(
                 checked = checked,
-                onCheckedChange = { onValueChange(if (it) "true" else "false") }
+                onCheckedChange = {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    onValueChange(if (it) "true" else "false")
+                }
             )
         }
         return
@@ -1991,88 +2046,125 @@ private fun DynamicOptionField(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                isError = isError,
-                label = { Text(labelText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                supportingText = if (field.help.isNotBlank()) {
-                    { Text(text = field.help, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                } else {
-                    null
-                },
-                singleLine = true,
-                visualTransformation = if (field.isPassword && !passwordVisible) {
-                    PasswordVisualTransformation()
-                } else {
-                    VisualTransformation.None
-                },
-                keyboardOptions = if (field.isPassword) {
-                    KeyboardOptions(keyboardType = KeyboardType.Password)
-                } else {
-                    KeyboardOptions.Default
-                },
-                trailingIcon = when {
-                    field.isPassword -> {
-                        {
-                            IconButton(onClick = onTogglePassword) {
-                                Icon(
-                                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = "Toggle password visibility"
-                                )
-                            }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            isError = isError,
+            label = { Text(labelText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            supportingText = if (field.help.isNotBlank()) {
+                { Text(text = field.help, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            } else {
+                null
+            },
+            singleLine = true,
+            visualTransformation = if (field.isPassword && !passwordVisible) {
+                PasswordVisualTransformation()
+            } else {
+                VisualTransformation.None
+            },
+            keyboardOptions = if (field.isPassword) {
+                KeyboardOptions(keyboardType = KeyboardType.Password)
+            } else {
+                KeyboardOptions.Default
+            },
+            trailingIcon = when {
+                field.isPassword -> {
+                    {
+                        IconButton(onClick = onTogglePassword) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle password visibility"
+                            )
                         }
                     }
-                    field.examples.isNotEmpty -> {
-                        {
-                            IconButton(onClick = { examplesExpanded = true }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowDropDown,
-                                    contentDescription = "Choose preset value for ${field.label}"
-                                )
+                }
+                field.examples.isNotEmpty -> {
+                    {
+                        IconButton(
+                            onClick = {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                examplesExpanded = !examplesExpanded
                             }
+                        ) {
+                            Icon(
+                                imageVector = if (examplesExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ArrowDropDown,
+                                contentDescription = "Choose preset value for ${field.label}"
+                            )
                         }
                     }
-                    else -> null
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("fm_field_${field.name}")
-            )
+                }
+                else -> null
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("fm_field_${field.name}")
+        )
 
-            if (field.examples.isNotEmpty) {
-                DropdownMenu(
-                    expanded = examplesExpanded,
-                    onDismissRequest = { examplesExpanded = false },
-                    modifier = Modifier.heightIn(max = 280.dp)
+        // Focus-safe in-window expandable preset selector (zero PopupWindow / zero IME thrashing)
+        if (field.examples.isNotEmpty) {
+            AnimatedVisibility(visible = examplesExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surfaceContainer)
+                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp)
+                        .testTag("fm_field_${field.name}_inline_options")
                 ) {
-                    field.examples.items.forEach { ex ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
+                    field.examples.items.forEachIndexed { idx, ex ->
+                        val selected = value.equals(ex.value, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (selected) colors.primaryContainer.copy(alpha = 0.45f)
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                    examplesExpanded = false
+                                    onValueChange(ex.value)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ex.value.ifBlank { ex.help },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) colors.primary else colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (ex.help.isNotBlank() && ex.help != ex.value) {
                                     Text(
-                                        text = ex.value.ifBlank { ex.help },
-                                        fontWeight = if (value == ex.value) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
+                                        text = ex.help,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (ex.help.isNotBlank() && ex.help != ex.value) {
-                                        Text(
-                                            text = ex.help,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
                                 }
-                            },
-                            onClick = {
-                                examplesExpanded = false
-                                onValueChange(ex.value)
                             }
-                        )
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = colors.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        if (idx < field.examples.size - 1) {
+                            HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f))
+                        }
                     }
                 }
             }
@@ -2088,7 +2180,12 @@ private fun DynamicOptionField(
                 field.examples.items.forEach { ex ->
                     FilterChip(
                         selected = value.equals(ex.value, ignoreCase = true),
-                        onClick = { onValueChange(ex.value) },
+                        onClick = {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            examplesExpanded = false
+                            onValueChange(ex.value)
+                        },
                         label = { Text(ex.value, maxLines = 1) },
                         modifier = Modifier.testTag("fm_field_${field.name}_opt_${ex.value}")
                     )

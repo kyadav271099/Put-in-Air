@@ -2424,10 +2424,15 @@ impl FileManagerEngine {
                             account_name,
                             provider_type
                         );
+                        let display_name =
+                            rclone_providers::display_name_for_provider(&provider_type);
                         let stub = {
                             let mut sess = self.oauth_session.write();
                             sess.status = "error".to_string();
-                            sess.error = "This provider requires credentials or an API token instead of browser sign-in.".to_string();
+                            sess.error = format!(
+                                "{} uses credentials/API keys instead of browser OAuth. Fill the required fields and tap Connect.",
+                                display_name
+                            );
                             sess.auth_url.clear();
                             sess.next_state.clear();
                             sess.next_option = None;
