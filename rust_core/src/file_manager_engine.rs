@@ -28,7 +28,9 @@ static FM_SINGLETON: OnceCell<Arc<FileManagerEngine>> = OnceCell::new();
 static FM_STATE_VERSION: AtomicU64 = AtomicU64::new(1);
 
 const DIR_CACHE_RAM_CAP: usize = 128;
+const DIR_CACHE_FRESH_TTL_MS: i64 = 15_000;
 const QUOTA_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
+const QUOTA_RATE_LIMIT_COOLDOWN_MS: i64 = 60_000;
 const CLOUD_LIST_TIMEOUT_SECS: u64 = 30;
 const QUOTA_TIMEOUT_SECS: u64 = 20;
 
@@ -42,6 +44,154 @@ pub fn bump_state_version() -> u64 {
     FM_STATE_VERSION
         .fetch_add(1, AtomicOrdering::AcqRel)
         .saturating_add(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheApplyResult {
+    Miss,
+    Stale,
+    Fresh,
+}
+
+type InFlightListResult = Result<Vec<FileEntry>, String>;
+type InFlightListRx = tokio::sync::watch::Receiver<Option<InFlightListResult>>;
+
+struct InFlightListCleanup {
+    map: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
+    key: (String, String),
+}
+
+impl Drop for InFlightListCleanup {
+    fn drop(&mut self) {
+        self.map.write().remove(&self.key);
+    }
+}
+
+struct ClassifiedFmError {
+    code: String,
+    message: String,
+    can_configure_client_id: bool,
+    is_rate_limit: bool,
+}
+
+fn is_rate_limit_error_text(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("rate_limit_exceeded")
+        || lower.contains("ratelimitexceeded")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("error 429")
+        || lower.contains("http 429")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota_exceeded")
+        || lower.contains("queries per minute")
+        || (lower.contains("error 403") && lower.contains("project_number:"))
+}
+
+fn classify_fm_error(provider_type: &str, raw: &str) -> ClassifiedFmError {
+    let (base_provider, _) = rclone_providers::resolve_provider_shortcut(provider_type);
+    let display_provider = rclone_providers::display_name_for_provider(provider_type);
+    let lower = raw.to_ascii_lowercase();
+
+    if is_rate_limit_error_text(raw) {
+        let is_drive = base_provider == "drive";
+        let message = if is_drive {
+            "Google Drive is rate-limiting shared requests. Retry in a moment or use your own Client ID."
+                .to_string()
+        } else {
+            format!(
+                "{} is temporarily rate-limiting requests. Pull down to retry shortly.",
+                display_provider
+            )
+        };
+        return ClassifiedFmError {
+            code: "rate_limit".to_string(),
+            message,
+            can_configure_client_id: is_drive,
+            is_rate_limit: true,
+        };
+    }
+
+    if lower.contains("invalid_grant")
+        || lower.contains("token expired")
+        || lower.contains("unauthorized")
+        || lower.contains("error 401")
+        || lower.contains("http 401")
+        || lower.contains("couldn't fetch token")
+        || lower.contains("authentication failed")
+    {
+        return ClassifiedFmError {
+            code: "auth_expired".to_string(),
+            message: format!(
+                "{} sign-in expired or was revoked. Reconnect this account to continue.",
+                display_provider
+            ),
+            can_configure_client_id: false,
+            is_rate_limit: false,
+        };
+    }
+
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("no such host")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+        || lower.contains("dial tcp")
+        || lower.contains("unexpected eof")
+    {
+        return ClassifiedFmError {
+            code: "offline".to_string(),
+            message: format!(
+                "Could not reach {}. Check your network connection and retry.",
+                display_provider
+            ),
+            can_configure_client_id: false,
+            is_rate_limit: false,
+        };
+    }
+
+    if lower.contains("directory not found")
+        || lower.contains("object not found")
+        || lower.contains("error 404")
+        || lower.contains("http 404")
+    {
+        return ClassifiedFmError {
+            code: "not_found".to_string(),
+            message: "This folder no longer exists or was moved.".to_string(),
+            can_configure_client_id: false,
+            is_rate_limit: false,
+        };
+    }
+
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line
+        .trim_start_matches("error in ListJSON:")
+        .trim()
+        .trim_start_matches("couldn't list directory:")
+        .trim();
+    let without_dump = match cleaned.find('{').or_else(|| cleaned.find("Details:")) {
+        Some(idx) if idx > 12 => cleaned[..idx].trim().trim_end_matches([',', ':', ';']),
+        _ => cleaned,
+    };
+    let message = if without_dump.is_empty() {
+        format!("Could not load {}. Pull down to retry.", display_provider)
+    } else if without_dump.chars().count() > 145 {
+        let truncated: String = without_dump.chars().take(142).collect();
+        format!("{}...", truncated.trim_end())
+    } else {
+        without_dump.to_string()
+    };
+
+    ClassifiedFmError {
+        code: "generic".to_string(),
+        message,
+        can_configure_client_id: false,
+        is_rate_limit: false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +257,17 @@ pub struct FileWindowState {
     pub load_gen: u64,
     pub needs_account_setup: bool,
     pub error_message: String,
+    pub error_code: String,
+    pub error_can_configure_client_id: bool,
+}
+
+impl FileWindowState {
+    #[inline]
+    fn clear_error(&mut self) {
+        self.error_message.clear();
+        self.error_code.clear();
+        self.error_can_configure_client_id = false;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +363,8 @@ pub struct FileManagerEngine {
     oauth_url_seq_counter: Arc<AtomicU64>,
     dir_cache: Arc<RwLock<HashMap<(String, String), CachedDirectory>>>,
     quota_cache: Arc<RwLock<HashMap<String, CachedQuota>>>,
+    in_flight_lists: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
+    rate_limit_until_ms: Arc<RwLock<HashMap<String, i64>>>,
 }
 
 impl FileManagerEngine {
@@ -283,6 +446,8 @@ impl FileManagerEngine {
                     load_gen: 0,
                     needs_account_setup: false,
                     error_message: String::new(),
+                    error_code: String::new(),
+                    error_can_configure_client_id: false,
                 }
             })
             .collect();
@@ -329,6 +494,8 @@ impl FileManagerEngine {
             oauth_url_seq_counter: Arc::new(AtomicU64::new(0)),
             dir_cache: Arc::new(RwLock::new(HashMap::new())),
             quota_cache: Arc::new(RwLock::new(HashMap::new())),
+            in_flight_lists: Arc::new(RwLock::new(HashMap::new())),
+            rate_limit_until_ms: Arc::new(RwLock::new(HashMap::new())),
         });
 
         let _ = FM_SINGLETON.set(Arc::clone(&engine));
@@ -388,6 +555,8 @@ impl FileManagerEngine {
             load_gen: 0,
             needs_account_setup: false,
             error_message: String::new(),
+            error_code: String::new(),
+            error_can_configure_client_id: false,
         }
     }
 
@@ -685,7 +854,7 @@ impl FileManagerEngine {
         initial_path: Option<&str>,
     ) -> String {
         let new_id = format!("fmw_{}", Uuid::new_v4());
-        {
+        let should_refresh = {
             let mut st = self.state.write();
             let active_clone = st
                 .windows
@@ -748,22 +917,29 @@ impl FileManagerEngine {
                 load_gen: 0,
                 needs_account_setup: needs_setup,
                 error_message: String::new(),
+                error_code: String::new(),
+                error_can_configure_client_id: false,
             };
-            if !needs_setup {
-                self.apply_cached_dir_to_window_locked(&mut new_win, &prefs_snap);
-            }
+            let cache_res = if !needs_setup {
+                self.apply_cached_dir_to_window_locked(&mut new_win, &prefs_snap)
+            } else {
+                CacheApplyResult::Fresh
+            };
             st.windows.push(new_win);
             st.active_window_id = new_id.clone();
-        }
+            cache_res != CacheApplyResult::Fresh
+        };
 
         self.persist_windows_locked_safe();
         self.emit_fm_state_event("window_created");
 
-        let eng = Arc::clone(self);
-        let wid = new_id.clone();
-        self.runtime.spawn(async move {
-            eng.refresh_window_async(&wid).await;
-        });
+        if should_refresh {
+            let eng = Arc::clone(self);
+            let wid = new_id.clone();
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
 
         new_id
     }
@@ -778,11 +954,15 @@ impl FileManagerEngine {
                 .iter_mut()
                 .find(|w| w.window_id == wid)
                 .map(|w| {
-                    if w.entries.is_empty() && !w.needs_account_setup {
-                        self.apply_cached_dir_to_window_locked(w, &prefs_snap);
-                    }
+                    let cache_res = if w.entries.is_empty() && !w.needs_account_setup {
+                        self.apply_cached_dir_to_window_locked(w, &prefs_snap)
+                    } else if !w.needs_account_setup && !w.is_revalidating {
+                        CacheApplyResult::Fresh
+                    } else {
+                        CacheApplyResult::Stale
+                    };
                     (
-                        !w.needs_account_setup && (w.entries.is_empty() || w.is_revalidating),
+                        !w.needs_account_setup && cache_res != CacheApplyResult::Fresh,
                         w.provider_type.clone(),
                         w.account_name.clone(),
                     )
@@ -914,7 +1094,7 @@ impl FileManagerEngine {
         };
         let target_wid = self.resolve_window_id(window_id);
 
-        let (selected_account, needs_setup, accounts_for_provider) = {
+        let (selected_account, needs_setup, accounts_for_provider, should_refresh) = {
             let mut st = self.state.write();
             let (acct, needs) = Self::pick_account_for_provider_locked(&st, &ptype);
             let accts: Vec<RemoteAccount> = st
@@ -925,6 +1105,7 @@ impl FileManagerEngine {
                 .collect();
 
             let prefs_snap = st.prefs.clone();
+            let mut cache_res = CacheApplyResult::Miss;
             if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == target_wid) {
                 win.provider_type = ptype.clone();
                 win.account_name = acct.clone();
@@ -942,9 +1123,9 @@ impl FileManagerEngine {
                 win.needs_account_setup = needs;
                 win.is_loading = !needs;
                 win.is_revalidating = false;
-                win.error_message.clear();
+                win.clear_error();
                 if !needs {
-                    self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+                    cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
                 }
             }
 
@@ -955,13 +1136,13 @@ impl FileManagerEngine {
                 st.last_account_per_provider.insert(rclone_type.clone(), acct.clone());
             }
             let _ = self.db.save_prefs(&st.prefs);
-            (acct, needs, accts)
+            (acct, needs, accts, !needs && cache_res != CacheApplyResult::Fresh)
         };
 
         self.persist_windows_locked_safe();
         self.emit_fm_state_event("provider_selected");
 
-        if !needs_setup {
+        if should_refresh {
             let eng = Arc::clone(self);
             let wid = target_wid.clone();
             self.runtime.spawn(async move {
@@ -994,13 +1175,14 @@ impl FileManagerEngine {
         }
         let target_wid = self.resolve_window_id(window_id);
 
-        let resolved_provider = {
+        let (resolved_provider, should_refresh) = {
             let mut st = self.state.write();
             let Some(found) = st.accounts.iter().find(|a| a.name == acct_name).cloned() else {
                 return Err(format!("Account '{}' is not configured", acct_name));
             };
 
             let prefs_snap = st.prefs.clone();
+            let mut cache_res = CacheApplyResult::Miss;
             if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == target_wid) {
                 win.provider_type = found.provider_type.clone();
                 win.account_name = found.name.clone();
@@ -1014,8 +1196,8 @@ impl FileManagerEngine {
                 win.needs_account_setup = false;
                 win.is_loading = true;
                 win.is_revalidating = false;
-                win.error_message.clear();
-                self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+                win.clear_error();
+                cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
             }
 
             st.last_account_per_provider
@@ -1023,17 +1205,19 @@ impl FileManagerEngine {
             st.prefs.last_provider_type = found.provider_type.clone();
             st.prefs.last_account_name = found.name.clone();
             let _ = self.db.save_prefs(&st.prefs);
-            found.provider_type
+            (found.provider_type, cache_res != CacheApplyResult::Fresh)
         };
 
         self.persist_windows_locked_safe();
         self.emit_fm_state_event("account_selected");
 
-        let eng = Arc::clone(self);
-        let wid = target_wid.clone();
-        self.runtime.spawn(async move {
-            eng.refresh_window_async(&wid).await;
-        });
+        if should_refresh {
+            let eng = Arc::clone(self);
+            let wid = target_wid.clone();
+            self.runtime.spawn(async move {
+                eng.refresh_window_async(&wid).await;
+            });
+        }
 
         Ok(json!({
             "windowId": target_wid,
@@ -1385,6 +1569,152 @@ impl FileManagerEngine {
                             sess.created_in_current_oauth.take()
                         };
                         eng.cleanup_incomplete_oauth_stub(stub).await;
+                        eng.emit_fm_state_event("oauth_error");
+                    }
+                }
+            }
+        });
+
+        initial_snapshot
+    }
+
+    /// Patches an existing remote's `client_id`/`client_secret` via rclone `config/update`,
+    /// persists the credentials to SQLite WAL (`fm_provider_oauth_clients`) for all future
+    /// accounts of that provider, and drives the non-interactive OAuth re-authorization loop
+    /// without ever deleting the existing account if the user cancels.
+    pub fn update_remote_oauth_client(
+        self: &Arc<Self>,
+        window_id: &str,
+        account_name: &str,
+        provider_type: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Value {
+        let clean_account = account_name.trim().to_string();
+        let clean_cid = client_id.trim().to_string();
+        let clean_csec = client_secret.trim().to_string();
+        if clean_account.is_empty() || clean_cid.is_empty() {
+            return json!({
+                "ok": false,
+                "status": "error",
+                "accountName": clean_account,
+                "providerType": provider_type.trim(),
+                "authUrl": "",
+                "authUrlSeq": 0,
+                "error": "Account name and Client ID are required",
+                "nextState": "",
+                "nextOption": Value::Null
+            });
+        }
+
+        let (rclone_type, sub_provider) = rclone_providers::resolve_provider_shortcut(provider_type);
+        let effective_provider = if sub_provider.is_empty() {
+            rclone_type.clone()
+        } else {
+            format!("{}:{}", rclone_type, sub_provider)
+        };
+        let target_wid = self.resolve_window_id(window_id);
+
+        let _ = self
+            .db
+            .save_provider_oauth_client(&rclone_type, &clean_cid, &clean_csec);
+        self.rate_limit_until_ms.write().remove(&clean_account);
+        self.invalidate_account_caches(&clean_account);
+
+        {
+            let mut st = self.state.write();
+            if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == target_wid) {
+                win.clear_error();
+            }
+        }
+
+        let params_owned = json!({
+            "client_id": clean_cid,
+            "client_secret": clean_csec,
+        })
+        .to_string();
+
+        let my_gen = self
+            .oauth_generation
+            .fetch_add(1, AtomicOrdering::AcqRel)
+            .wrapping_add(1);
+        let current_seq = self.oauth_url_seq_counter.load(AtomicOrdering::Acquire);
+
+        let initial_snapshot = {
+            let mut sess = self.oauth_session.write();
+            *sess = OAuthLoginSession {
+                status: "starting".to_string(),
+                window_id: target_wid.clone(),
+                account_name: clean_account.clone(),
+                provider_type: effective_provider.clone(),
+                rclone_type: rclone_type.clone(),
+                sub_provider: sub_provider.clone(),
+                auth_url: String::new(),
+                auth_url_seq: current_seq,
+                error: String::new(),
+                next_state: String::new(),
+                next_option: None,
+                created_in_current_oauth: None,
+            };
+            sess.to_status_value()
+        };
+        self.emit_fm_state_event("oauth_starting");
+
+        let eng = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = rclone_bridge::oauth_stop().await;
+            if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                return;
+            }
+
+            let rpc_done = Arc::new(AtomicBool::new(false));
+            let saw_browser_url = Arc::new(AtomicBool::new(false));
+            eng.spawn_oauth_url_poller(
+                my_gen,
+                Arc::clone(&rpc_done),
+                Arc::clone(&saw_browser_url),
+                clean_account.clone(),
+                effective_provider.clone(),
+                String::new(),
+            );
+
+            let update_res = rclone_bridge::config_update_oauth_params(
+                &clean_account,
+                &effective_provider,
+                &params_owned,
+            )
+            .await;
+
+            if eng.oauth_generation.load(AtomicOrdering::Acquire) != my_gen {
+                rpc_done.store(true, AtomicOrdering::Release);
+                return;
+            }
+
+            match update_res {
+                Ok((resolved_rclone_type, _sub, first_step)) => {
+                    eng.run_oauth_step_loop(
+                        my_gen,
+                        rpc_done,
+                        saw_browser_url,
+                        target_wid,
+                        clean_account,
+                        effective_provider,
+                        resolved_rclone_type,
+                        first_step,
+                    )
+                    .await;
+                }
+                Err(err_msg) => {
+                    rpc_done.store(true, AtomicOrdering::Release);
+                    if eng.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                        {
+                            let mut sess = eng.oauth_session.write();
+                            sess.status = "error".to_string();
+                            sess.error = err_msg;
+                            sess.next_state.clear();
+                            sess.next_option = None;
+                            sess.created_in_current_oauth = None;
+                        }
                         eng.emit_fm_state_event("oauth_error");
                     }
                 }
@@ -1747,9 +2077,10 @@ impl FileManagerEngine {
 
                 self.persist_rclone_config_and_vault_async(true).await;
                 self.refresh_catalog_async().await;
-                self.select_provider(&window_id, &provider_type);
-                let _ = self.select_account(&window_id, &account_name);
-                self.refresh_window(&window_id);
+                self.invalidate_account_caches(&account_name);
+                if self.select_account(&window_id, &account_name).is_err() {
+                    self.select_provider(&window_id, &provider_type);
+                }
 
                 if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
                     {
@@ -1950,18 +2281,20 @@ impl FileManagerEngine {
         (acct, path)
     }
 
-    fn get_cached_dir_entries(
+    fn get_cached_dir_with_meta(
         &self,
         provider_type: &str,
         account_name: &str,
         dir_path: &str,
-    ) -> Option<Vec<FileEntry>> {
+    ) -> Option<(Vec<FileEntry>, bool, i64)> {
         let key = Self::normalize_cache_key(provider_type, account_name, dir_path);
         if key.0.is_empty() {
             return None;
         }
+        let now = HistoryDb::now_ms();
         if let Some(hit) = self.dir_cache.read().get(&key) {
-            return Some(hit.entries.clone());
+            let age_ms = now.saturating_sub(hit.updated_at_ms).max(0);
+            return Some((hit.entries.clone(), true, age_ms));
         }
         if let Some((entries_json, updated_at_ms)) = self.db.load_dir_cache(&key.0, &key.1) {
             if let Ok(entries) = serde_json::from_str::<Vec<FileEntry>>(&entries_json) {
@@ -1982,7 +2315,8 @@ impl FileManagerEngine {
                         updated_at_ms,
                     },
                 );
-                return Some(entries);
+                let age_ms = now.saturating_sub(updated_at_ms).max(0);
+                return Some((entries, false, age_ms));
             }
         }
         None
@@ -2043,6 +2377,7 @@ impl FileManagerEngine {
         }
         self.dir_cache.write().retain(|(k_acct, _), _| k_acct != acct);
         self.quota_cache.write().remove(acct);
+        self.rate_limit_until_ms.write().remove(acct);
         let _ = self.db.invalidate_account_dir_cache(acct);
     }
 
@@ -2050,7 +2385,7 @@ impl FileManagerEngine {
         &self,
         win: &mut FileWindowState,
         prefs: &FmPrefs,
-    ) -> bool {
+    ) -> CacheApplyResult {
         let remote_target = if win.provider_type == LOCAL_PROVIDER_ID {
             LOCAL_ACCOUNT_NAME
         } else {
@@ -2061,19 +2396,94 @@ impl FileManagerEngine {
                 win.quota = cq.quota.clone();
             }
         }
-        if let Some(cached) =
-            self.get_cached_dir_entries(&win.provider_type, &win.account_name, &win.current_path)
+        if let Some((cached, from_ram, age_ms)) =
+            self.get_cached_dir_with_meta(&win.provider_type, &win.account_name, &win.current_path)
         {
             win.entries = apply_sort_and_filter(&cached, prefs, &win.search_query);
             win.raw_entries = cached;
+            win.clear_error();
+            let is_fresh = from_ram && age_ms < DIR_CACHE_FRESH_TTL_MS;
             win.is_loading = false;
-            win.is_revalidating = true;
-            win.error_message.clear();
-            true
+            win.is_revalidating = !is_fresh;
+            if is_fresh {
+                CacheApplyResult::Fresh
+            } else {
+                CacheApplyResult::Stale
+            }
         } else {
             win.is_loading = true;
             win.is_revalidating = false;
-            false
+            CacheApplyResult::Miss
+        }
+    }
+
+    fn is_window_gen_current(&self, window_id: &str, expected_gen: u64) -> bool {
+        self.state
+            .read()
+            .windows
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .map(|w| w.load_gen == expected_gen)
+            .unwrap_or(false)
+    }
+
+    async fn execute_list_with_backoff(
+        self: &Arc<Self>,
+        window_id: &str,
+        expected_gen: u64,
+        provider_type: &str,
+        remote_target: &str,
+        current_path: &str,
+        search_query: &str,
+    ) -> Result<Vec<FileEntry>, String> {
+        let backoff_bases_ms = [600u64, 1400u64];
+        let mut attempt: usize = 0;
+
+        loop {
+            let res = if search_query.trim().is_empty() {
+                rclone_bridge::list_dir_for_provider(
+                    remote_target,
+                    Some(provider_type),
+                    current_path,
+                )
+                .await
+            } else {
+                rclone_bridge::search_remote_for_provider(
+                    remote_target,
+                    Some(provider_type),
+                    current_path,
+                    search_query,
+                )
+                .await
+            };
+
+            match res {
+                Ok(entries) => return Ok(entries),
+                Err(err) => {
+                    if provider_type != LOCAL_PROVIDER_ID
+                        && attempt < backoff_bases_ms.len()
+                        && is_rate_limit_error_text(&err)
+                        && self.is_window_gen_current(window_id, expected_gen)
+                    {
+                        let jitter = (HistoryDb::now_ms().unsigned_abs() % 220) + 40;
+                        let delay_ms = backoff_bases_ms[attempt].saturating_add(jitter);
+                        log::info!(
+                            "PutAirRclone: rate_limit_retry attempt={} delay_ms={} remote={} path={}",
+                            attempt + 1,
+                            delay_ms,
+                            remote_target,
+                            current_path
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if !self.is_window_gen_current(window_id, expected_gen) {
+                            return Err(err);
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -2086,6 +2496,13 @@ impl FileManagerEngine {
         force_refresh: bool,
     ) {
         let now = HistoryDb::now_ms();
+        if provider_type != LOCAL_PROVIDER_ID {
+            if let Some(&cooldown_until) = self.rate_limit_until_ms.read().get(remote_target) {
+                if now < cooldown_until {
+                    return;
+                }
+            }
+        }
         let cached_opt = self.quota_cache.read().get(remote_target).cloned();
         if let Some(cq) = cached_opt {
             let is_fresh = now.saturating_sub(cq.updated_at_ms) < QUOTA_CACHE_TTL_MS;
@@ -2124,32 +2541,41 @@ impl FileManagerEngine {
             )
             .await;
 
-            if let Ok(Ok(q)) = quota_res {
-                eng.quota_cache.write().insert(
-                    target.clone(),
-                    CachedQuota {
-                        quota: q.clone(),
-                        updated_at_ms: HistoryDb::now_ms(),
-                    },
-                );
-                let mut changed = false;
-                {
-                    let mut st = eng.state.write();
-                    if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
-                        let win_remote = if win.provider_type == LOCAL_PROVIDER_ID {
-                            LOCAL_ACCOUNT_NAME
-                        } else {
-                            win.account_name.as_str()
-                        };
-                        if win_remote == target {
-                            win.quota = q;
-                            changed = true;
+            match quota_res {
+                Ok(Ok(q)) => {
+                    eng.quota_cache.write().insert(
+                        target.clone(),
+                        CachedQuota {
+                            quota: q.clone(),
+                            updated_at_ms: HistoryDb::now_ms(),
+                        },
+                    );
+                    let mut changed = false;
+                    {
+                        let mut st = eng.state.write();
+                        if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
+                            let win_remote = if win.provider_type == LOCAL_PROVIDER_ID {
+                                LOCAL_ACCOUNT_NAME
+                            } else {
+                                win.account_name.as_str()
+                            };
+                            if win_remote == target {
+                                win.quota = q;
+                                changed = true;
+                            }
                         }
                     }
+                    if changed {
+                        eng.emit_fm_state_event("quota_updated");
+                    }
                 }
-                if changed {
-                    eng.emit_fm_state_event("quota_updated");
+                Ok(Err(err_msg)) if ptype != LOCAL_PROVIDER_ID && is_rate_limit_error_text(&err_msg) => {
+                    eng.rate_limit_until_ms.write().insert(
+                        target,
+                        HistoryDb::now_ms() + QUOTA_RATE_LIMIT_COOLDOWN_MS,
+                    );
                 }
+                _ => {}
             }
         });
     }
@@ -2157,9 +2583,10 @@ impl FileManagerEngine {
     pub fn navigate_to(self: &Arc<Self>, window_id: &str, path: &str) {
         let wid = self.resolve_window_id(window_id);
         let next_path = path.trim().to_string();
-        {
+        let should_refresh = {
             let mut st = self.state.write();
             let prefs_snap = st.prefs.clone();
+            let mut cache_res = CacheApplyResult::Miss;
             if let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) {
                 if win.current_path != next_path {
                     win.back_stack.push(win.current_path.clone());
@@ -2170,20 +2597,24 @@ impl FileManagerEngine {
                     win.current_path = next_path;
                 }
                 win.search_query.clear();
-                win.error_message.clear();
-                if !self.apply_cached_dir_to_window_locked(win, &prefs_snap) {
+                win.clear_error();
+                cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+                if cache_res == CacheApplyResult::Miss {
                     win.raw_entries.clear();
                     win.entries.clear();
                 }
             }
-        }
+            cache_res != CacheApplyResult::Fresh
+        };
         self.persist_windows_locked_safe();
         self.emit_fm_state_event("navigated");
 
-        let eng = Arc::clone(self);
-        self.runtime.spawn(async move {
-            eng.refresh_window_with_options_async(&wid, false).await;
-        });
+        if should_refresh {
+            let eng = Arc::clone(self);
+            self.runtime.spawn(async move {
+                eng.refresh_window_with_options_async(&wid, false).await;
+            });
+        }
     }
 
     pub fn navigate_up(self: &Arc<Self>, window_id: &str) -> bool {
@@ -2206,7 +2637,7 @@ impl FileManagerEngine {
 
     pub fn navigate_back(self: &Arc<Self>, window_id: &str) -> bool {
         let wid = self.resolve_window_id(window_id);
-        let moved = {
+        let (moved, should_refresh) = {
             let mut st = self.state.write();
             let prefs_snap = st.prefs.clone();
             let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) else {
@@ -2218,27 +2649,30 @@ impl FileManagerEngine {
             win.forward_stack.push(win.current_path.clone());
             win.current_path = prev;
             win.search_query.clear();
-            win.error_message.clear();
-            if !self.apply_cached_dir_to_window_locked(win, &prefs_snap) {
+            win.clear_error();
+            let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+            if cache_res == CacheApplyResult::Miss {
                 win.raw_entries.clear();
                 win.entries.clear();
             }
-            true
+            (true, cache_res != CacheApplyResult::Fresh)
         };
         if moved {
             self.persist_windows_locked_safe();
             self.emit_fm_state_event("navigated_back");
-            let eng = Arc::clone(self);
-            self.runtime.spawn(async move {
-                eng.refresh_window_with_options_async(&wid, false).await;
-            });
+            if should_refresh {
+                let eng = Arc::clone(self);
+                self.runtime.spawn(async move {
+                    eng.refresh_window_with_options_async(&wid, false).await;
+                });
+            }
         }
         moved
     }
 
     pub fn navigate_forward(self: &Arc<Self>, window_id: &str) -> bool {
         let wid = self.resolve_window_id(window_id);
-        let moved = {
+        let (moved, should_refresh) = {
             let mut st = self.state.write();
             let prefs_snap = st.prefs.clone();
             let Some(win) = st.windows.iter_mut().find(|w| w.window_id == wid) else {
@@ -2250,20 +2684,23 @@ impl FileManagerEngine {
             win.back_stack.push(win.current_path.clone());
             win.current_path = next;
             win.search_query.clear();
-            win.error_message.clear();
-            if !self.apply_cached_dir_to_window_locked(win, &prefs_snap) {
+            win.clear_error();
+            let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+            if cache_res == CacheApplyResult::Miss {
                 win.raw_entries.clear();
                 win.entries.clear();
             }
-            true
+            (true, cache_res != CacheApplyResult::Fresh)
         };
         if moved {
             self.persist_windows_locked_safe();
             self.emit_fm_state_event("navigated_forward");
-            let eng = Arc::clone(self);
-            self.runtime.spawn(async move {
-                eng.refresh_window_with_options_async(&wid, false).await;
-            });
+            if should_refresh {
+                let eng = Arc::clone(self);
+                self.runtime.spawn(async move {
+                    eng.refresh_window_with_options_async(&wid, false).await;
+                });
+            }
         }
         moved
     }
@@ -2277,7 +2714,7 @@ impl FileManagerEngine {
                     // Preserve currently visible entries (never flash blank on manual refresh)
                     win.is_loading = true;
                     win.is_revalidating = false;
-                    win.error_message.clear();
+                    win.clear_error();
                 }
             }
         }
@@ -2313,18 +2750,18 @@ impl FileManagerEngine {
             }
             win.load_gen = win.load_gen.saturating_add(1);
             let gen = win.load_gen;
-            win.error_message.clear();
+            win.clear_error();
 
             if force_bypass_cache {
                 // Keep existing visible entries while explicitly refreshing
                 win.is_loading = true;
                 win.is_revalidating = false;
             } else if win.search_query.trim().is_empty() {
-                if win.raw_entries.is_empty() {
-                    self.apply_cached_dir_to_window_locked(win, &prefs_snap);
-                } else {
-                    win.is_loading = false;
-                    win.is_revalidating = true;
+                let cache_res = self.apply_cached_dir_to_window_locked(win, &prefs_snap);
+                if cache_res == CacheApplyResult::Fresh {
+                    win.load_seq = win.load_seq.saturating_add(1);
+                    bump_state_version();
+                    return;
                 }
             } else {
                 win.is_loading = true;
@@ -2355,51 +2792,130 @@ impl FileManagerEngine {
             account_name.clone()
         };
 
-        // Decoupled fire-and-forget quota fetch with 5-minute TTL cache (never blocks dir listing)
-        self.spawn_quota_refresh_if_needed(
-            window_id,
-            &provider_type,
-            &remote_target,
-            &current_path,
-            force_bypass_cache,
-        );
+        // Coalesce concurrent listings for the same (account, path) onto a single rclone RPC
+        let list_res = if search_query.trim().is_empty() {
+            enum CoalesceSlot {
+                Leader(
+                    tokio::sync::watch::Sender<Option<InFlightListResult>>,
+                    InFlightListCleanup,
+                ),
+                Follower(InFlightListRx),
+            }
 
-        let list_res = match tokio::time::timeout(
-            Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
-            async {
-                if search_query.trim().is_empty() {
-                    rclone_bridge::list_dir_for_provider(
-                        &remote_target,
-                        Some(&provider_type),
-                        &current_path,
-                    )
-                    .await
+            let cache_key = Self::normalize_cache_key(&provider_type, &account_name, &current_path);
+            let slot = {
+                let mut inflight = self.in_flight_lists.write();
+                if let Some(rx) = inflight.get(&cache_key) {
+                    CoalesceSlot::Follower(rx.clone())
                 } else {
-                    rclone_bridge::search_remote_for_provider(
-                        &remote_target,
-                        Some(&provider_type),
-                        &current_path,
-                        &search_query,
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    inflight.insert(cache_key.clone(), rx);
+                    CoalesceSlot::Leader(
+                        tx,
+                        InFlightListCleanup {
+                            map: Arc::clone(&self.in_flight_lists),
+                            key: cache_key,
+                        },
+                    )
+                }
+            };
+
+            match slot {
+                CoalesceSlot::Leader(tx, _cleanup) => {
+                    let res = match tokio::time::timeout(
+                        Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                        self.execute_list_with_backoff(
+                            window_id,
+                            expected_gen,
+                            &provider_type,
+                            &remote_target,
+                            &current_path,
+                            &search_query,
+                        ),
                     )
                     .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(
+                            "Directory load timed out after 30s. Pull down to retry.".to_string(),
+                        ),
+                    };
+                    let _ = tx.send(Some(res.clone()));
+                    res
                 }
-            },
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                Err("Directory load timed out after 30s. Pull down to retry.".to_string())
+                CoalesceSlot::Follower(mut rx) => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                        rx.wait_for(|opt| opt.is_some()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(val)) => val
+                            .clone()
+                            .unwrap_or_else(|| Err("Coalesced directory load failed.".to_string())),
+                        Ok(Err(_)) => Err("Coalesced directory load cancelled.".to_string()),
+                        Err(_) => Err(
+                            "Directory load timed out after 30s. Pull down to retry.".to_string(),
+                        ),
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
+                self.execute_list_with_backoff(
+                    window_id,
+                    expected_gen,
+                    &provider_type,
+                    &remote_target,
+                    &current_path,
+                    &search_query,
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    Err("Directory load timed out after 30s. Pull down to retry.".to_string())
+                }
             }
         };
 
+        self.finish_refresh_window(
+            window_id,
+            expected_gen,
+            &provider_type,
+            &account_name,
+            &remote_target,
+            &current_path,
+            &search_query,
+            list_res,
+            &mut guard,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_refresh_window(
+        self: &Arc<Self>,
+        window_id: &str,
+        expected_gen: u64,
+        provider_type: &str,
+        account_name: &str,
+        remote_target: &str,
+        current_path: &str,
+        search_query: &str,
+        list_res: Result<Vec<FileEntry>, String>,
+        guard: &mut LoadingGuard,
+    ) {
         let cloud_rpc_succeeded = provider_type != LOCAL_PROVIDER_ID && list_res.is_ok();
         if let Ok(ref raw) = list_res {
             if search_query.trim().is_empty() {
-                self.store_dir_cache(&provider_type, &account_name, &current_path, raw);
+                self.store_dir_cache(provider_type, account_name, current_path, raw);
             }
         }
 
+        let mut hit_rate_limit = false;
         {
             let mut st = self.state.write();
             let prefs = st.prefs.clone();
@@ -2417,18 +2933,48 @@ impl FileManagerEngine {
                             win.entries =
                                 apply_sort_and_filter(&raw, &prefs, &win.search_query);
                             win.raw_entries = raw;
-                            win.error_message.clear();
+                            win.clear_error();
                         }
                         Err(e) => {
-                            win.error_message = e;
+                            let classified = classify_fm_error(provider_type, &e);
+                            hit_rate_limit = classified.is_rate_limit;
+                            log::warn!(
+                                "PutAirRclone: list_error code={} provider={} account={} raw={}",
+                                classified.code,
+                                provider_type,
+                                account_name,
+                                e
+                            );
+                            win.error_code = classified.code;
+                            win.error_message = classified.message;
+                            win.error_can_configure_client_id =
+                                classified.can_configure_client_id;
                         }
                     }
                 }
             }
         }
 
+        if hit_rate_limit && provider_type != LOCAL_PROVIDER_ID {
+            self.rate_limit_until_ms.write().insert(
+                remote_target.to_string(),
+                HistoryDb::now_ms() + QUOTA_RATE_LIMIT_COOLDOWN_MS,
+            );
+        }
+
         guard.committed = true;
         self.emit_fm_state_event("entries_loaded");
+
+        // De-conflicted quota refresh: only fetch after directory listing succeeds and not in cooldown
+        if !hit_rate_limit {
+            self.spawn_quota_refresh_if_needed(
+                window_id,
+                provider_type,
+                remote_target,
+                current_path,
+                false,
+            );
+        }
 
         // Persist refreshed OAuth2 access/refresh tokens (Google Drive, OneDrive, Dropbox, etc.)
         // asynchronously whenever rclone's live config changed after a successful cloud RPC.

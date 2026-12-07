@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.SettingsApplications
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewModule
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -389,9 +390,28 @@ fun FileManagerScreen(
                     )
                 }
 
-                val errMsg = uiState.activeWindow?.errorMessage.orEmpty()
-                if (errMsg.isNotBlank()) {
-                    FmInlineErrorBanner(message = errMsg)
+                val activeWin = uiState.activeWindow
+                val errMsg = activeWin?.errorMessage.orEmpty()
+                val showErrorBanner = errMsg.isNotBlank() &&
+                    uiState.activeErrorKey.isNotBlank() &&
+                    uiState.dismissedErrorKey != uiState.activeErrorKey
+                if (showErrorBanner && activeWin != null) {
+                    FmInlineErrorBanner(
+                        message = errMsg,
+                        errorCode = activeWin.errorCode,
+                        canConfigureClientId = activeWin.errorCanConfigureClientId,
+                        onRetry = { controller.refresh(showSpinner = true) },
+                        onConfigureClientId = {
+                            controller.openOverlay(
+                                FmOverlayState.OAuthClientConfig(
+                                    accountName = activeWin.accountName,
+                                    providerId = activeWin.providerType,
+                                    providerDisplayName = uiState.activeProviderName
+                                )
+                            )
+                        },
+                        onDismiss = controller::dismissErrorBanner
+                    )
                 }
 
                 Box(
@@ -1098,21 +1118,124 @@ private fun FmLocalAccessBanner(onGrantClick: () -> Unit) {
 }
 
 @Composable
-private fun FmInlineErrorBanner(message: String) {
+private fun FmInlineErrorBanner(
+    message: String,
+    errorCode: String,
+    canConfigureClientId: Boolean,
+    onRetry: () -> Unit,
+    onConfigureClientId: () -> Unit,
+    onDismiss: () -> Unit
+) {
     val colors = MaterialTheme.colorScheme
-    Box(
+    val isRateLimit = errorCode == "rate_limit"
+    val containerColor = if (isRateLimit) colors.secondaryContainer else colors.errorContainer
+    val contentColor = if (isRateLimit) colors.onSecondaryContainer else colors.onErrorContainer
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.errorContainer)
-            .padding(10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(containerColor)
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+            .testTag("fm_inline_error_banner"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onErrorContainer
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (isRateLimit) Icons.Rounded.WarningAmber else Icons.Rounded.CloudOff,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(28.dp)
+                    .testTag("fm_error_banner_dismiss")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss error",
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 26.dp, end = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(contentColor.copy(alpha = 0.14f))
+                    .clickable(onClick = onRetry)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("fm_error_banner_retry"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Retry",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor,
+                    maxLines = 1
+                )
+            }
+
+            if (canConfigureClientId) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.primary)
+                        .clickable(onClick = onConfigureClientId)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("fm_error_banner_client_id"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SettingsApplications,
+                        contentDescription = null,
+                        tint = colors.onPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Use Own Client ID",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1754,6 +1877,25 @@ private fun FmOverlaysHost(
                     }
                 } else {
                     null
+                },
+                onDismiss = controller::closeOverlay
+            )
+        }
+
+        is FmOverlayState.OAuthClientConfig -> {
+            FmOAuthClientConfigOverlay(
+                accountName = ov.accountName,
+                providerId = ov.providerId,
+                providerDisplayName = ov.providerDisplayName,
+                onSaveAndReconnect = { cid, csec ->
+                    controller.updateOAuthClient(
+                        context = context,
+                        accountName = ov.accountName,
+                        providerType = ov.providerId,
+                        providerDisplayName = ov.providerDisplayName,
+                        clientId = cid,
+                        clientSecret = csec
+                    )
                 },
                 onDismiss = controller::closeOverlay
             )

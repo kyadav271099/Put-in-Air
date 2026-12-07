@@ -175,7 +175,9 @@ data class FmWindowUi(
     val isRevalidating: Boolean = false,
     val loadSeq: Long = 0L,
     val needsAccountSetup: Boolean,
-    val errorMessage: String
+    val errorMessage: String,
+    val errorCode: String = "",
+    val errorCanConfigureClientId: Boolean = false
 )
 
 @Immutable
@@ -399,6 +401,13 @@ sealed interface FmOverlayState {
 
     @Immutable
     data class Properties(val entry: FmFileEntryUi) : FmOverlayState
+
+    @Immutable
+    data class OAuthClientConfig(
+        val accountName: String,
+        val providerId: String,
+        val providerDisplayName: String
+    ) : FmOverlayState
 }
 
 @Immutable
@@ -447,10 +456,15 @@ data class FmScreenUiState(
     val confirmDialog: FmConfirmDialogState = FmConfirmDialogState.None,
     val isRefreshing: Boolean = false,
     val refreshTargetSeq: Long = -1L,
+    val dismissedErrorKey: String = "",
     val message: FmTransientMessage? = null
 ) {
     val activeWindow: FmWindowUi? get() = snapshot.activeWindow
     val activeWindowId: String get() = activeWindow?.windowId ?: snapshot.activeWindowId
+    val activeErrorKey: String
+        get() = activeWindow?.takeIf { it.errorMessage.isNotBlank() }?.let { win ->
+            "${win.windowId}:${win.loadSeq}:${win.errorCode}:${win.errorMessage}"
+        }.orEmpty()
     val activeProviderType: String
         get() = activeWindow?.providerType
             ?: snapshot.activeProviderId.ifBlank { snapshot.prefs.lastProviderType }
@@ -568,6 +582,71 @@ class FileManagerController(
             }
             val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
             applyOAuthStatus(context, parsed)
+        }
+    }
+
+    /**
+     * Patches an existing cloud account with the user's own OAuth `client_id`/`client_secret`,
+     * persists the credentials in Rust SQLite WAL, and launches seamless in-app re-authorization
+     * without removing the existing account if cancelled.
+     */
+    fun updateOAuthClient(
+        context: Context,
+        accountName: String,
+        providerType: String,
+        providerDisplayName: String,
+        clientId: String,
+        clientSecret: String
+    ) {
+        val winId = _uiState.value.activeWindowId
+        val cleanAcct = accountName.trim()
+        val cleanCid = clientId.trim()
+        val cleanCsec = clientSecret.trim()
+        if (cleanAcct.isBlank() || cleanCid.isBlank()) {
+            showMessage("Enter a valid Client ID to continue")
+            return
+        }
+        _uiState.update {
+            it.copy(
+                overlay = FmOverlayState.None,
+                dismissedErrorKey = "",
+                oauthActive = true,
+                oauthStatus = "starting",
+                oauthBusy = true,
+                oauthStatusMessage = "Updating Client ID & reconnecting…",
+                lastOpenedAuthUrlSeq = 0L,
+                activeOAuthAccountName = cleanAcct,
+                activeOAuthProviderId = providerType,
+                activeOAuthDisplayName = providerDisplayName.ifBlank { providerType },
+                activeOAuthSubProvider = "",
+                activeOAuthBrowser = null,
+                pendingOAuthStep = null,
+                oauthErrorNotice = null
+            )
+        }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.fmUpdateOAuthClient(
+                    windowId = winId,
+                    accountName = cleanAcct,
+                    providerType = providerType,
+                    clientId = cleanCid,
+                    clientSecret = cleanCsec
+                )
+            }
+            val parsed = withContext(Dispatchers.Default) { parseFmOAuthStatus(raw) }
+            applyOAuthStatus(context, parsed)
+        }
+    }
+
+    fun dismissErrorBanner() {
+        _uiState.update { current ->
+            val key = current.activeErrorKey
+            if (key.isBlank() || current.dismissedErrorKey == key) {
+                current
+            } else {
+                current.copy(dismissedErrorKey = key)
+            }
         }
     }
 
@@ -750,9 +829,8 @@ class FileManagerController(
                 } else {
                     showMessage("Cloud account connected")
                 }
-                if (winId.isNotBlank() && resolvedProvider.isNotBlank() && resolvedAccount.isNotBlank()) {
+                if (winId.isNotBlank() && resolvedAccount.isNotBlank()) {
                     dispatchSnapshot {
-                        NativeBridge.fmSelectProvider(winId, resolvedProvider)
                         NativeBridge.fmSelectAccount(winId, resolvedAccount)
                     }
                 } else {
@@ -910,7 +988,13 @@ class FileManagerController(
         if (winId.isBlank()) return
         if (showSpinner) {
             val baseSeq = cur.activeWindow?.loadSeq ?: 0L
-            _uiState.update { it.copy(isRefreshing = true, refreshTargetSeq = baseSeq) }
+            _uiState.update {
+                it.copy(
+                    isRefreshing = true,
+                    refreshTargetSeq = baseSeq,
+                    dismissedErrorKey = ""
+                )
+            }
             refreshFailsafeJob?.cancel()
             refreshFailsafeJob = scope.launch {
                 delay(15_000L)
@@ -923,6 +1007,8 @@ class FileManagerController(
                 }
                 hydrateFromNative()
             }
+        } else {
+            _uiState.update { it.copy(dismissedErrorKey = "") }
         }
         dispatchSnapshot(clearRefreshing = false) { NativeBridge.fmRefresh(winId) }
     }
@@ -1897,7 +1983,9 @@ private fun parseWindowsArray(arr: JSONArray?): StableList<FmWindowUi> {
                 isRevalidating = obj.optBoolean("isRevalidating", false),
                 loadSeq = obj.optLong("loadSeq", 0L),
                 needsAccountSetup = obj.optBoolean("needsAccountSetup", false),
-                errorMessage = obj.optString("errorMessage", "")
+                errorMessage = obj.optString("errorMessage", ""),
+                errorCode = obj.optString("errorCode", ""),
+                errorCanConfigureClientId = obj.optBoolean("errorCanConfigureClientId", false)
             )
         )
     }

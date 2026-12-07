@@ -321,16 +321,17 @@ fn apply_fast_rclone_options() {
             "main": {
                 "ConnectTimeout": 10_000_000_000i64,
                 "Timeout": 30_000_000_000i64,
-                "LowLevelRetries": 3,
-                "Retries": 2,
-                "Checkers": 8,
+                "LowLevelRetries": 10,
+                "Retries": 3,
+                "RetriesSleep": 500_000_000i64,
+                "Checkers": 6,
                 "Transfers": 4,
                 "BufferSize": 16_777_216i64,
                 "UseMmap": true
             }
         }),
     ) {
-        Ok(_) => log::info!("PutAirRclone: applied high-speed global rclone options"),
+        Ok(_) => log::info!("PutAirRclone: applied rate-limit-resilient global rclone options"),
         Err(e) => log::warn!("PutAirRclone: options/set tuning skipped: {}", e),
     }
 }
@@ -630,16 +631,24 @@ fn prepare_remote_params(
         }
     }
 
-    // Google Drive defaults to 100 items per page; set list_chunk=1000 (API max) for 10x faster listings
+    // Google Drive defaults to 100 items per page and aggressive pacing; configure
+    // list_chunk=1000 (API max) + pacer_min_sleep=100ms + pacer_burst=200 so each folder
+    // uses 1 single API call and paces smoothly under shared client_id quota.
     if rclone_type == "drive" {
         if let Some(map) = params_val.as_object_mut() {
-            let missing_chunk = map
-                .get("list_chunk")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            if missing_chunk {
-                map.insert("list_chunk".to_string(), Value::String("1000".to_string()));
+            for (k, default_v) in [
+                ("list_chunk", "1000"),
+                ("pacer_min_sleep", "100ms"),
+                ("pacer_burst", "200"),
+            ] {
+                let missing = map
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if missing {
+                    map.insert(k.to_string(), Value::String(default_v.to_string()));
+                }
             }
         }
     }
@@ -909,6 +918,40 @@ pub async fn config_update_oauth(
     )
     .await?;
     Ok(parse_config_step_response(&resp))
+}
+
+/// Starts a non-interactive `config/update` with updated OAuth parameters (e.g. custom
+/// `client_id` / `client_secret` + cleared token) so rclone updates the existing remote
+/// in place and enters the loopback OAuth re-authorization state machine when required.
+pub async fn config_update_oauth_params(
+    account_name: &str,
+    provider_type: &str,
+    params_json: &str,
+) -> Result<(String, String, ConfigStepResult), String> {
+    let trimmed_name = account_name.trim();
+    if trimmed_name.is_empty() || is_local_remote(trimmed_name) {
+        return Err("Valid cloud account name is required".to_string());
+    }
+    let (rclone_type, sub_provider, mut params_val) =
+        prepare_remote_params(provider_type, params_json)?;
+    if let Some(map) = params_val.as_object_mut() {
+        map.insert("config_is_local".to_string(), Value::String("true".to_string()));
+        // Clear old token bound to previous client_id so Google/OAuth mints a clean token
+        map.insert("token".to_string(), Value::String(String::new()));
+    }
+    let resp = rpc(
+        "config/update",
+        json!({
+            "name": trimmed_name,
+            "parameters": params_val,
+            "opt": {
+                "obscure": true,
+                "nonInteractive": true
+            }
+        }),
+    )
+    .await?;
+    Ok((rclone_type, sub_provider, parse_config_step_response(&resp)))
 }
 
 /// Checks whether a remote in rclone's live config currently holds a non-empty OAuth `token`.
@@ -1499,7 +1542,10 @@ fn format_rclone_list_fs(remote: &str, provider_type: Option<&str>) -> String {
         })
         .unwrap_or(false);
     if is_drive && !trimmed.is_empty() && !trimmed.contains(',') && !trimmed.contains(':') {
-        format!("{},list_chunk=1000:", trimmed)
+        format!(
+            "{},list_chunk=1000,pacer_min_sleep=100ms,pacer_burst=200:",
+            trimmed
+        )
     } else {
         format_rclone_fs(remote)
     }

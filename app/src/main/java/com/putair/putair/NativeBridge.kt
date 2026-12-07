@@ -399,6 +399,13 @@ object NativeBridge {
     private external fun putair_fm_get_oauth_status_json(): String
     private external fun putair_fm_continue_oauth_step(result: String): String
     private external fun putair_fm_cancel_oauth_login(): Boolean
+    private external fun putair_fm_update_oauth_client(
+        windowId: String,
+        accountName: String,
+        providerType: String,
+        clientId: String,
+        clientSecret: String
+    ): String
 
     private external fun putair_shutdown()
 
@@ -2002,6 +2009,23 @@ object NativeBridge {
     fun fmCancelOAuthLogin(): Boolean {
         if (!isNativeLoaded) return false
         return runCatching { putair_fm_cancel_oauth_login() }.getOrDefault(false)
+    }
+
+    fun fmUpdateOAuthClient(
+        windowId: String,
+        accountName: String,
+        providerType: String,
+        clientId: String,
+        clientSecret: String
+    ): String {
+        if (!isNativeLoaded) {
+            return "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native library not loaded\",\"nextState\":\"\",\"nextOption\":null}"
+        }
+        return runCatching {
+            putair_fm_update_oauth_client(windowId, accountName, providerType, clientId, clientSecret)
+        }.getOrDefault(
+            "{\"ok\":false,\"status\":\"error\",\"accountName\":\"\",\"providerType\":\"\",\"authUrl\":\"\",\"authUrlSeq\":0,\"error\":\"Native call failed\",\"nextState\":\"\",\"nextOption\":null}"
+        )
     }
 
     fun shutdown() {

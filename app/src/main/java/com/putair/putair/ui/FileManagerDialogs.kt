@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewModule
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -72,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,10 +88,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.putair.putair.NativeBridge
 import com.putair.putair.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val InWindowSheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 private val InWindowChipShape = RoundedCornerShape(12.dp)
@@ -1495,6 +1503,189 @@ private fun FmTransferRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+/**
+ * In-window quick-patch sheet for setting a user's own OAuth Client ID & Client Secret
+ * on an existing cloud account (e.g., Google Drive) to bypass shared rate limits.
+ * Pre-fills any previously persisted credentials from Rust SQLite WAL on `Dispatchers.IO`.
+ */
+@Composable
+fun FmOAuthClientConfigOverlay(
+    accountName: String,
+    providerId: String,
+    providerDisplayName: String,
+    onSaveAndReconnect: (clientId: String, clientSecret: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    var clientId by remember(providerId, accountName) { mutableStateOf("") }
+    var clientSecret by remember(providerId, accountName) { mutableStateOf("") }
+    var showSecret by remember { mutableStateOf(false) }
+    var loadingSaved by remember(providerId) { mutableStateOf(true) }
+
+    LaunchedEffect(providerId) {
+        loadingSaved = true
+        val saved = withContext(Dispatchers.IO) {
+            val raw = NativeBridge.fmGetProviderSchemaJson(providerId, "")
+            parseFmProviderSchema(raw)
+        }
+        if (saved != null) {
+            if (clientId.isBlank() && saved.savedClientId.isNotBlank()) {
+                clientId = saved.savedClientId
+            }
+            if (clientSecret.isBlank() && saved.savedClientSecret.isNotBlank()) {
+                clientSecret = saved.savedClientSecret
+            }
+        }
+        loadingSaved = false
+    }
+
+    FmInWindowSheetContainer(
+        onDismiss = onDismiss,
+        testTag = "fm_oauth_client_config_sheet"
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(colors.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SettingsApplications,
+                        contentDescription = null,
+                        tint = colors.onPrimaryContainer,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Use Own $providerDisplayName Client ID",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Account: $accountName",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("fm_oauth_client_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close"
+                    )
+                }
+            }
+
+            Text(
+                text = "Adding your own Google Cloud OAuth Desktop Client ID avoids shared API rate limits and is saved permanently for future accounts.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant
+            )
+
+            if (loadingSaved) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                )
+            }
+
+            OutlinedTextField(
+                value = clientId,
+                onValueChange = { clientId = it },
+                label = { Text("OAuth Client ID") },
+                placeholder = { Text("1234567890-xxxx.apps.googleusercontent.com") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fm_oauth_client_id_input")
+            )
+
+            OutlinedTextField(
+                value = clientSecret,
+                onValueChange = { clientSecret = it },
+                label = { Text("OAuth Client Secret (Optional)") },
+                placeholder = { Text("GOCSPX-...") },
+                singleLine = true,
+                visualTransformation = if (showSecret) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) {
+                                Icons.Rounded.VisibilityOff
+                            } else {
+                                Icons.Rounded.Visibility
+                            },
+                            contentDescription = if (showSecret) "Hide secret" else "Show secret"
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fm_oauth_client_secret_input")
+            )
+
+            Text(
+                text = "Create a Desktop App OAuth client in Google Cloud Console (Drive API enabled). Your existing account stays intact if you cancel.",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("fm_oauth_client_cancel_button")
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        onSaveAndReconnect(clientId.trim(), clientSecret.trim())
+                    },
+                    enabled = clientId.trim().isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("fm_oauth_client_save_button")
+                ) {
+                    Text("Save & Reconnect")
+                }
+            }
         }
     }
 }

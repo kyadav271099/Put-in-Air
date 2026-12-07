@@ -279,6 +279,13 @@ char* putair_fm_start_oauth_login(
 char* putair_fm_get_oauth_status_json(void);
 char* putair_fm_continue_oauth_step(const char* result);
 bool putair_fm_cancel_oauth_login(void);
+char* putair_fm_update_oauth_client(
+    const char* window_id,
+    const char* account_name,
+    const char* provider_type,
+    const char* client_id,
+    const char* client_secret
+);
 
 void putair_free_string(char* ptr);
 void putair_shutdown(void);

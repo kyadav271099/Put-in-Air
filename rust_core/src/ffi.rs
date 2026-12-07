@@ -1532,6 +1532,39 @@ pub unsafe extern "C" fn putair_fm_cancel_oauth_login() -> bool {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn putair_fm_update_oauth_client(
+    window_id: *const c_char,
+    account_name: *const c_char,
+    provider_type: *const c_char,
+    client_id: *const c_char,
+    client_secret: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(core) = PutAirCore::get() else {
+            return string_to_cstr(
+                r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"Core not initialized","nextState":"","nextOption":null}"#
+                    .to_string(),
+            );
+        };
+        let wid = cstr_to_string(window_id);
+        let acct = cstr_to_string(account_name);
+        let ptype = cstr_to_string(provider_type);
+        let cid = cstr_to_string(client_id);
+        let csec = cstr_to_string(client_secret);
+        let out = core
+            .file_manager
+            .update_remote_oauth_client(&wid, &acct, &ptype, &cid, &csec);
+        string_to_cstr(out.to_string())
+    })
+    .unwrap_or_else(|_| {
+        string_to_cstr(
+            r#"{"ok":false,"status":"error","accountName":"","providerType":"","authUrl":"","authUrlSeq":0,"error":"panic in putair_fm_update_oauth_client","nextState":"","nextOption":null}"#
+                .to_string(),
+        )
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn putair_free_string(ptr_in: *mut c_char) {
     let _ = catch_unwind(|| {
         if !ptr_in.is_null() {
