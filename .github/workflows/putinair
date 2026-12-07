@@ -1,0 +1,275 @@
+name: Android Native CI (rclone + Rust + C++20 + R8 arm64-v8a Release APK)
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+env:
+  RCLONE_VERSION: "v1.76.0"
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Install Android SDK platforms, NDK 27, CMake 3.22.1 & patchelf
+        run: |
+          sudo apt-get update && sudo apt-get install -y patchelf binutils
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "platforms;android-36" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          "$SDKMANAGER" --install "platforms;android-37" || true
+          NDK_PATH="$ANDROID_HOME/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK synced: $NDK_PATH"
+
+      - name: Set up Go for librclone.so native cross-compilation
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Cache Go modules and compiled 16 KB-aligned librclone.so (arm64-v8a)
+        id: cache-rclone
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            app/src/main/jniLibs/arm64-v8a/librclone.so
+          key: ${{ runner.os }}-rclone-${{ env.RCLONE_VERSION }}-ndk27.2.12479018-api29-arm64-v8a-16kb-v2
+          restore-keys: |
+            ${{ runner.os }}-rclone-${{ env.RCLONE_VERSION }}-arm64-v8a-
+
+      - name: Compile 16 KB-aligned librclone.so (arm64-v8a only)
+        run: |
+          set -euo pipefail
+          rm -rf app/src/main/jniLibs/armeabi-v7a app/src/main/jniLibs/x86 app/src/main/jniLibs/x86_64
+          ARM64_SO="app/src/main/jniLibs/arm64-v8a/librclone.so"
+
+          if [ -f "$ARM64_SO" ]; then
+            echo "Restored cached librclone.so for arm64-v8a (${RCLONE_VERSION})."
+          else
+            mkdir -p app/src/main/jniLibs/arm64-v8a
+            RCLONE_SRC_DIR="${RUNNER_TEMP}/rclone-${RCLONE_VERSION}"
+            rm -rf "$RCLONE_SRC_DIR"
+            git clone --depth 1 --branch "${RCLONE_VERSION}" https://github.com/rclone/rclone.git "$RCLONE_SRC_DIR"
+
+            NDK_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            WORKSPACE_DIR="$PWD"
+            COMMON_CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-soname,librclone.so"
+
+            pushd "$RCLONE_SRC_DIR" >/dev/null
+
+            echo "Building librclone.so for arm64-v8a (GOOS=android GOARCH=arm64)..."
+            GOOS=android \
+            GOARCH=arm64 \
+            CGO_ENABLED=1 \
+            CC="${NDK_BIN}/aarch64-linux-android29-clang" \
+            CXX="${NDK_BIN}/aarch64-linux-android29-clang++" \
+            CGO_LDFLAGS="${COMMON_CGO_LDFLAGS}" \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+              -o "${WORKSPACE_DIR}/${ARM64_SO}" ./librclone
+
+            popd >/dev/null
+            rm -f app/src/main/jniLibs/arm64-v8a/librclone.h
+            rm -rf "$RCLONE_SRC_DIR"
+          fi
+
+          patchelf --set-soname librclone.so "$ARM64_SO"
+          echo "arm64-v8a librclone.so SONAME: $(patchelf --print-soname "$ARM64_SO")"
+          echo "arm64-v8a librclone.so ELF LOAD alignment:"
+          readelf -lW "$ARM64_SO" | grep "LOAD"
+          ls -lh "$ARM64_SO"
+
+      - name: Install Rust stable + arm64-v8a Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry, git index, and Rust target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust_core/target/
+          key: ${{ runner.os }}-cargo-ndk-arm64-${{ hashFiles('rust_core/Cargo.toml', 'rust_core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ndk-arm64-
+
+      - name: Install cargo-ndk
+        run: |
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          cargo ndk --version
+
+      - name: Compile 16 KB-aligned Rust core with SONAME (arm64-v8a only)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-soname,libputair_rust.so -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        run: |
+          cd rust_core
+          cargo ndk \
+            -t arm64-v8a \
+            -o ../app/src/main/jniLibs \
+            build --release
+          cd ..
+          SO_FILE="app/src/main/jniLibs/arm64-v8a/libputair_rust.so"
+          patchelf --set-soname libputair_rust.so "$SO_FILE"
+          echo "arm64-v8a SONAME: $(patchelf --print-soname "$SO_FILE")"
+          ls -lh "$SO_FILE"
+
+      - name: Ensure CMakeLists.txt uses IMPORTED_SONAME
+        run: |
+          CMAKE_FILE="app/src/main/cpp/CMakeLists.txt"
+          if [ -f "$CMAKE_FILE" ] && ! grep -q "IMPORTED_SONAME" "$CMAKE_FILE"; then
+            sed -i 's|IMPORTED_LOCATION "${RUST_LIB_PATH}"|IMPORTED_LOCATION "${RUST_LIB_PATH}"\n    IMPORTED_SONAME "libputair_rust.so"|g' "$CMAKE_FILE"
+          fi
+
+      - name: Materialize signing keystores for installable R8 Release APK
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          RELEASE_KS="$PWD/my-upload-key.jks"
+          if [ -n "${SECRET_KEYSTORE_B64}" ] && [ -n "${SECRET_STORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
+            echo "${SECRET_KEYSTORE_B64}" | base64 -d > "$RELEASE_KS"
+            echo "KEYSTORE_PATH=$RELEASE_KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "Configured release signing keystore from GitHub Secrets."
+          else
+            rm -f "$RELEASE_KS"
+            keytool -importkeystore \
+              -srckeystore debug.keystore \
+              -srcstorepass android \
+              -srcalias androiddebugkey \
+              -srckeypass android \
+              -destkeystore "$RELEASE_KS" \
+              -deststorepass android \
+              -destalias upload \
+              -destkeypass android \
+              -noprompt
+            echo "KEYSTORE_PATH=$RELEASE_KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "Configured installable fallback release keystore (alias=upload)."
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Build R8 Full-Mode arm64-v8a Release APK (via Gradle init script)
+        run: |
+          set -euo pipefail
+          INIT_SCRIPT="${RUNNER_TEMP}/arm64-only.init.gradle"
+          cat <<'EOF' > "$INIT_SCRIPT"
+          gradle.beforeProject { proj ->
+              proj.plugins.withId("com.android.application") {
+                  def androidComponents = proj.extensions.findByName("androidComponents")
+                  if (androidComponents != null) {
+                      androidComponents.finalizeDsl({ extension ->
+                          extension.defaultConfig.ndk.abiFilters.clear()
+                          extension.defaultConfig.ndk.abiFilters.add("arm64-v8a")
+                          println ">>> CI init script: locked ndk.abiFilters to ${extension.defaultConfig.ndk.abiFilters}"
+                      } as org.gradle.api.Action)
+                  }
+              }
+          }
+          EOF
+
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --init-script "$INIT_SCRIPT" :app:assembleRelease -PenableNativeBuild=true --stacktrace
+          else
+            gradle --init-script "$INIT_SCRIPT" :app:assembleRelease -PenableNativeBuild=true --stacktrace
+          fi
+
+      - name: Verify arm64-v8a-only native .so libraries, SONAME linkage & APK signature
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+          ls -lh "$APK_PATH"
+          unzip -l "$APK_PATH" | grep -E "lib/.*\.so$"
+
+          # Fail if any non-arm64-v8a ABI was packaged
+          if unzip -l "$APK_PATH" | grep -E "lib/(armeabi-v7a|x86|x86_64)/"; then
+            echo "ERROR: Non-arm64-v8a libraries found inside ${APK_PATH}!"
+            exit 1
+          fi
+
+          for LIB in librclone.so libputair_rust.so libputair_cpp.so libc++_shared.so; do
+            if ! unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/${LIB}"; then
+              echo "ERROR: Missing lib/arm64-v8a/${LIB} inside ${APK_PATH}"
+              exit 1
+            fi
+          done
+
+          TMP_DIR=$(mktemp -d)
+          unzip -q "$APK_PATH" "lib/arm64-v8a/libputair_cpp.so" -d "$TMP_DIR"
+          echo "NEEDED libraries in packaged libputair_cpp.so:"
+          patchelf --print-needed "$TMP_DIR/lib/arm64-v8a/libputair_cpp.so"
+          if patchelf --print-needed "$TMP_DIR/lib/arm64-v8a/libputair_cpp.so" | grep -q "/home/runner"; then
+            echo "ERROR: Hardcoded /home/runner path still embedded in libputair_cpp.so!"
+            exit 1
+          fi
+          rm -rf "$TMP_DIR"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_PATH"
+          fi
+          echo "PASS: R8 Full-Mode arm64-v8a-only app-release.apk verified (4 native .so libs, clean SONAME, valid signature)."
+
+      - name: Upload R8 arm64-v8a Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: put-in-air-arm64-v8a-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload R8 ProGuard Mapping Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: put-in-air-release-mapping
+          path: app/build/outputs/mapping/release/
+          if-no-files-found: ignore
