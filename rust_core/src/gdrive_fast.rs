@@ -267,7 +267,7 @@ async fn load_or_hydrate_creds(
             if rec.account_name.eq_ignore_ascii_case(key)
                 && rec.provider_type.eq_ignore_ascii_case("drive")
             {
-                if let Ok(kv) = serde_json::from_str::<BTreeMap<String, String>>(&rec.config_json) {
+                if let Ok(kv) = serde_json::from_str::<BTreeMap<String, String>>(&rec.params_json) {
                     if let Some(creds) = parse_drive_creds_from_kv(&kv) {
                         DRIVE_CREDS_CACHE.write().insert(key.to_string(), creds.clone());
                         return Ok(creds);
