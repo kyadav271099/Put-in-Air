@@ -37,14 +37,19 @@ target_include_directories(putair_cpp PRIVATE
 
 target_compile_options(putair_cpp PRIVATE
     -O3
+    -flto
     -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
     -Wall
     -Wextra
     -Wno-unused-parameter
 )
 
-# Enforce 16 KB ELF LOAD segment alignment required on Android 16/17 devices
+# Enforce 16 KB ELF LOAD segment alignment required on Android 16/17 devices + LTO dead-code stripping
 target_link_options(putair_cpp PRIVATE
+    -flto
+    "-Wl,--gc-sections"
     "-Wl,-z,max-page-size=16384"
     "-Wl,-z,common-page-size=16384"
 )

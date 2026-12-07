@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <android/log.h>
+#include <cstdint>
 #include <jni.h>
 #include <mutex>
 #include <string>
@@ -79,20 +80,97 @@ private:
 
 std::string jstringToStdString(JNIEnv* env, jstring jstr) {
     if (env == nullptr || jstr == nullptr) return {};
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
     const char* chars = env->GetStringUTFChars(jstr, nullptr);
-    if (chars == nullptr) return {};
+    if (chars == nullptr) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return {};
+    }
     std::string out(chars);
     env->ReleaseStringUTFChars(jstr, chars);
     return out;
 }
 
+/**
+ * Converts standard UTF-8 (including 4-byte non-BMP emoji characters in cloud filenames)
+ * into a Java String via UTF-16 `NewString`, completely preventing ART's Modified UTF-8
+ * `CheckJNI` aborts that occur with `NewStringUTF` on 4-byte UTF-8 sequences.
+ */
+jstring utf8ToJstring(JNIEnv* env, const char* utf8, const char* fallback = "{}") {
+    if (env == nullptr) return nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    const char* src = (utf8 != nullptr) ? utf8 : fallback;
+    if (src == nullptr) src = "";
+
+    std::u16string u16;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(src);
+    while (*p != 0) {
+        uint32_t cp = 0;
+        const unsigned char b0 = *p++;
+        if (b0 < 0x80) {
+            cp = b0;
+        } else if ((b0 & 0xE0) == 0xC0 && (p[0] & 0xC0) == 0x80) {
+            cp = ((b0 & 0x1Fu) << 6) | (p[0] & 0x3Fu);
+            p += 1;
+        } else if ((b0 & 0xF0) == 0xE0 && (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
+            cp = ((b0 & 0x0Fu) << 12) | ((p[0] & 0x3Fu) << 6) | (p[1] & 0x3Fu);
+            p += 2;
+        } else if ((b0 & 0xF8) == 0xF0
+                   && (p[0] & 0xC0) == 0x80
+                   && (p[1] & 0xC0) == 0x80
+                   && (p[2] & 0xC0) == 0x80) {
+            cp = ((b0 & 0x07u) << 18)
+                 | ((p[0] & 0x3Fu) << 12)
+                 | ((p[1] & 0x3Fu) << 6)
+                 | (p[2] & 0x3Fu);
+            p += 3;
+        } else {
+            cp = 0xFFFDu;
+        }
+
+        if (cp <= 0xFFFFu) {
+            u16.push_back(static_cast<char16_t>(cp));
+        } else if (cp <= 0x10FFFFu) {
+            cp -= 0x10000u;
+            u16.push_back(static_cast<char16_t>(0xD800u + (cp >> 10)));
+            u16.push_back(static_cast<char16_t>(0xDC00u + (cp & 0x3FFu)));
+        } else {
+            u16.push_back(static_cast<char16_t>(0xFFFDu));
+        }
+    }
+
+    jstring result = env->NewString(
+        reinterpret_cast<const jchar*>(u16.data()),
+        static_cast<jsize>(u16.size())
+    );
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = nullptr;
+    }
+    if (result != nullptr) {
+        return result;
+    }
+    jstring fb = env->NewStringUTF(fallback != nullptr ? fallback : "{}");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return fb;
+}
+
 jstring rustStringToJstringAndFree(JNIEnv* env, char* rustPtr, const char* fallback = "{}") {
     if (rustPtr == nullptr) {
-        return env->NewStringUTF(fallback);
+        return utf8ToJstring(env, fallback, fallback);
     }
-    jstring result = env->NewStringUTF(rustPtr);
+    jstring result = utf8ToJstring(env, rustPtr, fallback);
     putair_free_string(rustPtr);
-    return result != nullptr ? result : env->NewStringUTF(fallback);
+    return result;
 }
 
 void dispatchJsonToKotlin(const std::string& json) {
@@ -116,7 +194,7 @@ void dispatchJsonToKotlin(const std::string& json) {
         }
         JNIEnv* env = scopedEnv.get();
 
-        ScopedLocalRef<jstring> payload(env, env->NewStringUTF(json.c_str()));
+        ScopedLocalRef<jstring> payload(env, utf8ToJstring(env, json.c_str(), "{}"));
         if (payload) {
             env->CallStaticVoidMethod(bridgeCls, methodId, payload.get());
             if (env->ExceptionCheck()) {

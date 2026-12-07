@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -53,8 +53,8 @@ enum CacheApplyResult {
     Fresh,
 }
 
-type InFlightListResult = Result<Vec<FileEntry>, String>;
-type InFlightListRx = tokio::sync::watch::Receiver<Option<InFlightListResult>>;
+type InFlightListOutcome = (Result<Vec<FileEntry>, String>, u32);
+type InFlightListRx = tokio::sync::watch::Receiver<Option<InFlightListOutcome>>;
 
 struct InFlightListCleanup {
     map: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
@@ -365,6 +365,7 @@ pub struct FileManagerEngine {
     quota_cache: Arc<RwLock<HashMap<String, CachedQuota>>>,
     in_flight_lists: Arc<RwLock<HashMap<(String, String), InFlightListRx>>>,
     rate_limit_until_ms: Arc<RwLock<HashMap<String, i64>>>,
+    config_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FileManagerEngine {
@@ -496,6 +497,7 @@ impl FileManagerEngine {
             quota_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight_lists: Arc::new(RwLock::new(HashMap::new())),
             rate_limit_until_ms: Arc::new(RwLock::new(HashMap::new())),
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 
         let _ = FM_SINGLETON.set(Arc::clone(&engine));
@@ -701,7 +703,10 @@ impl FileManagerEngine {
     /// Persists the live rclone configuration to `<filesDir>/rclone/rclone.conf` via atomic
     /// temp-file + `fsync` + `rename` + parent dir `fsync` AND mirrors every account into the
     /// durable SQLite WAL `fm_accounts` vault + `fm_rclone_conf_backup`.
+    /// Serialized under `config_write_lock` so concurrent token refreshes and account edits
+    /// can never race on `rclone.conf.tmp`.
     async fn persist_rclone_config_and_vault_async(&self, force_write: bool) {
+        let _write_guard = self.config_write_lock.lock().await;
         let live_sections = match rclone_bridge::dump_config_sections().await {
             Ok(s) => s,
             Err(_) => return,
@@ -1848,12 +1853,13 @@ impl FileManagerEngine {
     pub fn cancel_oauth_login(self: &Arc<Self>) -> bool {
         self.oauth_generation.fetch_add(1, AtomicOrdering::AcqRel);
 
-        let pending_stub = {
+        let (pending_stub, cancelled_account) = {
             let mut sess = self.oauth_session.write();
             let active = matches!(
                 sess.status.as_str(),
                 "starting" | "waiting_for_browser" | "exchanging_token" | "needs_step"
             );
+            let acct = sess.account_name.clone();
             let stub = sess.created_in_current_oauth.take().or_else(|| {
                 if active && !sess.account_name.is_empty() {
                     Some(sess.account_name.clone())
@@ -1866,9 +1872,10 @@ impl FileManagerEngine {
             sess.error.clear();
             sess.next_state.clear();
             sess.next_option = None;
-            stub
+            (stub, acct)
         };
 
+        log::info!("PutAirRclone: oauth_cancel account={}", cancelled_account);
         self.emit_fm_state_event("oauth_cancelled");
 
         let eng = Arc::clone(self);
@@ -1996,6 +2003,11 @@ impl FileManagerEngine {
                     sess.next_option = None;
                     sess.created_in_current_oauth.take()
                 };
+                log::warn!(
+                    "PutAirRclone: oauth_err account={} provider={} err=timeout",
+                    account_name,
+                    provider_type
+                );
                 eng.cleanup_incomplete_oauth_stub(stub).await;
                 eng.emit_fm_state_event("oauth_error");
             }
@@ -2060,6 +2072,12 @@ impl FileManagerEngine {
                             None
                         }
                     };
+                    log::warn!(
+                        "PutAirRclone: oauth_err account={} provider={} err={}",
+                        account_name,
+                        provider_type,
+                        step.error
+                    );
                     if fatal_stub.is_some() {
                         self.cleanup_incomplete_oauth_stub(fatal_stub).await;
                     }
@@ -2078,8 +2096,20 @@ impl FileManagerEngine {
                 self.persist_rclone_config_and_vault_async(true).await;
                 self.refresh_catalog_async().await;
                 self.invalidate_account_caches(&account_name);
+
+                // Select newly connected account (which sets is_loading=true, bumps FM_STATE_VERSION,
+                // and immediately spawns operations/list since caches were invalidated above)
                 if self.select_account(&window_id, &account_name).is_err() {
                     self.select_provider(&window_id, &provider_type);
+                } else {
+                    let target_wid = self.resolve_window_id(&window_id);
+                    bump_state_version();
+                    log::info!(
+                        "PutAirRclone: post_oauth_list_spawned window={} account={} provider={}",
+                        target_wid,
+                        account_name,
+                        provider_type
+                    );
                 }
 
                 if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
@@ -2113,6 +2143,12 @@ impl FileManagerEngine {
                     Err(err_msg) => {
                         rpc_done.store(true, AtomicOrdering::Release);
                         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+                            log::warn!(
+                                "PutAirRclone: oauth_err account={} provider={} err={}",
+                                account_name,
+                                provider_type,
+                                err_msg
+                            );
                             let stub = {
                                 let mut sess = self.oauth_session.write();
                                 sess.status = "error".to_string();
@@ -2151,6 +2187,11 @@ impl FileManagerEngine {
         // Guard against unbounded auto-step loops
         rpc_done.store(true, AtomicOrdering::Release);
         if self.oauth_generation.load(AtomicOrdering::Acquire) == my_gen {
+            log::warn!(
+                "PutAirRclone: oauth_err account={} provider={} err=max_auto_steps_exceeded",
+                account_name,
+                provider_type
+            );
             let stub = {
                 let mut sess = self.oauth_session.write();
                 sess.status = "error".to_string();
@@ -2179,39 +2220,43 @@ impl FileManagerEngine {
     /// account from `rclone.conf` and the SQLite WAL `fm_accounts` vault.
     pub async fn delete_account(self: &Arc<Self>, name: &str) -> Result<Value, String> {
         let trimmed_name = name.trim();
-        let res = rclone_bridge::delete_remote(trimmed_name).await?;
-        let _ = self.db.delete_account(trimmed_name);
+        let res = {
+            let _write_guard = self.config_write_lock.lock().await;
+            let res = rclone_bridge::delete_remote(trimmed_name).await?;
+            let _ = self.db.delete_account(trimmed_name);
 
-        let mut remaining = account_records_to_sections(&self.db.list_accounts());
-        if let Ok(live) = rclone_bridge::dump_config_sections().await {
-            for (k, v) in live {
-                if k != trimmed_name {
-                    remaining.insert(k, v);
+            let mut remaining = account_records_to_sections(&self.db.list_accounts());
+            if let Ok(live) = rclone_bridge::dump_config_sections().await {
+                for (k, v) in live {
+                    if k != trimmed_name {
+                        remaining.insert(k, v);
+                    }
                 }
             }
-        }
-        remaining.remove(trimmed_name);
+            remaining.remove(trimmed_name);
 
-        let serialized = rclone_bridge::serialize_rclone_ini(&remaining);
-        let cfg_path = {
-            let p = rclone_bridge::get_config_path();
-            if p.is_empty() {
-                self.config_path.read().clone()
-            } else {
-                p
+            let serialized = rclone_bridge::serialize_rclone_ini(&remaining);
+            let cfg_path = {
+                let p = rclone_bridge::get_config_path();
+                if p.is_empty() {
+                    self.config_path.read().clone()
+                } else {
+                    p
+                }
+            };
+            if !cfg_path.is_empty() {
+                let path_c = cfg_path.clone();
+                let ini_c = serialized.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    rclone_bridge::atomic_write_rclone_conf(&path_c, &ini_c)
+                })
+                .await;
+                let _ = rclone_bridge::set_config_path(&cfg_path).await;
             }
+            let _ = self.db.save_rclone_conf_backup(&serialized);
+            *self.last_persisted_conf.write() = serialized;
+            res
         };
-        if !cfg_path.is_empty() {
-            let path_c = cfg_path.clone();
-            let ini_c = serialized.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                rclone_bridge::atomic_write_rclone_conf(&path_c, &ini_c)
-            })
-            .await;
-            let _ = rclone_bridge::set_config_path(&cfg_path).await;
-        }
-        let _ = self.db.save_rclone_conf_backup(&serialized);
-        *self.last_persisted_conf.write() = serialized;
 
         self.invalidate_account_caches(trimmed_name);
         log::info!("PutAirRclone: deleted_account={}", trimmed_name);
@@ -2399,12 +2444,24 @@ impl FileManagerEngine {
         if let Some((cached, from_ram, age_ms)) =
             self.get_cached_dir_with_meta(&win.provider_type, &win.account_name, &win.current_path)
         {
+            let item_count = cached.len();
             win.entries = apply_sort_and_filter(&cached, prefs, &win.search_query);
             win.raw_entries = cached;
             win.clear_error();
             let is_fresh = from_ram && age_ms < DIR_CACHE_FRESH_TTL_MS;
             win.is_loading = false;
             win.is_revalidating = !is_fresh;
+            if win.provider_type != LOCAL_PROVIDER_ID {
+                log::info!(
+                    "PutAirRclone: list_cache_hit window={} account={} path={} items={} age_ms={} fresh={}",
+                    win.window_id,
+                    win.account_name,
+                    win.current_path,
+                    item_count,
+                    age_ms,
+                    is_fresh
+                );
+            }
             if is_fresh {
                 CacheApplyResult::Fresh
             } else {
@@ -2417,25 +2474,27 @@ impl FileManagerEngine {
         }
     }
 
-    fn is_window_gen_current(&self, window_id: &str, expected_gen: u64) -> bool {
-        self.state
-            .read()
-            .windows
-            .iter()
-            .find(|w| w.window_id == window_id)
-            .map(|w| w.load_gen == expected_gen)
-            .unwrap_or(false)
+    fn is_target_still_viewed(
+        &self,
+        provider_type: &str,
+        account_name: &str,
+        current_path: &str,
+    ) -> bool {
+        self.state.read().windows.iter().any(|w| {
+            w.provider_type == provider_type
+                && w.account_name == account_name
+                && w.current_path == current_path
+        })
     }
 
     async fn execute_list_with_backoff(
         self: &Arc<Self>,
-        window_id: &str,
-        expected_gen: u64,
         provider_type: &str,
+        account_name: &str,
         remote_target: &str,
         current_path: &str,
         search_query: &str,
-    ) -> Result<Vec<FileEntry>, String> {
+    ) -> InFlightListOutcome {
         let backoff_bases_ms = [600u64, 1400u64];
         let mut attempt: usize = 0;
 
@@ -2458,12 +2517,12 @@ impl FileManagerEngine {
             };
 
             match res {
-                Ok(entries) => return Ok(entries),
+                Ok(entries) => return (Ok(entries), attempt as u32),
                 Err(err) => {
                     if provider_type != LOCAL_PROVIDER_ID
                         && attempt < backoff_bases_ms.len()
                         && is_rate_limit_error_text(&err)
-                        && self.is_window_gen_current(window_id, expected_gen)
+                        && self.is_target_still_viewed(provider_type, account_name, current_path)
                     {
                         let jitter = (HistoryDb::now_ms().unsigned_abs() % 220) + 40;
                         let delay_ms = backoff_bases_ms[attempt].saturating_add(jitter);
@@ -2475,13 +2534,13 @@ impl FileManagerEngine {
                             current_path
                         );
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        if !self.is_window_gen_current(window_id, expected_gen) {
-                            return Err(err);
+                        if !self.is_target_still_viewed(provider_type, account_name, current_path) {
+                            return (Err(err), attempt as u32);
                         }
                         attempt += 1;
                         continue;
                     }
-                    return Err(err);
+                    return (Err(err), attempt as u32);
                 }
             }
         }
@@ -2499,6 +2558,10 @@ impl FileManagerEngine {
         if provider_type != LOCAL_PROVIDER_ID {
             if let Some(&cooldown_until) = self.rate_limit_until_ms.read().get(remote_target) {
                 if now < cooldown_until {
+                    log::info!(
+                        "PutAirRclone: about_skip account={} reason=rate_limit_cooldown",
+                        remote_target
+                    );
                     return;
                 }
             }
@@ -2519,6 +2582,12 @@ impl FileManagerEngine {
                 }
                 if updated {
                     self.emit_fm_state_event("quota_cached");
+                }
+                if provider_type != LOCAL_PROVIDER_ID {
+                    log::info!(
+                        "PutAirRclone: about_skip account={} reason=cache_hit",
+                        remote_target
+                    );
                 }
                 return;
             }
@@ -2543,6 +2612,14 @@ impl FileManagerEngine {
 
             match quota_res {
                 Ok(Ok(q)) => {
+                    if ptype != LOCAL_PROVIDER_ID {
+                        log::info!(
+                            "PutAirRclone: about_ok account={} used={} total={}",
+                            target,
+                            q.used_bytes,
+                            q.total_bytes
+                        );
+                    }
                     eng.quota_cache.write().insert(
                         target.clone(),
                         CachedQuota {
@@ -2569,13 +2646,28 @@ impl FileManagerEngine {
                         eng.emit_fm_state_event("quota_updated");
                     }
                 }
-                Ok(Err(err_msg)) if ptype != LOCAL_PROVIDER_ID && is_rate_limit_error_text(&err_msg) => {
-                    eng.rate_limit_until_ms.write().insert(
-                        target,
-                        HistoryDb::now_ms() + QUOTA_RATE_LIMIT_COOLDOWN_MS,
-                    );
+                Ok(Err(err_msg)) => {
+                    if ptype != LOCAL_PROVIDER_ID {
+                        let classified = classify_fm_error(&ptype, &err_msg);
+                        log::warn!(
+                            "PutAirRclone: about_err account={} code={} msg={}",
+                            target,
+                            classified.code,
+                            classified.message
+                        );
+                        if classified.is_rate_limit {
+                            eng.rate_limit_until_ms.write().insert(
+                                target,
+                                HistoryDb::now_ms() + QUOTA_RATE_LIMIT_COOLDOWN_MS,
+                            );
+                        }
+                    }
                 }
-                _ => {}
+                Err(_) => {
+                    if ptype != LOCAL_PROVIDER_ID {
+                        log::warn!("PutAirRclone: about_err account={} code=timeout", target);
+                    }
+                }
             }
         });
     }
@@ -2792,11 +2884,13 @@ impl FileManagerEngine {
             account_name.clone()
         };
 
+        let started = Instant::now();
+
         // Coalesce concurrent listings for the same (account, path) onto a single rclone RPC
-        let list_res = if search_query.trim().is_empty() {
+        let (list_res, retries) = if search_query.trim().is_empty() {
             enum CoalesceSlot {
                 Leader(
-                    tokio::sync::watch::Sender<Option<InFlightListResult>>,
+                    tokio::sync::watch::Sender<Option<InFlightListOutcome>>,
                     InFlightListCleanup,
                 ),
                 Follower(InFlightListRx),
@@ -2822,12 +2916,11 @@ impl FileManagerEngine {
 
             match slot {
                 CoalesceSlot::Leader(tx, _cleanup) => {
-                    let res = match tokio::time::timeout(
+                    let outcome = match tokio::time::timeout(
                         Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
                         self.execute_list_with_backoff(
-                            window_id,
-                            expected_gen,
                             &provider_type,
+                            &account_name,
                             &remote_target,
                             &current_path,
                             &search_query,
@@ -2836,12 +2929,14 @@ impl FileManagerEngine {
                     .await
                     {
                         Ok(r) => r,
-                        Err(_) => Err(
-                            "Directory load timed out after 30s. Pull down to retry.".to_string(),
+                        Err(_) => (
+                            Err("Directory load timed out after 30s. Pull down to retry."
+                                .to_string()),
+                            0,
                         ),
                     };
-                    let _ = tx.send(Some(res.clone()));
-                    res
+                    let _ = tx.send(Some(outcome.clone()));
+                    outcome
                 }
                 CoalesceSlot::Follower(mut rx) => {
                     match tokio::time::timeout(
@@ -2850,12 +2945,16 @@ impl FileManagerEngine {
                     )
                     .await
                     {
-                        Ok(Ok(val)) => val
-                            .clone()
-                            .unwrap_or_else(|| Err("Coalesced directory load failed.".to_string())),
-                        Ok(Err(_)) => Err("Coalesced directory load cancelled.".to_string()),
-                        Err(_) => Err(
-                            "Directory load timed out after 30s. Pull down to retry.".to_string(),
+                        Ok(Ok(val)) => val.clone().unwrap_or_else(|| {
+                            (Err("Coalesced directory load failed.".to_string()), 0)
+                        }),
+                        Ok(Err(_)) => {
+                            (Err("Coalesced directory load cancelled.".to_string()), 0)
+                        }
+                        Err(_) => (
+                            Err("Directory load timed out after 30s. Pull down to retry."
+                                .to_string()),
+                            0,
                         ),
                     }
                 }
@@ -2864,9 +2963,8 @@ impl FileManagerEngine {
             match tokio::time::timeout(
                 Duration::from_secs(CLOUD_LIST_TIMEOUT_SECS),
                 self.execute_list_with_backoff(
-                    window_id,
-                    expected_gen,
                     &provider_type,
+                    &account_name,
                     &remote_target,
                     &current_path,
                     &search_query,
@@ -2875,12 +2973,14 @@ impl FileManagerEngine {
             .await
             {
                 Ok(res) => res,
-                Err(_) => {
-                    Err("Directory load timed out after 30s. Pull down to retry.".to_string())
-                }
+                Err(_) => (
+                    Err("Directory load timed out after 30s. Pull down to retry.".to_string()),
+                    0,
+                ),
             }
         };
 
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         self.finish_refresh_window(
             window_id,
             expected_gen,
@@ -2890,6 +2990,8 @@ impl FileManagerEngine {
             &current_path,
             &search_query,
             list_res,
+            retries,
+            elapsed_ms,
             &mut guard,
         )
         .await;
@@ -2906,6 +3008,8 @@ impl FileManagerEngine {
         current_path: &str,
         search_query: &str,
         list_res: Result<Vec<FileEntry>, String>,
+        retries: u32,
+        elapsed_ms: u64,
         guard: &mut LoadingGuard,
     ) {
         let cloud_rpc_succeeded = provider_type != LOCAL_PROVIDER_ID && list_res.is_ok();
@@ -2930,25 +3034,70 @@ impl FileManagerEngine {
                     win.load_seq = win.load_seq.saturating_add(1);
                     match list_res {
                         Ok(raw) => {
+                            let item_count = raw.len();
                             win.entries =
                                 apply_sort_and_filter(&raw, &prefs, &win.search_query);
                             win.raw_entries = raw;
                             win.clear_error();
+                            if provider_type != LOCAL_PROVIDER_ID {
+                                log::info!(
+                                    "PutAirRclone: list_ok window={} account={} path={} items={} elapsed_ms={} retries={}",
+                                    window_id,
+                                    account_name,
+                                    current_path,
+                                    item_count,
+                                    elapsed_ms,
+                                    retries
+                                );
+                            }
                         }
                         Err(e) => {
                             let classified = classify_fm_error(provider_type, &e);
                             hit_rate_limit = classified.is_rate_limit;
-                            log::warn!(
-                                "PutAirRclone: list_error code={} provider={} account={} raw={}",
-                                classified.code,
-                                provider_type,
-                                account_name,
-                                e
-                            );
+                            if provider_type != LOCAL_PROVIDER_ID {
+                                log::warn!(
+                                    "PutAirRclone: list_err window={} account={} path={} code={} elapsed_ms={} retries={} msg={}",
+                                    window_id,
+                                    account_name,
+                                    current_path,
+                                    classified.code,
+                                    elapsed_ms,
+                                    retries,
+                                    classified.message
+                                );
+                            }
                             win.error_code = classified.code;
                             win.error_message = classified.message;
                             win.error_can_configure_client_id =
                                 classified.can_configure_client_id;
+                        }
+                    }
+                } else if provider_type != LOCAL_PROVIDER_ID {
+                    match &list_res {
+                        Ok(raw) => {
+                            log::info!(
+                                "PutAirRclone: list_ok window={} account={} path={} items={} elapsed_ms={} retries={} superseded=true",
+                                window_id,
+                                account_name,
+                                current_path,
+                                raw.len(),
+                                elapsed_ms,
+                                retries
+                            );
+                        }
+                        Err(e) => {
+                            let classified = classify_fm_error(provider_type, e);
+                            hit_rate_limit = classified.is_rate_limit;
+                            log::warn!(
+                                "PutAirRclone: list_err window={} account={} path={} code={} elapsed_ms={} retries={} superseded=true msg={}",
+                                window_id,
+                                account_name,
+                                current_path,
+                                classified.code,
+                                elapsed_ms,
+                                retries,
+                                classified.message
+                            );
                         }
                     }
                 }

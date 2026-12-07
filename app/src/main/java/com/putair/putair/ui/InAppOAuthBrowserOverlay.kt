@@ -10,6 +10,8 @@ import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -517,6 +519,18 @@ private fun createIsolatedOAuthWebView(
             onProgress(newProgress)
         }
 
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            // OAuth sign-in pages never need camera/microphone/EME hardware access; deny silently.
+            runCatching { request?.deny() }
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String?,
+            callback: GeolocationPermissions.Callback?
+        ) {
+            runCatching { callback?.invoke(origin, false, false) }
+        }
+
         override fun onCreateWindow(
             view: WebView?,
             isDialog: Boolean,
@@ -537,6 +551,18 @@ private fun createIsolatedOAuthWebView(
                 }
             }
             configureIncognitoOAuthSettings(context, popupWebView.settings)
+            popupWebView.webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    runCatching { request?.deny() }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    runCatching { callback?.invoke(origin, false, false) }
+                }
+            }
             sessionHandle.registerChild(popupWebView)
 
             popupWebView.webViewClient = object : WebViewClient() {
@@ -641,6 +667,9 @@ private fun configureIncognitoOAuthSettings(context: Context, settings: WebSetti
     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     settings.allowFileAccess = false
     settings.allowContentAccess = false
+    settings.mediaPlaybackRequiresUserGesture = true
+    @Suppress("DEPRECATION")
+    settings.setGeolocationEnabled(false)
 
     applyCleanChromeOAuthIdentity(context, settings)
 }

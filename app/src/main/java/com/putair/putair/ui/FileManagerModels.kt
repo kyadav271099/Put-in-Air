@@ -1451,13 +1451,25 @@ class FileManagerController(
             if (windowChanged) {
                 lastSyncedWindowId = newWinId
             }
+            val prevWin = cur.activeWindow
             val winQuery = newWin?.searchQuery.orEmpty()
+            val wasLoading = prevWin?.isLoading == true || prevWin?.isRevalidating == true
+            val loadingTransitionedOff = wasLoading &&
+                newWin != null &&
+                !newWin.isLoading &&
+                !newWin.isRevalidating
+            val hasFreshError = newWin != null &&
+                newWin.errorMessage.isNotBlank() &&
+                !newWin.isLoading &&
+                newWin.errorMessage != prevWin?.errorMessage
             val refreshDone = cur.isRefreshing && (
                 clearRefreshing ||
                     windowChanged ||
                     newWin == null ||
                     newWin.needsAccountSetup ||
                     (cur.refreshTargetSeq >= 0L && newWin.loadSeq > cur.refreshTargetSeq) ||
+                    loadingTransitionedOff ||
+                    hasFreshError ||
                     (!newWin.isLoading && !newWin.isRevalidating && cur.refreshTargetSeq < 0L)
                 )
             if (refreshDone) {
