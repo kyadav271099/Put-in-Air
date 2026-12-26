@@ -2156,10 +2156,31 @@
     ? HTMLFormElement.prototype.submit
     : null;
 
+  // Hand an upload to the app only when it can behave like the browser would. The app sends
+  // cookies to this site and its subdomains only, so other credentialed uploads stay here.
+  function canHandOff(url, withCredentials) {
+    if (window !== window.top || !window.PutAirUploadChannel) return false;
+    try {
+      var target = new URL(url, location.href);
+      if (target.origin === location.origin) return true;
+      var base = location.hostname.replace(/^www\./, '');
+      if (base.indexOf('.') > 0 && (target.hostname === base || target.hostname.endsWith('.' + base))) return true;
+      return !withCredentials;
+    } catch (e) { return false; }
+  }
+
+  function startNativeUpload(url, withCredentials, payload) {
+    if (!canHandOff(url, withCredentials)) return false;
+    try {
+      window.PutAirUploadChannel.postMessage(JSON.stringify(payload));
+      return true;
+    } catch (e) { return false; }
+  }
+
   function interceptHtmlForm(form) {
     if (!form || !form.querySelectorAll) return false;
     var bridge = getBridge();
-    if (!bridge || typeof bridge.startUniversalUpload !== 'function') return false;
+    if (!bridge) return false;
 
     var fileInputs = form.querySelectorAll('input[type="file"]');
     var hasFiles = false;
@@ -2173,6 +2194,7 @@
 
     var absUrl = resolveAbsoluteUrl(form.getAttribute('action'));
     if (!isHttpUrl(absUrl)) return false;
+    if (!canHandOff(absUrl, true)) return false;
     var method = (form.getAttribute('method') || 'POST').toUpperCase();
     if (!isUploadMethod(method)) return false;
     var fd = new FormData(form);
@@ -2185,7 +2207,7 @@
       var reqId = nextRequestId();
       var payload = buildDispatchPayload(reqId, absUrl, method, {}, analyzed);
       markChunkStarted(payload.uploadSessionId, payload.isChunk);
-      var started = bridge.startUniversalUpload(JSON.stringify(payload));
+      var started = startNativeUpload(absUrl, true, payload);
       if (!started) {
         markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
         if (origFormSubmit) Reflect.apply(origFormSubmit, form, []);
@@ -2316,7 +2338,8 @@
       if (obs && (shouldUseObservedNativeMode(absUrl, method, headersMap) ||
                   obs.isMegaUrl || isMegaUrl || hasExplicitBinaryWithPicked ||
                   obs.isChunked || obs.bodySize >= SMALL_TEXT_SKIP_BYTES ||
-                  isCloudStorageUploadUrl(absUrl) || hasFreshPickedFile())) {
+                  isCloudStorageUploadUrl(absUrl) || hasFreshPickedFile() ||
+                  !canHandOff(absUrl, !!xhr.withCredentials))) {
         obs.absUrl = absUrl;
         var lastReportedLoaded = 0;
         var lastProgressPushMs = 0;
@@ -2427,7 +2450,7 @@
         };
 
         markChunkStarted(payload.uploadSessionId, payload.isChunk);
-        var started = bridge.startUniversalUpload(JSON.stringify(payload));
+        var started = startNativeUpload(absUrl, !!xhr.withCredentials, payload);
         if (!started) {
           delete pendingRequests[reqId];
           markChunkFinished(payload.uploadSessionId, payload.isChunk, true);
@@ -2901,7 +2924,7 @@
         }
 
         markChunkStarted(payload.uploadSessionId, payload.isChunk);
-        var started = bridge.startUniversalUpload(JSON.stringify(payload));
+        var started = startNativeUpload(absUrl, !!((init && init.credentials) === 'include' || (input && input.credentials) === 'include'), payload);
         if (!started) {
           delete pendingRequests[reqId];
           markChunkFinished(payload.uploadSessionId, payload.isChunk, true);

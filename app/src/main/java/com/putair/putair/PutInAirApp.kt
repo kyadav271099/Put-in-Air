@@ -27,6 +27,8 @@ class PutInAirApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // One tiny preference read; it must happen before any WebView is created.
+        NativeBridge.restoreTorPreference(this)
         // Keep Application.onCreate() strictly <16ms; native init is deferred to warmUpNativeAsync().
     }
 
@@ -37,7 +39,7 @@ class PutInAirApp : Application() {
             NativeBridge.initOnIo(applicationContext)
             val fmConfigDir = File(applicationContext.filesDir, "rclone").apply { mkdirs() }.absolutePath
             val fmCacheDir = File(applicationContext.cacheDir, "rclone").apply { mkdirs() }.absolutePath
-            val proxyUrl = if (NativeBridge.torEnabled.value) "socks5://127.0.0.1:9050" else ""
+            val proxyUrl = if (NativeBridge.torEnabled.value) "socks5h://127.0.0.1:9050" else ""
             NativeBridge.fmInit(fmConfigDir, fmCacheDir, proxyUrl)
         }
     }

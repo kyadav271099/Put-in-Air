@@ -25,8 +25,8 @@ android {
     applicationId = "com.putair.putair"
     minSdk = 29
     targetSdk = if (hasSdk37) 37 else 36
-    versionCode = 2
-    versionName = "2.0.0-native"
+    versionCode = 3
+    versionName = "2.0.1-native"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

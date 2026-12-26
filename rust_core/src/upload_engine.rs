@@ -311,6 +311,21 @@ fn is_chunked_endpoint_url(url: &str) -> bool {
 /// `uploaded_bytes`.
 /// CRITICAL: NEVER drops binary chunks (`application/octet-stream` / empty MIME) just because
 /// `body_bytes < 512 KB` — Mega.nz ramps chunks starting at 128 KB, 256 KB, 384 KB.
+fn is_local_network_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some()
+        }
+        Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".local") || d.ends_with(".localhost"),
+        None => true,
+    }
+}
+
 fn is_auxiliary_thumbnail_or_metadata(
     target_url: &str,
     mime_type: &str,
@@ -431,7 +446,7 @@ pub struct TorConfig {
 }
 
 struct ActiveTaskControl {
-    cancel_token: CancellationToken,
+    cancel_token: Mutex<CancellationToken>,
     paused: AtomicBool,
     resume_notify: Notify,
     updated_cookies: Mutex<Option<String>>,
@@ -441,7 +456,7 @@ struct ActiveTaskControl {
 impl ActiveTaskControl {
     fn new(fd: i32) -> Self {
         Self {
-            cancel_token: CancellationToken::new(),
+            cancel_token: Mutex::new(CancellationToken::new()),
             paused: AtomicBool::new(false),
             resume_notify: Notify::new(),
             updated_cookies: Mutex::new(None),
@@ -3080,7 +3095,7 @@ impl UploadEngine {
                         session.active_controls.lock().values().cloned().collect();
                     for ctrl in &controls {
                         ctrl.paused.store(true, Ordering::SeqCst);
-                        ctrl.cancel_token.cancel();
+                        ctrl.cancel_token.lock().cancel();
                     }
                 }
                 let updated = self
@@ -3101,13 +3116,31 @@ impl UploadEngine {
             }
             1 => {
                 // RESUME entire unified session (keeps card in-place inside Uploading tab)
+                if maybe_session.is_none() {
+                    let _ = self.db.update_status_and_log(
+                        clean_id,
+                        "FAILED",
+                        "Upload was interrupted. Select the file again to restart.",
+                        None,
+                        None,
+                        None,
+                    );
+                    self.emit_status_event(clean_id, "FAILED", "Upload was interrupted");
+                    return false;
+                }
                 if let Some(session) = maybe_session {
                     session.user_paused.store(false, Ordering::SeqCst);
                     let controls: Vec<Arc<ActiveTaskControl>> =
                         session.active_controls.lock().values().cloned().collect();
                     for ctrl in &controls {
+                        {
+                            let mut token = ctrl.cancel_token.lock();
+                            if token.is_cancelled() {
+                                *token = CancellationToken::new();
+                            }
+                        }
                         ctrl.paused.store(false, Ordering::SeqCst);
-                        ctrl.resume_notify.notify_waiters();
+                        ctrl.resume_notify.notify_one();
                     }
                 }
                 let updated = self
@@ -3156,8 +3189,8 @@ impl UploadEngine {
                 session.active_controls.lock().values().cloned().collect();
             for ctrl in &controls {
                 ctrl.paused.store(false, Ordering::SeqCst);
-                ctrl.cancel_token.cancel();
-                ctrl.resume_notify.notify_waiters();
+                ctrl.cancel_token.lock().cancel();
+                ctrl.resume_notify.notify_one();
             }
             self.cleanup_session_maps(&session, false);
         }
@@ -3207,7 +3240,7 @@ impl UploadEngine {
         for ctrl in &controls {
             *ctrl.updated_cookies.lock() = Some(fresh_cookies.to_string());
             ctrl.paused.store(false, Ordering::SeqCst);
-            ctrl.resume_notify.notify_waiters();
+            ctrl.resume_notify.notify_one();
         }
         let _ = self.db.update_status_and_log(
             upload_id,
@@ -3230,8 +3263,8 @@ impl UploadEngine {
                 session.active_controls.lock().values().cloned().collect();
             for ctrl in controls {
                 ctrl.paused.store(false, Ordering::SeqCst);
-                ctrl.cancel_token.cancel();
-                ctrl.resume_notify.notify_waiters();
+                ctrl.cancel_token.lock().cancel();
+                ctrl.resume_notify.notify_one();
             }
         }
         self.sessions.lock().clear();
@@ -3545,6 +3578,18 @@ impl UploadEngine {
             builder = builder.http1_only();
         }
 
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let changed_host = attempt
+                .previous()
+                .last()
+                .map_or(false, |prev| prev.host_str() != attempt.url().host_str());
+            if attempt.previous().len() > 10 || (changed_host && is_local_network_url(attempt.url())) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
+
         if is_tor_route {
             // socks5h:// forces remote Tor exit/rendezvous DNS resolution (zero DNS leaks)
             let proxy_uri = format!("socks5h://{}:{}", tor.socks_host, tor.socks_port);
@@ -3615,18 +3660,16 @@ impl UploadEngine {
             } else {
                 Arc::clone(&self.direct_chunk_semaphore)
             };
-            let parent_cancel = control.cancel_token.clone();
+            let parent_cancel = control.cancel_token.lock().clone();
             let acquired_permit = tokio::select! {
                 res = active_semaphore.acquire_owned() => res.ok(),
                 _ = parent_cancel.cancelled() => None,
             };
             let Some(chunk_permit) = acquired_permit else {
-                if control.paused.load(Ordering::SeqCst)
-                    || session.user_paused.load(Ordering::SeqCst)
-                {
-                    continue;
+                if session.user_cancelled.load(Ordering::SeqCst) {
+                    break;
                 }
-                break;
+                continue;
             };
 
             if session.user_cancelled.load(Ordering::SeqCst) {
@@ -3907,14 +3950,12 @@ impl UploadEngine {
                     if to_rollback > 0 {
                         self.telemetry_rollback_in_flight(&upload_id, to_rollback);
                     }
-                    if control.paused.load(Ordering::SeqCst)
-                        || session.user_paused.load(Ordering::SeqCst)
-                    {
-                        session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
-                        current_offset = 0;
-                        continue;
+                    if session.user_cancelled.load(Ordering::SeqCst) {
+                        break;
                     }
-                    break;
+                    session.in_flight_bytes.lock().insert(chunk_key.clone(), 0);
+                    current_offset = 0;
+                    continue;
                 }
                 AttemptOutcome::WatchdogAborted => {
                     let msg = stall_reason.lock().clone();
@@ -4036,7 +4077,7 @@ impl UploadEngine {
                         }
 
                         let single_shot_log = format!(
-                            "HTTP {} verified — SHA-256 {}",
+                            "HTTP {} accepted, local SHA-256 {}",
                             status,
                             &sha_hex[..sha_hex.len().min(16)]
                         );

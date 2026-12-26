@@ -54,6 +54,23 @@ static RCLONE_CACHE_DIR: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String:
 static RCLONE_PROXY_URL: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 static RCLONE_INIT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static RCLONE_INITIALIZED_ONCE: AtomicBool = AtomicBool::new(false);
+/// Proxy that rclone's shared HTTP connection was set up with. It cannot change until restart.
+static RCLONE_ACTIVE_PROXY: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+
+/// True when Tor is wanted but rclone's connection was not set up to use it.
+fn tor_needs_restart() -> bool {
+    let wanted = RCLONE_PROXY_URL.read().clone();
+    !wanted.is_empty() && RCLONE_ACTIVE_PROXY.read().as_deref() != Some(wanted.as_str())
+}
+
+fn works_offline(method: &str) -> bool {
+    matches!(
+        method,
+        "options/set" | "options/get" | "config/dump" | "config/get" | "config/listremotes"
+            | "config/providers" | "config/setpath" | "config/delete" | "job/list" | "job/stop"
+            | "job/status" | "core/stats" | "core/stats-delete" | "core/version"
+    )
+}
 
 fn make_cstring(s: &str) -> CString {
     match CString::new(s) {
@@ -309,6 +326,12 @@ pub fn init_rclone(config_path: &str, cache_dir: &str, proxy_url: Option<&str>) 
     let ok = unsafe { (api.rclone_init)(c_cfg.as_ptr(), c_cache.as_ptr(), c_proxy.as_ptr()) };
     if ok {
         RCLONE_INITIALIZED_ONCE.store(true, AtomicOrdering::Release);
+        if RCLONE_ACTIVE_PROXY.read().is_none() {
+            match rpc_sync("options/set", &json!({ "main": { "HTTPProxy": proxy_str } })) {
+                Ok(_) => *RCLONE_ACTIVE_PROXY.write() = Some(proxy_str.clone()),
+                Err(e) => log::warn!("PutAirRclone: could not set proxy: {}", e),
+            }
+        }
         apply_fast_rclone_options();
     }
     ok
@@ -360,6 +383,9 @@ pub fn shutdown_rclone() {
 }
 
 pub fn rpc_sync(method: &str, input: &Value) -> Result<Value, String> {
+    if !works_offline(method) && tor_needs_restart() {
+        return Err("Tor was switched on. Close and reopen the app to use cloud files over Tor.".to_string());
+    }
     let Some(api) = resolve_cpp_api() else {
         return Err("librclone.so bridge unavailable".to_string());
     };
@@ -1367,17 +1393,14 @@ pub async fn set_proxy_url(proxy_url: Option<&str>) -> Result<(), String> {
     })
     .await;
 
-    // Also notify rclone RC options subsystem cleanly if librclone is loaded
-    if is_rclone_available() {
-        let _ = rpc(
-            "options/set",
-            json!({
-                "main": {
-                    "Proxy": proxy_owned
-                }
-            }),
-        )
-        .await;
+    // Transfers already running were not started over Tor, so stop them.
+    if tor_needs_restart() {
+        if let Ok(list) = rpc("job/list", json!({})).await {
+            let ids = list.get("runningIds").or_else(|| list.get("jobids"));
+            for id in ids.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_u64()) {
+                let _ = stop_job(id).await;
+            }
+        }
     }
 
     Ok(())
@@ -1872,8 +1895,29 @@ pub async fn rename_entry(
     new_path: &str,
     is_dir: bool,
 ) -> Result<(), String> {
+    if old_path == new_path {
+        return Ok(());
+    }
+    const TAKEN: &str = "A file or folder with that name already exists.";
+    let case_only = old_path.to_lowercase() == new_path.to_lowercase();
     if is_local_remote(remote) {
+        // Android shared storage ignores letter case, so a case-only change finds itself.
+        if !case_only && fs::symlink_metadata(new_path.trim()).is_ok() {
+            return Err(TAKEN.to_string());
+        }
         return local_rename(old_path, new_path).await;
+    }
+    let found = rpc(
+        "operations/stat",
+        json!({ "fs": format_rclone_fs(remote), "remote": clean_remote_path(new_path) }),
+    )
+    .await?;
+    if let Some(item) = found.get("item").filter(|v| !v.is_null()) {
+        let old_name = old_path.trim_end_matches('/').rsplit('/').next();
+        let is_itself = case_only && item.get("Name").and_then(|v| v.as_str()) == old_name;
+        if !is_itself {
+            return Err(TAKEN.to_string());
+        }
     }
 
     if is_dir {

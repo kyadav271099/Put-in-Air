@@ -2,12 +2,14 @@ package com.putair.putair
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -17,11 +19,13 @@ import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ServiceWorkerClient
 import android.webkit.ServiceWorkerController
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -99,7 +103,15 @@ private data class RegisteredFile(
     val displayName: String,
     val sizeBytes: Long,
     val mimeType: String,
-    val lastModified: Long
+    val lastModified: Long,
+    val webviewId: String = "",
+    val originHost: String = ""
+)
+
+private data class PageRequest(
+    val pageOrigin: String,
+    val targetUrl: String,
+    val sentCookies: Boolean
 )
 
 private data class BlobTempSession(
@@ -125,6 +137,7 @@ private data class BlobTempSession(
 class WebViewHolder(private val appContext: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pageRequests = ConcurrentHashMap<String, PageRequest>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -214,11 +227,17 @@ class WebViewHolder(private val appContext: Context) {
         // Replay Rust/C++20 upload progress & real HTTP responses to the EXACT originating WebView
         scope.launch {
             NativeBridge.jsReplayEvents.collect { ev ->
-                val target = findManagedWebViewById(ev.webviewId) ?: _activeWebView.value ?: return@collect
+                val key = "${ev.webviewId}|${ev.requestId}"
+                val request = pageRequests[key] ?: return@collect
+                val target = findManagedWebViewById(ev.webviewId) ?: return@collect
+                val reply = replyForPage(key, ev.rawJson, request) ?: return@collect
                 target.lastActivityMs = System.currentTimeMillis()
-                val js = "window.__putAirNativeCallback && window.__putAirNativeCallback(${ev.rawJson});"
+                val js = "window.__putAirNativeCallback && window.__putAirNativeCallback($reply);"
                 target.webView.post {
-                    runCatching { target.webView.evaluateJavascript(js, null) }
+                    // The tab may have moved to another site since it asked.
+                    if (UploadOriginPolicy.originOf(target.webView.url) == request.pageOrigin) {
+                        runCatching { target.webView.evaluateJavascript(js, null) }
+                    }
                 }
             }
         }
@@ -400,7 +419,8 @@ class WebViewHolder(private val appContext: Context) {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
                 }
-                val meta = runCatching { queryUriMeta(uri) }.getOrNull() ?: continue
+                val meta = runCatching { queryUriMeta(uri) }.getOrNull()
+                    ?.copy(webviewId = targetWvid, originHost = originHost) ?: continue
                 selectedFiles[meta.token] = meta
                 metas.add(meta)
                 NativeBridge.registerPickedFile(
@@ -1084,6 +1104,234 @@ class WebViewHolder(private val appContext: Context) {
         return true
     }
 
+    /** Handles an upload handed over by the main frame of the page at [pageOrigin]. */
+    private fun startPageUpload(managed: ManagedWebView, pageOrigin: String, payloadJson: String) {
+        val webviewId = managed.webviewId
+        managed.lastActivityMs = System.currentTimeMillis()
+        val payload = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+        val targetUrl = payload.optString("targetUrl")
+        val requestId = payload.optString("requestId")
+        if (requestId.isBlank()) return
+        val httpMethod = payload.optString("method", "POST")
+        val token = payload.optString("fileToken")
+        val resolvedWebViewId = webviewId
+        val sendCookies = UploadOriginPolicy.cookiesAllowed(pageOrigin, targetUrl, httpMethod)
+        pageRequests["$webviewId|$requestId"] =
+            PageRequest(pageOrigin, targetUrl, sendCookies == true)
+        if (sendCookies == null || !pageMayUseFile(token, webviewId, pageOrigin)) {
+            Log.w(UPLOAD_LOG_TAG, "upload_refused origin=$pageOrigin")
+            NativeBridge.emitSyntheticJsError(webviewId, requestId, "Upload refused by the app")
+            return
+        }
+        val isSingleShot = payload.optBoolean("isSingleShot", false)
+        val isChunk = !isSingleShot && payload.optBoolean(
+            "isChunk",
+            payload.optBoolean("isChunkedSession", false)
+        )
+        if (isChunk) {
+            NativeBridge.markJsSessionStarting(resolvedWebViewId)
+        }
+
+        // Offload FD open, CookieManager IPC, and Rust JNI launch to Dispatchers.IO
+        // so Chromium's JavaBridge returns immediately without stalling JS/WebWorkers.
+        ioScope.launch {
+            val opened = openTokenPfd(token)
+            if (opened == null) {
+                NativeBridge.emitSyntheticJsError(
+                    resolvedWebViewId,
+                    requestId,
+                    "Failed to open selected file descriptor"
+                )
+                return@launch
+            }
+            val (pfd, fullFileSize) = opened
+
+            val textParts = JSONArray()
+            var fileFieldName = "file"
+            val ordered = payload.optJSONArray("orderedParts")
+            if (ordered != null) {
+                for (i in 0 until ordered.length()) {
+                    val part = ordered.optJSONObject(i) ?: continue
+                    if (part.optString("kind") == "file") {
+                        fileFieldName = part.optString("name", "file")
+                    } else if (part.optString("kind") == "text") {
+                        textParts.put(
+                            JSONObject()
+                                .put("name", part.optString("name"))
+                                .put("value", part.optString("value"))
+                        )
+                    }
+                }
+            }
+
+            val sliceStart = payload.optLong("sliceStart", 0L).coerceAtLeast(0L)
+            val remainingBytes = (fullFileSize - sliceStart).coerceAtLeast(0L)
+            val requestedSlice = payload.optLong("sliceLength", 0L)
+            val sliceLength = when {
+                requestedSlice > 0L && remainingBytes > 0L -> requestedSlice.coerceAtMost(remainingBytes)
+                requestedSlice > 0L -> requestedSlice
+                remainingBytes > 0L -> remainingBytes
+                else -> fullFileSize
+            }
+            val cookies = if (sendCookies) {
+                runCatching { CookieManager.getInstance().getCookie(targetUrl).orEmpty() }
+                    .getOrDefault("")
+            } else {
+                ""
+            }
+
+            val headersObj = JSONObject()
+            val rawHeaders = payload.optJSONObject("headers")
+            if (rawHeaders != null) {
+                val keys = rawHeaders.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (UploadOriginPolicy.isAllowedHeader(key)) {
+                        headersObj.put(key, rawHeaders.optString(key))
+                    }
+                }
+            }
+            // The app, not the page, says who is asking.
+            headersObj.put("Origin", pageOrigin)
+            val referer = payload.optString("referer")
+            headersObj.put(
+                "Referer",
+                if (UploadOriginPolicy.originOf(referer) == pageOrigin) referer else "$pageOrigin/"
+            )
+
+            val parentSessionId = payload.optString("uploadSessionId")
+                .ifBlank { payload.optString("parentSessionId") }
+                .ifBlank { payload.optString("aggregationKey") }
+            val pickedFileId = payload.optString("pickedFileId")
+                .ifBlank { selectedFiles[token]?.pickedFileId.orEmpty() }
+                .ifBlank { NativeBridge.getLatestPickedFileMeta(resolvedWebViewId)?.id.orEmpty() }
+            val realFileName = payload.optString("realFileName")
+                .ifBlank { payload.optString("fileName", "upload.bin") }
+            val wireFileName = payload.optString("wireFileName")
+                .ifBlank { realFileName }
+            val expectedTotal = payload.optLong(
+                "expectedTotalBytes",
+                payload.optLong("parentTotalBytes", fullFileSize)
+            )
+
+            val nativeReq = JSONObject()
+                .put("request_id", requestId)
+                .put("webview_id", resolvedWebViewId)
+                .put("picked_file_id", pickedFileId)
+                .put("parent_session_id", parentSessionId)
+                .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
+                .put("root_domain", payload.optString("rootDomain"))
+                .put("target_url", targetUrl)
+                .put("method", httpMethod.uppercase())
+                .put("body_kind", payload.optString("bodyKind", "multipart"))
+                .put("file_field_name", fileFieldName)
+                .put("file_name", realFileName)
+                .put("real_file_name", realFileName)
+                .put("wire_file_name", wireFileName)
+                .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
+                .put("file_size_bytes", sliceLength)
+                .put("parent_total_bytes", expectedTotal)
+                .put("expected_total_bytes", expectedTotal)
+                .put("slice_start", sliceStart)
+                .put("is_chunk", isChunk)
+                .put("is_single_shot", isSingleShot)
+                .put("headers", headersObj)
+                .put("text_parts", textParts)
+                .put("cookies", cookies)
+                .toString()
+
+            val uploadId = NativeBridge.startUpload(nativeReq, pfd)
+            if (uploadId != null) {
+                if (uploadId != "passthrough") {
+                    Log.i(
+                        UPLOAD_LOG_TAG,
+                        "upload_start mode=rust id=$uploadId wvid=$resolvedWebViewId pickedFileId=$pickedFileId name=$realFileName slice=$sliceLength total=$expectedTotal url=${targetUrl.take(120)}"
+                    )
+                    ensureActiveForBackgroundUpload()
+                    UploadForegroundService.ensureRunning(appContext)
+                }
+            } else {
+                NativeBridge.emitSyntheticJsError(
+                    resolvedWebViewId,
+                    requestId,
+                    "Native upload engine rejected upload request"
+                )
+            }
+        }
+    }
+
+    private fun pageMayUseFile(token: String, webviewId: String, pageOrigin: String): Boolean {
+        if (token.isBlank()) return false
+        // Blob tokens are random and only ever given to the page that created the data.
+        if (blobTempFiles.containsKey(token)) return true
+        val meta = selectedFiles[token] ?: return false
+        return meta.webviewId == webviewId &&
+            (meta.originHost.isEmpty() || meta.originHost == NativeBridge.normalizeHost(pageOrigin))
+    }
+
+    /** Removes anything from a native reply that the browser would not have shown this page. */
+    private fun replyForPage(key: String, rawJson: String, request: PageRequest): String? {
+        val reply = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val event = reply.optString("event")
+        if (event == "complete" || event == "error") pageRequests.remove(key)
+        if (event != "complete") return rawJson
+        val headers = reply.optJSONObject("headers") ?: JSONObject()
+        val readable = UploadOriginPolicy.canReadReply(
+            request.pageOrigin,
+            request.targetUrl,
+            request.sentCookies,
+            headers.optString("access-control-allow-origin")
+        )
+        if (!readable) {
+            reply.put("headers", JSONObject()).put("body", "").put("responseUrl", "")
+        } else {
+            headers.remove("set-cookie")
+            headers.remove("set-cookie2")
+        }
+        return reply.toString()
+    }
+
+    /** mailto:, tel: and similar links belong to other apps; the WebView only shows an error. */
+    private fun openExternalLink(request: WebResourceRequest): Boolean {
+        val uri = request.url ?: return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme in setOf("about", "data", "blob", "javascript")) return false
+        if (request.hasGesture() && scheme in setOf("mailto", "tel", "sms", "geo", "market")) {
+            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(intent) }
+                .onFailure { showMessage("No app can open this link") }
+        }
+        return true
+    }
+
+    private fun startDownload(url: String, userAgent: String?, disposition: String?, mimeType: String?) {
+        // Android's download manager does not go through Tor.
+        if (NativeBridge.torEnabled.value) {
+            showMessage("Downloads are off in Tor mode, to keep your IP address private")
+            return
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            showMessage("This type of download is not supported yet")
+            return
+        }
+        runCatching {
+            val fileName = URLUtil.guessFileName(url, disposition, mimeType)
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle(fileName)
+                .setMimeType(mimeType)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+            userAgent?.let { request.addRequestHeader("User-Agent", it) }
+            (appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            showMessage("Downloading $fileName")
+        }.onFailure { showMessage("The download could not start") }
+    }
+
+    private fun showMessage(text: String) {
+        mainHandler.post { Toast.makeText(appContext, text, Toast.LENGTH_LONG).show() }
+    }
+
     /**
      * Single unified factory for EVERY [KeepAliveWebView] (initial foreground instance AND every
      * fresh foreground instance created after parking an uploading WebView):
@@ -1269,10 +1517,15 @@ class WebViewHolder(private val appContext: Context) {
 
                 @JavascriptInterface
                 fun matchSelectedFile(name: String, size: Long, mime: String, lastModified: Long): String {
-                    val exact = selectedFiles.values.firstOrNull {
+                    val host = managed.currentHost
+                    val mine = selectedFiles.values.filter {
+                        it.webviewId == webviewId &&
+                            (host.isEmpty() || it.originHost.isEmpty() || it.originHost == host)
+                    }
+                    val exact = mine.firstOrNull {
                         it.displayName == name && (size <= 0L || it.sizeBytes == size)
                     }
-                    val byName = exact ?: selectedFiles.values.firstOrNull { it.displayName == name }
+                    val byName = exact ?: mine.firstOrNull { it.displayName == name }
                     return byName?.token ?: ""
                 }
 
@@ -1333,158 +1586,6 @@ class WebViewHolder(private val appContext: Context) {
                 }
 
                 @JavascriptInterface
-                fun startUniversalUpload(payloadJson: String): Boolean {
-                    managed.lastActivityMs = System.currentTimeMillis()
-                    val payload = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
-                    val targetUrl = payload.optString("targetUrl")
-                    if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return false
-                    val token = payload.optString("fileToken")
-                    if (!hasRegisteredToken(token)) return false
-
-                    val resolvedWebViewId = payload.optString("webviewId").ifBlank { webviewId }
-                    val requestId = payload.optString("requestId")
-                    val isSingleShot = payload.optBoolean("isSingleShot", false)
-                    val isChunk = !isSingleShot && payload.optBoolean(
-                        "isChunk",
-                        payload.optBoolean("isChunkedSession", false)
-                    )
-                    if (isChunk) {
-                        NativeBridge.markJsSessionStarting(resolvedWebViewId)
-                    }
-
-                    // Offload FD open, CookieManager IPC, and Rust JNI launch to Dispatchers.IO
-                    // so Chromium's JavaBridge returns immediately without stalling JS/WebWorkers.
-                    ioScope.launch {
-                        val opened = openTokenPfd(token)
-                        if (opened == null) {
-                            NativeBridge.emitSyntheticJsError(
-                                resolvedWebViewId,
-                                requestId,
-                                "Failed to open selected file descriptor"
-                            )
-                            return@launch
-                        }
-                        val (pfd, fullFileSize) = opened
-
-                        val textParts = JSONArray()
-                        var fileFieldName = "file"
-                        val ordered = payload.optJSONArray("orderedParts")
-                        if (ordered != null) {
-                            for (i in 0 until ordered.length()) {
-                                val part = ordered.optJSONObject(i) ?: continue
-                                if (part.optString("kind") == "file") {
-                                    fileFieldName = part.optString("name", "file")
-                                } else if (part.optString("kind") == "text") {
-                                    textParts.put(
-                                        JSONObject()
-                                            .put("name", part.optString("name"))
-                                            .put("value", part.optString("value"))
-                                    )
-                                }
-                            }
-                        }
-
-                        val sliceStart = payload.optLong("sliceStart", 0L).coerceAtLeast(0L)
-                        val remainingBytes = (fullFileSize - sliceStart).coerceAtLeast(0L)
-                        val requestedSlice = payload.optLong("sliceLength", 0L)
-                        val sliceLength = when {
-                            requestedSlice > 0L && remainingBytes > 0L -> requestedSlice.coerceAtMost(remainingBytes)
-                            requestedSlice > 0L -> requestedSlice
-                            remainingBytes > 0L -> remainingBytes
-                            else -> fullFileSize
-                        }
-                        val cookies = runCatching {
-                            CookieManager.getInstance().getCookie(targetUrl).orEmpty()
-                        }.getOrDefault("")
-
-                        val headersObj = JSONObject()
-                        val rawHeaders = payload.optJSONObject("headers")
-                        var hasOrigin = false
-                        var hasReferer = false
-                        if (rawHeaders != null) {
-                            val keys = rawHeaders.keys()
-                            while (keys.hasNext()) {
-                                val key = keys.next()
-                                val value = rawHeaders.optString(key)
-                                if (key.equals("origin", ignoreCase = true)) hasOrigin = true
-                                if (key.equals("referer", ignoreCase = true)) hasReferer = true
-                                headersObj.put(key, value)
-                            }
-                        }
-                        val origin = payload.optString("origin")
-                        if (!hasOrigin && origin.isNotBlank() && origin != "null") {
-                            headersObj.put("Origin", origin)
-                        }
-                        val referer = payload.optString("referer")
-                        if (!hasReferer && referer.isNotBlank() &&
-                            (referer.startsWith("http://") || referer.startsWith("https://"))
-                        ) {
-                            headersObj.put("Referer", referer)
-                        }
-
-                        val parentSessionId = payload.optString("uploadSessionId")
-                            .ifBlank { payload.optString("parentSessionId") }
-                            .ifBlank { payload.optString("aggregationKey") }
-                        val pickedFileId = payload.optString("pickedFileId")
-                            .ifBlank { selectedFiles[token]?.pickedFileId.orEmpty() }
-                            .ifBlank { NativeBridge.getLatestPickedFileMeta(resolvedWebViewId)?.id.orEmpty() }
-                        val realFileName = payload.optString("realFileName")
-                            .ifBlank { payload.optString("fileName", "upload.bin") }
-                        val wireFileName = payload.optString("wireFileName")
-                            .ifBlank { realFileName }
-                        val expectedTotal = payload.optLong(
-                            "expectedTotalBytes",
-                            payload.optLong("parentTotalBytes", fullFileSize)
-                        )
-
-                        val nativeReq = JSONObject()
-                            .put("request_id", requestId)
-                            .put("webview_id", resolvedWebViewId)
-                            .put("picked_file_id", pickedFileId)
-                            .put("parent_session_id", parentSessionId)
-                            .put("aggregation_key", payload.optString("aggregationKey", parentSessionId))
-                            .put("root_domain", payload.optString("rootDomain"))
-                            .put("target_url", targetUrl)
-                            .put("method", payload.optString("method", "POST"))
-                            .put("body_kind", payload.optString("bodyKind", "multipart"))
-                            .put("file_field_name", fileFieldName)
-                            .put("file_name", realFileName)
-                            .put("real_file_name", realFileName)
-                            .put("wire_file_name", wireFileName)
-                            .put("mime_type", payload.optString("mimeType", "application/octet-stream"))
-                            .put("file_size_bytes", sliceLength)
-                            .put("parent_total_bytes", expectedTotal)
-                            .put("expected_total_bytes", expectedTotal)
-                            .put("slice_start", sliceStart)
-                            .put("is_chunk", isChunk)
-                            .put("is_single_shot", isSingleShot)
-                            .put("headers", headersObj)
-                            .put("text_parts", textParts)
-                            .put("cookies", cookies)
-                            .toString()
-
-                        val uploadId = NativeBridge.startUpload(nativeReq, pfd)
-                        if (uploadId != null) {
-                            if (uploadId != "passthrough") {
-                                Log.i(
-                                    UPLOAD_LOG_TAG,
-                                    "upload_start mode=rust id=$uploadId wvid=$resolvedWebViewId pickedFileId=$pickedFileId name=$realFileName slice=$sliceLength total=$expectedTotal url=${targetUrl.take(120)}"
-                                )
-                                ensureActiveForBackgroundUpload()
-                                UploadForegroundService.ensureRunning(appContext)
-                            }
-                        } else {
-                            NativeBridge.emitSyntheticJsError(
-                                resolvedWebViewId,
-                                requestId,
-                                "Native upload engine rejected upload request"
-                            )
-                        }
-                    }
-                    return true
-                }
-
-                @JavascriptInterface
                 fun cancelInterceptedUpload(requestId: String) {
                     ioScope.launch {
                         NativeBridge.uploads.value
@@ -1495,6 +1596,23 @@ class WebViewHolder(private val appContext: Context) {
             },
             "PutAirBridge"
         )
+
+        // Unlike the object above, this channel tells the app which site and frame is calling.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                webView, "PutAirUploadChannel", setOf("*")
+            ) { _, message, sourceOrigin, isMainFrame, _ ->
+                val data = runCatching { message.data }.getOrNull()
+                val origin = UploadOriginPolicy.originOf(sourceOrigin.toString())
+                if (isMainFrame && data != null && origin != null) {
+                    startPageUpload(managed, origin, data)
+                }
+            }
+        }
+
+        webView.setDownloadListener { url, userAgent, disposition, mimeType, _ ->
+            startDownload(url, userAgent, disposition, mimeType)
+        }
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1634,7 +1752,7 @@ class WebViewHolder(private val appContext: Context) {
                 if (request == null || !request.isForMainFrame) return false
                 val targetUrl = request.url?.toString().orEmpty()
                 if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-                    return false
+                    return openExternalLink(request)
                 }
                 val targetHost = NativeBridge.normalizeHost(targetUrl)
                 val isCrossOrigin = managed.currentHost.isNotEmpty() &&
@@ -1774,11 +1892,6 @@ class WebViewHolder(private val appContext: Context) {
         }
 
         return managed
-    }
-
-    private fun hasRegisteredToken(token: String): Boolean {
-        if (token.isBlank()) return false
-        return selectedFiles.containsKey(token) || blobTempFiles.containsKey(token)
     }
 
     private fun openTokenPfd(token: String): Pair<ParcelFileDescriptor, Long>? {
