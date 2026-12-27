@@ -1,3 +1,47 @@
+/// reqwest's own message hides the cause, so walk the whole chain. The URL is left out.
+fn error_chain(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(inner) = cause {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            text.push_str(&format!(" [kind={:?} os_err={}]", io.kind(), io.raw_os_error().unwrap_or(0)));
+        }
+        cause = inner.source();
+    }
+    text
+}
+
+/// Writes a last log line if the upload task ends without success or an error, such as a cancel.
+struct EndLog {
+    id: String,
+    session: Arc<UploadSessionState>,
+    attempt: u32,
+    sent: Arc<AtomicU64>,
+    started: Instant,
+    reported: bool,
+}
+
+impl Drop for EndLog {
+    fn drop(&mut self) {
+        if self.reported {
+            return;
+        }
+        let event = if self.session.user_cancelled.load(Ordering::SeqCst) {
+            "rust_cancel"
+        } else {
+            "rust_end"
+        };
+        log::warn!(
+            "PutAirUpload: {} id={} attempt={} sent={} elapsed_ms={}",
+            event, self.id, self.attempt, self.sent.load(Ordering::Acquire),
+            self.started.elapsed().as_millis()
+        );
+    }
+}
+
 impl UploadEngine {
 
     fn schedule_session_finalization(
@@ -190,6 +234,9 @@ impl UploadEngine {
             // No read_timeout or total timeout here: reqwest counts read_timeout from send() and
             // does not reset it while the body uploads. The watchdog handles stalls.
             .connect_timeout(Duration::from_secs(if is_tor_route { 45 } else { 15 }))
+            // reqwest's default is 30s: Android then drops the connection whenever Tor accepts
+            // no data for that long. The stall and reply watchdogs set the limits instead.
+            .tcp_user_timeout(None)
             .tcp_nodelay(true)
             .pool_max_idle_per_host(if is_tor_route {
                 MAX_CONCURRENT_CHUNKS_TOR
@@ -223,8 +270,12 @@ impl UploadEngine {
         if is_tor_route {
             // socks5h:// forces remote Tor exit/rendezvous DNS resolution (zero DNS leaks)
             let proxy_uri = format!("socks5h://{}:{}", tor.socks_host, tor.socks_port);
-            let proxy = Proxy::all(&proxy_uri)
+            let mut proxy = Proxy::all(&proxy_uri)
                 .map_err(|e| format!("Invalid Tor SOCKS5h proxy {}: {}", proxy_uri, e))?;
+            if fresh_client {
+                // Tor keeps streams with different SOCKS logins on different circuits.
+                proxy = proxy.basic_auth(&format!("putair-{}", Uuid::new_v4().simple()), "x");
+            }
             builder = builder.proxy(proxy);
         }
 
@@ -282,6 +333,15 @@ impl UploadEngine {
         let mut current_offset: u64 = 0;
         let mut chunk_succeeded = false;
         let mut chunk_failed_terminal = false;
+        let mut unanswered_full_sends: u32 = 0;
+        let mut end_log = EndLog {
+            id: upload_id.clone(),
+            session: Arc::clone(&session),
+            attempt: 1,
+            sent: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+            reported: false,
+        };
         let chunk_in_flight_reported = Arc::new(AtomicU64::new(0));
         let is_onion_url = Url::parse(&req.target_url)
             .ok()
@@ -348,6 +408,7 @@ impl UploadEngine {
                 if !matches!(probe, Ok(Ok(_))) {
                     drop(chunk_permit);
                     chunk_failed_terminal = true;
+                    end_log.reported = true;
                     let msg = "Orbot proxy not running. Start Orbot, then select the file again.";
                     log::warn!("PutAirUpload: rust_err id={} attempt={} code=orbot_down elapsed_ms=0 msg={}", upload_id, attempt_no, msg);
                     let _ = self.db.update_status_and_log(&upload_id, "FAILED", msg, Some(msg), None, None);
@@ -391,6 +452,8 @@ impl UploadEngine {
             };
 
             let sent_counter = Arc::new(AtomicU64::new(current_offset));
+            end_log.attempt = attempt_no;
+            end_log.sent = Arc::clone(&sent_counter);
             let last_activity_ms = Arc::new(AtomicU64::new(0));
             let body_writing_active = Arc::new(AtomicBool::new(true));
             let body_finished_ms = Arc::new(AtomicU64::new(0));
@@ -685,7 +748,7 @@ impl UploadEngine {
                     if stall_flag.load(Ordering::SeqCst) && !reason.is_empty() {
                         Err(reason)
                     } else {
-                        Err(e.to_string())
+                        Err(error_chain(e))
                     }
                 }
             };
@@ -714,6 +777,12 @@ impl UploadEngine {
                     // 1. Success (2xx)
                     if (200..=299).contains(&status) {
                         chunk_succeeded = true;
+                        end_log.reported = true;
+                        log::info!(
+                            "PutAirUpload: rust_done id={} attempt={} status={} sent={} elapsed_ms={}",
+                            upload_id, attempt_no, status, sent_counter.load(Ordering::Acquire),
+                            attempt_start.elapsed().as_millis()
+                        );
                         let digest = hasher.lock().clone().finalize();
                         let sha_hex = hex::encode(digest);
                         *session.last_sha256.lock() = sha_hex.clone();
@@ -919,6 +988,7 @@ impl UploadEngine {
                         | RecoveryAction::PauseForCaptcha(_, err) => {
                             log::warn!("PutAirUpload: rust_err id={} attempt={} code=gave_up elapsed_ms={} msg={}", upload_id, attempt_no, attempt_start.elapsed().as_millis(), one_line(&err, 160));
                             chunk_failed_terminal = true;
+                            end_log.reported = true;
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "FAILED",
@@ -948,7 +1018,22 @@ impl UploadEngine {
                     }
                     attempt += 1;
 
-                    match InspectorFixer::classify_error(attempt, &err_str, None, force_http1, max_attempts) {
+                    let sent = sent_counter.load(Ordering::Acquire);
+                    log::warn!(
+                        "PutAirUpload: rust_err id={} attempt={} code=attempt_failed sent={}/{} elapsed_ms={} msg={}",
+                        upload_id, attempt_no, sent, file_len, attempt_start.elapsed().as_millis(),
+                        one_line(&err_str, 400)
+                    );
+                    unanswered_full_sends = if sent >= file_len { unanswered_full_sends + 1 } else { 0 };
+                    let action = if unanswered_full_sends >= 2 {
+                        RecoveryAction::FailTerminal(format!(
+                            "The whole file was sent twice with no reply. Check whether it arrived before uploading again. ({})",
+                            err_str
+                        ))
+                    } else {
+                        InspectorFixer::classify_error(attempt, &err_str, None, force_http1, max_attempts)
+                    };
+                    match action {
                         RecoveryAction::RetryWithBackoff {
                             delay_ms,
                             force_http1: next_h1,
@@ -977,6 +1062,7 @@ impl UploadEngine {
                             .await;
                             log::warn!("PutAirUpload: rust_err id={} attempt={} code=gave_up elapsed_ms={} msg={}", upload_id, attempt_no, attempt_start.elapsed().as_millis(), one_line(&err, 160));
                             chunk_failed_terminal = true;
+                            end_log.reported = true;
                             let _ = self.db.update_status_and_log(
                                 &upload_id,
                                 "FAILED",
