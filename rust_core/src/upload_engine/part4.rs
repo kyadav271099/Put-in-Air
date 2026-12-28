@@ -466,6 +466,13 @@ impl UploadEngine {
                 if k.eq_ignore_ascii_case("content-length")
                     || k.eq_ignore_ascii_case("host")
                     || k.eq_ignore_ascii_case("expect")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("connection")
+                    || k.eq_ignore_ascii_case("keep-alive")
+                    || k.eq_ignore_ascii_case("proxy-connection")
+                    || k.eq_ignore_ascii_case("te")
+                    || k.eq_ignore_ascii_case("trailer")
+                    || k.eq_ignore_ascii_case("upgrade")
                 {
                     continue;
                 }
@@ -480,6 +487,15 @@ impl UploadEngine {
             if !req.cookies.is_empty() {
                 if let Ok(cv) = HeaderValue::from_str(&req.cookies) {
                     headers.insert(COOKIE, cv);
+                }
+            }
+
+            // Uploads taken over from a page go out with the browser's own identity.
+            if !req.webview_id.is_empty() && !headers.contains_key("user-agent") {
+                if let Ok(agent) = std::env::var("PUTAIR_USER_AGENT") {
+                    if let Ok(value) = HeaderValue::from_str(&agent) {
+                        headers.insert(HeaderName::from_static("user-agent"), value);
+                    }
                 }
             }
 
@@ -548,6 +564,27 @@ impl UploadEngine {
                 if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
                     headers.insert(CONTENT_LENGTH, cl);
                 }
+            }
+
+            {
+                let url = Url::parse(&req.target_url).ok();
+                let fields: Vec<String> = req
+                    .text_parts
+                    .iter()
+                    .map(|p| format!("{}:{}", one_line(&p.name, 40), p.value.len()))
+                    .collect();
+                let names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
+                log::info!(
+                    "PutAirUpload: rust_req_meta id={} attempt={} path={} has_query={} file_field={} fields=[{}] headers=[{}] cookie_len={} body_overhead={}",
+                    upload_id, attempt_no,
+                    url.as_ref().map(|u| u.path()).unwrap_or(""),
+                    url.as_ref().map_or(false, |u| u.query().is_some()),
+                    one_line(&req.file_field_name, 40),
+                    fields.join(","),
+                    names.join(","),
+                    req.cookies.len(),
+                    content_len.saturating_sub(file_len.saturating_sub(current_offset))
+                );
             }
 
             let tel_add_cb = self.telemetry_add_in_flight_cb;
@@ -764,9 +801,14 @@ impl UploadEngine {
                     };
                     // Release socket permit as soon as HTTP response body has been read
                     drop(chunk_permit);
+                    let header_text = |name: &str| {
+                        resp_headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+                    };
+                    let page_text = InspectorFixer::readable_text(&body_text);
                     log::info!(
-                        "PutAirUpload: rust_http_resp id={} attempt={} status={} elapsed_ms={} body={}",
-                        upload_id, attempt_no, status, attempt_start.elapsed().as_millis(), one_line(&body_text, 120)
+                        "PutAirUpload: rust_http_resp id={} attempt={} status={} elapsed_ms={} ct={} srv={} text={}",
+                        upload_id, attempt_no, status, attempt_start.elapsed().as_millis(),
+                        header_text("content-type"), header_text("server"), one_line(&page_text, 300)
                     );
 
                     let server_acked_offset = InspectorFixer::parse_resumed_offset(&resp_headers);
@@ -960,10 +1002,9 @@ impl UploadEngine {
                         self.telemetry_rollback_in_flight(&upload_id, to_rollback);
                     }
                     attempt += 1;
-                    let snippet: String = body_text.chars().take(180).collect();
                     match InspectorFixer::classify_error(
                         attempt,
-                        &snippet,
+                        &page_text,
                         Some(status),
                         force_http1,
                         max_attempts,
@@ -986,7 +1027,7 @@ impl UploadEngine {
                         }
                         RecoveryAction::FailTerminal(err)
                         | RecoveryAction::PauseForCaptcha(_, err) => {
-                            log::warn!("PutAirUpload: rust_err id={} attempt={} code=gave_up elapsed_ms={} msg={}", upload_id, attempt_no, attempt_start.elapsed().as_millis(), one_line(&err, 160));
+                            log::warn!("PutAirUpload: rust_err id={} attempt={} code=http_{} elapsed_ms={} msg={}", upload_id, attempt_no, status, attempt_start.elapsed().as_millis(), one_line(&err, 360));
                             chunk_failed_terminal = true;
                             end_log.reported = true;
                             let _ = self.db.update_status_and_log(
@@ -1020,7 +1061,7 @@ impl UploadEngine {
 
                     let sent = sent_counter.load(Ordering::Acquire);
                     log::warn!(
-                        "PutAirUpload: rust_err id={} attempt={} code=attempt_failed sent={}/{} elapsed_ms={} msg={}",
+                        "PutAirUpload: rust_attempt_err id={} attempt={} sent={}/{} elapsed_ms={} msg={}",
                         upload_id, attempt_no, sent, file_len, attempt_start.elapsed().as_millis(),
                         one_line(&err_str, 400)
                     );
@@ -1060,7 +1101,7 @@ impl UploadEngine {
                                 tor.socks_port,
                             )
                             .await;
-                            log::warn!("PutAirUpload: rust_err id={} attempt={} code=gave_up elapsed_ms={} msg={}", upload_id, attempt_no, attempt_start.elapsed().as_millis(), one_line(&err, 160));
+                            log::warn!("PutAirUpload: rust_err id={} attempt={} code={} elapsed_ms={} msg={}", upload_id, attempt_no, retry_reason(&err_str, None).0, attempt_start.elapsed().as_millis(), one_line(&err, 360));
                             chunk_failed_terminal = true;
                             end_log.reported = true;
                             let _ = self.db.update_status_and_log(

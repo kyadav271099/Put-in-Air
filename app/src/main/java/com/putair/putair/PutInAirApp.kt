@@ -35,6 +35,10 @@ class PutInAirApp : Application() {
     fun warmUpNativeAsync() {
         if (!nativeWarmupStarted.compareAndSet(false, true)) return
         appScope.launch {
+            // Pages' uploads are sent by the native engine, which needs the browser's User-Agent.
+            runCatching {
+                android.system.Os.setenv("PUTAIR_USER_AGENT", browserUserAgent(), true)
+            }
             WebViewHolder.preloadJsAssets(applicationContext)
             NativeBridge.initOnIo(applicationContext)
             val fmConfigDir = File(applicationContext.filesDir, "rclone").apply { mkdirs() }.absolutePath
@@ -43,6 +47,15 @@ class PutInAirApp : Application() {
             NativeBridge.fmInit(fmConfigDir, fmCacheDir, proxyUrl)
         }
     }
+
+    /** Same cleanup as the in-app browser applies for its mobile identity. */
+    private fun browserUserAgent(): String =
+        android.webkit.WebSettings.getDefaultUserAgent(applicationContext)
+            .replace(Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\bwv\\s*;\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
 
     fun currentResumedActivity(): Activity? =
         resumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }

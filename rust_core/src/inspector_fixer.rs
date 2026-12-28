@@ -6,10 +6,10 @@ use tokio::net::TcpStream;
 use url::Url;
 
 pub const STALL_WATCHDOG_DIRECT_SECS: u64 = 30;
-pub const STALL_WATCHDOG_TOR_SECS: u64 = 90;
+pub const STALL_WATCHDOG_TOR_SECS: u64 = 300;
 pub const STALL_WATCHDOG_SECS: u64 = STALL_WATCHDOG_DIRECT_SECS;
 pub const RESPONSE_HEADER_TIMEOUT_DIRECT_SECS: u64 = 45;
-pub const RESPONSE_HEADER_TIMEOUT_TOR_SECS: u64 = 180;
+pub const RESPONSE_HEADER_TIMEOUT_TOR_SECS: u64 = 300;
 pub const MAX_ATTEMPTS_ONION: u32 = 3;
 pub const MAX_ATTEMPTS_CLEARNET: u32 = 3;
 
@@ -110,6 +110,44 @@ impl InspectorFixer {
         })
     }
 
+    /// Turns an HTML error page into the text a person would see, at most 300 characters.
+    pub fn readable_text(body: &str) -> String {
+        let mut rest = body;
+        let mut text = String::new();
+        while let Some(open) = rest.find('<') {
+            text.push_str(&rest[..open]);
+            text.push(' ');
+            let tail = &rest[open..];
+            let lower: String = tail.chars().take(10).collect::<String>().to_ascii_lowercase();
+            let hidden = ["script", "style", "noscript"]
+                .iter()
+                .find(|name| lower[1..].starts_with(*name));
+            let end = match hidden {
+                Some(name) => {
+                    let closing = format!("</{}", name);
+                    tail.to_ascii_lowercase()
+                        .find(&closing)
+                        .and_then(|at| tail[at..].find('>').map(|gt| at + gt))
+                }
+                None => tail.find('>'),
+            };
+            rest = match end {
+                Some(end) => &tail[end + 1..],
+                None => "",
+            };
+        }
+        text.push_str(rest);
+        let text = text
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.chars().take(300).collect()
+    }
+
     /// Detects HTTP/2 stream reset / framing / protocol errors (common on
     /// mobile network handoffs, `.onion` hidden services, and strict reverse proxies)
     /// so retries downgrade cleanly to HTTP/1.1 on a fresh client.
@@ -152,6 +190,13 @@ impl InspectorFixer {
         already_http1: bool,
         max_attempts: u32,
     ) -> RecoveryAction {
+        if let Some(code @ (400 | 401 | 403 | 404 | 405 | 413 | 415 | 422)) = http_status {
+            return RecoveryAction::FailTerminal(format!(
+                "Server rejected the upload (HTTP {}): {}",
+                code, error_msg
+            ));
+        }
+
         if attempt >= max_attempts {
             return RecoveryAction::FailTerminal(format!(
                 "Failed after {} attempts: {}",
@@ -160,12 +205,6 @@ impl InspectorFixer {
         }
 
         if let Some(code) = http_status {
-            if code == 400 || code == 401 || code == 404 || code == 413 || code == 422 {
-                return RecoveryAction::FailTerminal(format!(
-                    "Non-recoverable HTTP {}: {}",
-                    code, error_msg
-                ));
-            }
             if code == 408 || code == 429 || (500..=599).contains(&code) {
                 let delay = Self::backoff_with_jitter_ms(
                     attempt,
