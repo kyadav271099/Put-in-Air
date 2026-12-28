@@ -19,6 +19,11 @@ class PutInAirApp : Application() {
     private var resumedActivityRef: WeakReference<Activity>? = null
 
     private val _webViewHolder = lazy {
+        // Pages' uploads are sent by the native engine, which needs the browser's User-Agent.
+        // Read it here, when the browser engine is about to start anyway, not at app launch.
+        runCatching {
+            android.system.Os.setenv("PUTAIR_USER_AGENT", browserUserAgent(), true)
+        }
         WebViewHolder(applicationContext)
     }
 
@@ -35,10 +40,6 @@ class PutInAirApp : Application() {
     fun warmUpNativeAsync() {
         if (!nativeWarmupStarted.compareAndSet(false, true)) return
         appScope.launch {
-            // Pages' uploads are sent by the native engine, which needs the browser's User-Agent.
-            runCatching {
-                android.system.Os.setenv("PUTAIR_USER_AGENT", browserUserAgent(), true)
-            }
             WebViewHolder.preloadJsAssets(applicationContext)
             NativeBridge.initOnIo(applicationContext)
             val fmConfigDir = File(applicationContext.filesDir, "rclone").apply { mkdirs() }.absolutePath
