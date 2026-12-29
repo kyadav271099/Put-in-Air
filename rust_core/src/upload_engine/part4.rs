@@ -401,6 +401,16 @@ impl UploadEngine {
 
             let attempt_no = attempt + 1;
             let max_attempts = if is_onion_url { MAX_ATTEMPTS_ONION } else { MAX_ATTEMPTS_CLEARNET };
+            if is_onion_url && !self.tor_cfg.read().enabled {
+                drop(chunk_permit);
+                chunk_failed_terminal = true;
+                end_log.reported = true;
+                let msg = "The Tor switch is off. Turn it on (top right) to upload to .onion sites.";
+                log::warn!("PutAirUpload: rust_err id={} attempt={} code=tor_disabled elapsed_ms=0 msg={}", upload_id, attempt_no, msg);
+                let _ = self.db.update_status_and_log(&upload_id, "FAILED", msg, Some(msg), None, None);
+                self.emit_error_event(&upload_id, &session.webview_id, &req.request_id, msg);
+                break;
+            }
             if tor_route_now {
                 let tor = self.tor_cfg.read().clone();
                 let addr = format!("{}:{}", tor.socks_host, tor.socks_port);
@@ -794,6 +804,7 @@ impl UploadEngine {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let resp_headers = resp.headers().clone();
+                    let final_url = resp.url().to_string();
                     let body_read_timeout = Duration::from_secs(if tor_route_now { 45 } else { 20 });
                     let body_text = match tokio::time::timeout(body_read_timeout, resp.text()).await {
                         Ok(Ok(txt)) => txt,
@@ -926,6 +937,30 @@ impl UploadEngine {
                                 flat_headers.insert(k.as_str().to_string(), vs.to_string());
                             }
                         }
+                        // A server may set several cookies; keep them all, one per line.
+                        let cookies: Vec<&str> = resp_headers
+                            .get_all("set-cookie")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .collect();
+                        if !cookies.is_empty() {
+                            flat_headers.insert("set-cookie".to_string(), cookies.join("\n"));
+                        }
+                        let redirected = Url::parse(&req.target_url)
+                            .map_or(false, |u| u.as_str() != final_url);
+                        if redirected {
+                            flat_headers.insert("x-putair-redirected".to_string(), "1".to_string());
+                        }
+                        if let Some((_, page)) = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("referer")) {
+                            flat_headers.insert("x-putair-page".to_string(), page.clone());
+                        }
+                        // A whole web page is kept so it can be shown; other replies stay short.
+                        let is_page = header_text("content-type").to_ascii_lowercase().starts_with("text/html");
+                        let body_limit = if is_page { 256 * 1024 } else { 16384 };
+                        log::info!(
+                            "PutAirUpload: rust_result id={} redirected={} html={} cookies={} body_bytes={}",
+                            upload_id, redirected, is_page, cookies.len(), body_text.len()
+                        );
 
                         let ev = serde_json::json!({
                             "type": "complete",
@@ -942,7 +977,8 @@ impl UploadEngine {
                             "last_chunk_timestamp_ms": now_ms,
                             "status": status,
                             "headers": flat_headers,
-                            "body": body_text.chars().take(16384).collect::<String>(),
+                            "body": body_text.chars().take(body_limit).collect::<String>(),
+                            "responseUrl": final_url,
                             "sha256": sha_hex
                         });
                         (self.emit_event)(&ev.to_string());
