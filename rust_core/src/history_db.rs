@@ -277,6 +277,7 @@ impl HistoryDb {
         // Startup auto-purge: remove any orphaned Background Proof Test / loopback test rows
         // so synthetic test artifacts never linger in the user's Uploads list.
         let _ = db.purge_synthetic_test_records();
+        let _ = db.fail_interrupted_uploads();
         Ok(db)
     }
 
@@ -303,6 +304,18 @@ impl HistoryDb {
                     AND uploaded_bytes = 0
                     AND created_at_ms < ?1)",
             params![stale_cutoff_ms],
+        )
+    }
+
+    /// The file handle of an unfinished upload is lost when the app process ends.
+    pub fn fail_interrupted_uploads(&self) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE upload_history
+             SET status = 'FAILED', speed_bps = 0, eta_seconds = 0, updated_at_ms = ?1,
+                 last_error = 'Interrupted when the app closed. Select the file again to restart.'
+             WHERE status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'CAPTCHA_REQUIRED', 'Uploading')",
+            params![Self::now_ms()],
         )
     }
 

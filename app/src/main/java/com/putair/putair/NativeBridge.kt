@@ -181,6 +181,17 @@ object NativeBridge {
     @Volatile
     private var appContext: Context? = null
 
+    private const val NETWORK_PREFS = "putair_network"
+    private const val KEY_TOR_ENABLED = "tor_enabled"
+
+    /** Call before any WebView or network client exists, so nothing connects without Tor first. */
+    fun restoreTorPreference(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        _torEnabled.value = app.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TOR_ENABLED, false)
+    }
+
     @Volatile
     private var previewPrefs: SharedPreferences? = null
 
@@ -815,6 +826,8 @@ object NativeBridge {
                 nativeVersionInfo = pingResponse
                 lastLoadError = null
                 isNativeLoaded = true
+                // Restore Tor before anything in the native core reaches the network.
+                if (_torEnabled.value) putair_set_tor_mode(true, "127.0.0.1", 9050)
                 Log.i(TAG, "Native bridge verified: $pingResponse")
 
                 hydrateSiteAdblockFromNative()
@@ -1624,6 +1637,8 @@ object NativeBridge {
     }
 
     fun setTorMode(enabled: Boolean, socksHost: String = "127.0.0.1", socksPort: Int = 9050) {
+        appContext?.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_TOR_ENABLED, enabled)?.apply()
         _torEnabled.value = enabled
         if (isNativeLoaded) {
             scope.launch { putair_set_tor_mode(enabled, socksHost, socksPort) }

@@ -55,7 +55,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -648,13 +648,13 @@ private fun UploadCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.VerifiedUser,
+                        imageVector = Icons.Default.Info,
                         contentDescription = null,
                         tint = semanticColors.directAccent,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "SHA-256 ${record.sha256Hex.take(16)}…",
+                        text = "Local SHA-256 ${record.sha256Hex.take(16)}…",
                         style = MaterialTheme.typography.labelSmall,
                         color = semanticColors.directAccent
                     )

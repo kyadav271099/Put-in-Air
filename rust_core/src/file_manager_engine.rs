@@ -810,6 +810,9 @@ impl FileManagerEngine {
     }
 
     pub fn sync_proxy_from_tor(self: &Arc<Self>) {
+        if !self.rclone_initialized.load(AtomicOrdering::Acquire) {
+            return;
+        }
         let eng = Arc::clone(self);
         self.runtime.spawn(async move {
             let proxy = eng.current_tor_proxy_url();
