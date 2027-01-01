@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-pub const STREAM_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB live streaming slices for 120ms real-time telemetry
+// hyper can queue up to 16 slices before it writes, so the slice size bounds that queue (256 KiB).
+pub const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CHUNKS_DIRECT: usize = 6; // Cap simultaneous HTTP chunk sockets on Direct uplink (FIFO fair)
 const MAX_CONCURRENT_CHUNKS_TOR: usize = 3; // Cap simultaneous HTTP chunk streams on Tor SOCKS5h (FIFO fair)
 const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB per-stream HTTP/2 window (fits a full 4 MB block)
@@ -694,7 +695,7 @@ impl UploadSessionState {
 }
 
 /// Custom `futures_core::Stream` wrapping every outgoing `reqwest::Body` (both single-file
-/// `fd` streams and individual 4 MB `Blob`/chunk uploads). Reads and yields 64 KiB slices
+/// `fd` streams and individual 4 MB `Blob`/chunk uploads). Reads and yields 16 KiB slices
 /// directly from C++20 `FdStreamer`, reporting live `delta_bytes` straight into C++20
 /// `TelemetryEngine` on every slice yielded to the TCP/TLS socket while computing SHA-256.
 struct CountingBodyStream {
@@ -744,6 +745,11 @@ impl Stream for CountingBodyStream {
             ))));
         }
 
+        // Before the first byte: the connection is up and nothing is queued on it yet.
+        if this.last_activity_ms.load(Ordering::Acquire) == 0 {
+            limit_loopback_send_queue();
+        }
+
         // 1. Emit multipart header prefix if present
         if let Some(prefix) = this.prefix.take() {
             this.last_activity_ms
@@ -752,7 +758,7 @@ impl Stream for CountingBodyStream {
             return Poll::Ready(Some(Ok(prefix)));
         }
 
-        // 2. Stream next 64 KiB slice directly from Android ParcelFileDescriptor
+        // 2. Stream next 16 KiB slice directly from Android ParcelFileDescriptor
         if this.offset < this.end_offset {
             let remaining = this.end_offset - this.offset;
             let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
@@ -787,7 +793,9 @@ impl Stream for CountingBodyStream {
                 this.last_activity_ms
                     .store(this.elapsed_ms(), Ordering::Release);
                 this.body_writing_active.store(true, Ordering::Release);
-                (this.on_slice_sent)(delta, total_sent);
+                let body_len = total_sent + this.end_offset.saturating_sub(this.offset);
+                let (shown_delta, shown_sent) = hold_back_until_reply(delta, total_sent, body_len);
+                (this.on_slice_sent)(shown_delta, shown_sent);
                 if this.offset >= this.end_offset && this.suffix.is_none() {
                     this.mark_body_sent();
                 }
