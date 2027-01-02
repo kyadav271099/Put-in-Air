@@ -54,9 +54,15 @@ impl UploadEngine {
         let engine = Arc::clone(self);
         let rt_clone = rt.clone();
         rt.spawn(async move {
-            tokio::time::sleep(grace_delay).await;
-            if session.finalize_gen.load(Ordering::Acquire) != expected_gen {
-                return;
+            loop {
+                tokio::time::sleep(grace_delay).await;
+                if session.finalize_gen.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
+                // A browser-sent upload is not finished until the page has its reply.
+                if !engine.page_has_open_upload(&session.webview_id) {
+                    break;
+                }
             }
             if session.in_flight_chunks.load(Ordering::Acquire) > 0 {
                 return;
@@ -216,7 +222,8 @@ impl UploadEngine {
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase().ends_with(".onion")))
             .unwrap_or(false);
         let is_tor_route = tor.enabled || is_onion;
-        let use_http1 = force_http1 || is_onion;
+        // HTTP/2 would buffer up to 1 MB more behind a slow Tor circuit.
+        let use_http1 = force_http1 || is_tor_route;
         let pool_key = (
             is_tor_route,
             use_http1,
@@ -663,7 +670,7 @@ impl UploadEngine {
                 upload_id, attempt_no, max_attempts,
                 if is_onion_url { "onion" } else { "clearnet" },
                 if tor_route_now { "socks5h" } else { "direct" },
-                if force_http1 || is_onion_url { "1.1" } else { "auto" },
+                if force_http1 || tor_route_now { "1.1" } else { "auto" },
                 content_len
             );
 

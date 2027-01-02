@@ -109,7 +109,7 @@ impl UploadEngine {
                     format!("Retrying {} ({}/{})", short_name, next, max)
                 }
                 Some(NetPhase::AwaitingReply) => {
-                    state_text = Some("100% sent, waiting for the server".to_string());
+                    state_text = Some("Sent, waiting for the server".to_string());
                     format!("Finalizing {}", short_name)
                 }
                 Some(NetPhase::Sending { attempt, max }) if attempt > 1 => {

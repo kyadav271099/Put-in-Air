@@ -41,6 +41,16 @@ fn limit_loopback_send_queue() {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn limit_loopback_send_queue() {}
 
+impl UploadEngine {
+    /// True while the page's own requests are still open, going by its recent heartbeats.
+    fn page_has_open_upload(&self, webview_id: &str) -> bool {
+        let now = HistoryDb::now_ms();
+        self.active_js_heartbeats.lock().get(webview_id).is_some_and(|&(count, at)| {
+            count > 0 && now.saturating_sub(at) <= JS_HEARTBEAT_FRESH_MS
+        })
+    }
+}
+
 /// Bytes counted as sent can still be queued in Orbot or Tor, so only the server's reply
 /// may take a request past 99%. Returns the (delta, total) to show.
 fn hold_back_until_reply(delta: u64, sent: u64, len: u64) -> (u64, u64) {
@@ -145,5 +155,52 @@ mod backpressure_tests {
         println!("max lead over the proxy: {} KiB", lead / 1024);
         assert!(lead < 1024 * 1024, "progress ran {} KiB ahead", lead / 1024);
         assert_eq!(shown.load(Ordering::Relaxed), total - total.div_ceil(100));
+    }
+
+    extern "C" fn no_close(_: i32) {}
+    extern "C" fn no_add(_: *const c_char, _: u64, _: u64, _: *const c_char, _: *const c_char,
+        _: u64, _: u64, _: bool, _: u64, _: bool, _: u64, _: u64) {}
+    extern "C" fn no_commit(_: *const c_char, _: u64, _: u64, _: u64) {}
+    extern "C" fn no_rollback(_: *const c_char, _: u64) {}
+    extern "C" fn no_flags(_: u32, _: bool) {}
+
+    // A browser-sent upload: every byte is reported, but the page has not had the reply yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_upload_is_not_completed_before_the_reply() {
+        let dir = std::env::temp_dir().join(format!("putair-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(HistoryDb::open(dir.join("h.db")).unwrap());
+        let adblock = Arc::new(AdblockEngine::load_from_dir(&dir, Arc::clone(&db)));
+        let tor = Arc::new(RwLock::new(TorConfig {
+            enabled: false,
+            socks_host: "127.0.0.1".to_string(),
+            socks_port: 9050,
+        }));
+        let engine = Arc::new(UploadEngine::new(
+            Arc::clone(&db), adblock, tor, Arc::new(|_| {}), zeros, no_close, no_add, no_commit,
+            no_rollback, no_flags,
+        ));
+        let rt = tokio::runtime::Handle::current();
+        let size: u64 = 10_000_000;
+        let report = |delta: u64| {
+            engine
+                .report_external_upload_progress(&rt, "wv", "", "video.mp4",
+                    "https://example.com/upload", delta, size, size, false, false, false)
+                .unwrap()
+        };
+        let status = |id: &str| db.get_by_id(id).unwrap().unwrap().status;
+
+        engine.notify_web_heartbeat(&rt, "wv", "page", 1);
+        report(0);
+        let id = report(size * 99 / 100);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_ne!(status(&id), "COMPLETED", "completed while the request was still open");
+
+        // The reply arrives: the page reports the rest and that nothing is open.
+        report(size - size * 99 / 100);
+        engine.notify_web_heartbeat(&rt, "wv", "page", 0);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(status(&id), "COMPLETED");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,6 +33,10 @@ impl UploadEngine {
         if is_ignored_external_rpc_url(&clean_url) {
             return Err("Ignored RPC or analytics endpoint".to_string());
         }
+        // The browser engine's own connections to Orbot need the same cap as ours.
+        if !is_done && !is_failed {
+            limit_loopback_send_queue();
+        }
 
         let root_domain = extract_root_domain(&clean_url);
         let picked_fallback = self.resolve_picked_file_fallback(&wvid, now);
