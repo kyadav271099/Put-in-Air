@@ -2358,6 +2358,8 @@
             if (finalized) return;
             try {
               var loaded = Math.max(0, Number(ev && ev.loaded) || 0);
+              // Queued bytes are not received yet: only the reply may take a request past 99%.
+              if (obs.bodySize > 0) loaded = Math.min(loaded, obs.bodySize - Math.ceil(obs.bodySize / 100));
               var delta = loaded - lastReportedLoaded;
               var nowMs = Date.now();
               if (delta > 0 && (delta >= 32768 || (nowMs - lastProgressPushMs) >= 100 || (ev.total && loaded >= ev.total))) {
@@ -2651,6 +2653,8 @@
           if (finalized) return;
           try {
             var loaded = Math.max(0, Number(ev && ev.loaded) || 0);
+            // Queued bytes are not received yet: only the reply may take a request past 99%.
+            if (obs.bodySize > 0) loaded = Math.min(loaded, obs.bodySize - Math.ceil(obs.bodySize / 100));
             var delta = loaded - lastReportedLoaded;
             var nowMs = Date.now();
             if (delta > 0 && (delta >= 32768 || (nowMs - lastProgressPushMs) >= 100 || (ev.total && loaded >= ev.total))) {
