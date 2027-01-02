@@ -10,23 +10,18 @@ plugins {
 android {
   namespace = "com.putair.putair"
 
-  val sdkRoot = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: ""
-  val hasSdk37 =
-    (sdkRoot.isNotEmpty() && file("$sdkRoot/platforms/android-37").exists()) ||
-      providers.gradleProperty("targetApi37").orNull == "true"
-
-  if (hasSdk37) {
-    compileSdk = 37
-  } else {
-    compileSdk { version = release(36) { minorApiLevel = 1 } }
-  }
+  // Compose 1.13 requires compileSdk 37.1. targetSdk is set separately below.
+  compileSdk { version = release(37) { minorApiLevel = 1 } }
+  ndkVersion = "28.2.13676358"
 
   defaultConfig {
     applicationId = "com.putair.putair"
     minSdk = 29
-    targetSdk = if (hasSdk37) 37 else 36
-    versionCode = 3
-    versionName = "2.0.1-native"
+    // Raising this to 37 blocks LAN servers (SFTP/SMB/WebDAV) until the app asks for
+    // ACCESS_LOCAL_NETWORK at runtime, so add that first.
+    targetSdk = 36
+    versionCode = 4
+    versionName = "2.1.0-native"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -139,10 +134,10 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 
 // Minimal Kotlin OS shell ONLY — zero OkHttp, zero Room DB (all networking, adblocking, and SQLite live in Rust/C++20).
 dependencies {
-  implementation("androidx.room:room-runtime:2.7.0")
-  implementation("androidx.room:room-ktx:2.7.0")
-  implementation("com.squareup.okhttp3:okhttp:4.12.0")
-  implementation("androidx.datastore:datastore-preferences:1.1.4")
+  implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.room.ktx)
+  implementation(libs.okhttp)
+  implementation(libs.androidx.datastore.preferences)
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.compose.material.icons.core)
@@ -156,19 +151,10 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.navigation.compose)
-  implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+  implementation(libs.androidx.swiperefreshlayout)
   implementation(libs.androidx.webkit)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-
-  // Unused heavy JVM libraries disabled — handled natively by Rust (reqwest/rusqlite/adblock) + C++20:
-  // implementation(libs.androidx.datastore.preferences)
-  // implementation(libs.androidx.lifecycle.viewmodel.compose)
-  // implementation(libs.androidx.room.ktx)
-  // implementation(libs.androidx.room.runtime)
-  // implementation(libs.logging.interceptor)
-  // implementation(libs.okhttp)
-  // implementation(libs.retrofit)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
