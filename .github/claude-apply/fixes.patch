@@ -1,0 +1,148 @@
+diff --git a/app/src/main/assets/universal_upload_hook.js b/app/src/main/assets/universal_upload_hook.js
+index 740dc3e..d7c14fb 100644
+--- a/app/src/main/assets/universal_upload_hook.js
++++ b/app/src/main/assets/universal_upload_hook.js
+@@ -2359,4 +2359,6 @@
+             try {
+               var loaded = Math.max(0, Number(ev && ev.loaded) || 0);
++              // Queued bytes are not received yet: only the reply may take a request past 99%.
++              if (obs.bodySize > 0) loaded = Math.min(loaded, obs.bodySize - Math.ceil(obs.bodySize / 100));
+               var delta = loaded - lastReportedLoaded;
+               var nowMs = Date.now();
+@@ -2652,4 +2654,6 @@
+           try {
+             var loaded = Math.max(0, Number(ev && ev.loaded) || 0);
++            // Queued bytes are not received yet: only the reply may take a request past 99%.
++            if (obs.bodySize > 0) loaded = Math.min(loaded, obs.bodySize - Math.ceil(obs.bodySize / 100));
+             var delta = loaded - lastReportedLoaded;
+             var nowMs = Date.now();
+diff --git a/rust_core/src/upload_engine/backpressure.rs b/rust_core/src/upload_engine/backpressure.rs
+index baf877e..2c270c3 100644
+--- a/rust_core/src/upload_engine/backpressure.rs
++++ b/rust_core/src/upload_engine/backpressure.rs
+@@ -42,4 +42,14 @@ fn limit_loopback_send_queue() {
+ fn limit_loopback_send_queue() {}
+ 
++impl UploadEngine {
++    /// True while the page's own requests are still open, going by its recent heartbeats.
++    fn page_has_open_upload(&self, webview_id: &str) -> bool {
++        let now = HistoryDb::now_ms();
++        self.active_js_heartbeats.lock().get(webview_id).is_some_and(|&(count, at)| {
++            count > 0 && now.saturating_sub(at) <= JS_HEARTBEAT_FRESH_MS
++        })
++    }
++}
++
+ /// Bytes counted as sent can still be queued in Orbot or Tor, so only the server's reply
+ /// may take a request past 99%. Returns the (delta, total) to show.
+@@ -147,3 +157,50 @@ mod backpressure_tests {
+         assert_eq!(shown.load(Ordering::Relaxed), total - total.div_ceil(100));
+     }
++
++    extern "C" fn no_close(_: i32) {}
++    extern "C" fn no_add(_: *const c_char, _: u64, _: u64, _: *const c_char, _: *const c_char,
++        _: u64, _: u64, _: bool, _: u64, _: bool, _: u64, _: u64) {}
++    extern "C" fn no_commit(_: *const c_char, _: u64, _: u64, _: u64) {}
++    extern "C" fn no_rollback(_: *const c_char, _: u64) {}
++    extern "C" fn no_flags(_: u32, _: bool) {}
++
++    // A browser-sent upload: every byte is reported, but the page has not had the reply yet.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn browser_upload_is_not_completed_before_the_reply() {
++        let dir = std::env::temp_dir().join(format!("putair-test-{}", Uuid::new_v4()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let db = Arc::new(HistoryDb::open(dir.join("h.db")).unwrap());
++        let adblock = Arc::new(AdblockEngine::load_from_dir(&dir, Arc::clone(&db)));
++        let tor = Arc::new(RwLock::new(TorConfig {
++            enabled: false,
++            socks_host: "127.0.0.1".to_string(),
++            socks_port: 9050,
++        }));
++        let engine = Arc::new(UploadEngine::new(
++            Arc::clone(&db), adblock, tor, Arc::new(|_| {}), zeros, no_close, no_add, no_commit,
++            no_rollback, no_flags,
++        ));
++        let rt = tokio::runtime::Handle::current();
++        let size: u64 = 10_000_000;
++        let report = |delta: u64| {
++            engine
++                .report_external_upload_progress(&rt, "wv", "", "video.mp4",
++                    "https://example.com/upload", delta, size, size, false, false, false)
++                .unwrap()
++        };
++        let status = |id: &str| db.get_by_id(id).unwrap().unwrap().status;
++
++        engine.notify_web_heartbeat(&rt, "wv", "page", 1);
++        report(0);
++        let id = report(size * 99 / 100);
++        tokio::time::sleep(Duration::from_millis(3500)).await;
++        assert_ne!(status(&id), "COMPLETED", "completed while the request was still open");
++
++        // The reply arrives: the page reports the rest and that nothing is open.
++        report(size - size * 99 / 100);
++        engine.notify_web_heartbeat(&rt, "wv", "page", 0);
++        tokio::time::sleep(Duration::from_millis(3500)).await;
++        assert_eq!(status(&id), "COMPLETED");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/rust_core/src/upload_engine/part2.rs b/rust_core/src/upload_engine/part2.rs
+index 5317bf7..3710736 100644
+--- a/rust_core/src/upload_engine/part2.rs
++++ b/rust_core/src/upload_engine/part2.rs
+@@ -110,5 +110,5 @@ impl UploadEngine {
+                 }
+                 Some(NetPhase::AwaitingReply) => {
+-                    state_text = Some("100% sent, waiting for the server".to_string());
++                    state_text = Some("Sent, waiting for the server".to_string());
+                     format!("Finalizing {}", short_name)
+                 }
+diff --git a/rust_core/src/upload_engine/part3.rs b/rust_core/src/upload_engine/part3.rs
+index 04d24e4..3bc0ac3 100644
+--- a/rust_core/src/upload_engine/part3.rs
++++ b/rust_core/src/upload_engine/part3.rs
+@@ -34,4 +34,8 @@ impl UploadEngine {
+             return Err("Ignored RPC or analytics endpoint".to_string());
+         }
++        // The browser engine's own connections to Orbot need the same cap as ours.
++        if !is_done && !is_failed {
++            limit_loopback_send_queue();
++        }
+ 
+         let root_domain = extract_root_domain(&clean_url);
+diff --git a/rust_core/src/upload_engine/part4.rs b/rust_core/src/upload_engine/part4.rs
+index 27647de..0a8b2eb 100644
+--- a/rust_core/src/upload_engine/part4.rs
++++ b/rust_core/src/upload_engine/part4.rs
+@@ -55,7 +55,13 @@ impl UploadEngine {
+         let rt_clone = rt.clone();
+         rt.spawn(async move {
+-            tokio::time::sleep(grace_delay).await;
+-            if session.finalize_gen.load(Ordering::Acquire) != expected_gen {
+-                return;
++            loop {
++                tokio::time::sleep(grace_delay).await;
++                if session.finalize_gen.load(Ordering::Acquire) != expected_gen {
++                    return;
++                }
++                // A browser-sent upload is not finished until the page has its reply.
++                if !engine.page_has_open_upload(&session.webview_id) {
++                    break;
++                }
+             }
+             if session.in_flight_chunks.load(Ordering::Acquire) > 0 {
+@@ -217,5 +223,6 @@ impl UploadEngine {
+             .unwrap_or(false);
+         let is_tor_route = tor.enabled || is_onion;
+-        let use_http1 = force_http1 || is_onion;
++        // HTTP/2 would buffer up to 1 MB more behind a slow Tor circuit.
++        let use_http1 = force_http1 || is_tor_route;
+         let pool_key = (
+             is_tor_route,
+@@ -664,5 +671,5 @@ impl UploadEngine {
+                 if is_onion_url { "onion" } else { "clearnet" },
+                 if tor_route_now { "socks5h" } else { "direct" },
+-                if force_http1 || is_onion_url { "1.1" } else { "auto" },
++                if force_http1 || tor_route_now { "1.1" } else { "auto" },
+                 content_len
+             );
