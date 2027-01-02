@@ -1,0 +1,19 @@
+name: Apply upload fixes (temporary)
+on:
+  push:
+    branches: [claude-sockets]
+    paths: [.github/workflows/apply-upload-fixes.yml]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git apply --whitespace=nowarn .github/claude-apply/fixes.patch
+          sha256sum -c .github/claude-apply/expected.sha256
+          git rm -qr .github/claude-apply
+          git add app rust_core/src
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Wait for the server's reply before completing uploads"
+          git push
